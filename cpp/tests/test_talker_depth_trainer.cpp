@@ -173,8 +173,8 @@ int main() {
     cfg.mimi_codebook_size = K;
     cfg.miss_rank = 4;
     cfg.miss_alpha = 4.0f;
-    cfg.lr = 8e-3f;
-    cfg.miss_lr = 1e-3f;
+    cfg.lr = 4e-3f;
+    cfg.miss_lr = 5e-4f;
     cfg.max_grad_norm = 5.0f;
 
     duplex::TalkerDepthTrainer trainer(cfg);
@@ -182,10 +182,12 @@ int main() {
     TEST_CHECK(trainer.talker_d_model() == kTalkerC);
     TEST_CHECK(trainer.vocab_size() == kVocab);
 
-    // 1. Train 60 steps and verify all module gradients + convergence
+    // 1. Train 60 steps with cosine LR decay and verify all module gradients + convergence
     float first_loss = 0.0f;
     float last_loss = 0.0f;
     for (int step = 0; step < 60; ++step) {
+        const float mult = 0.1f + 0.9f * 0.5f * (1.0f + std::cos(3.14159265f * static_cast<float>(step) / 60.0f));
+        trainer.set_learning_rates(cfg.lr * mult, cfg.miss_lr * mult);
         const auto m = trainer.train_step_sample(sample);
         TEST_CHECK(!m.has_nonfinite);
         TEST_CHECK(m.step_applied);

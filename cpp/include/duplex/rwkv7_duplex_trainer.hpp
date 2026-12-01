@@ -76,6 +76,7 @@ public:
     int vocab_size() const noexcept;
     int32_t step_count() const noexcept;
     std::array<float, 3> get_fusion_scalars() const;
+    void set_learning_rates(float lr, float miss_lr) noexcept;
 
 private:
     struct Impl;

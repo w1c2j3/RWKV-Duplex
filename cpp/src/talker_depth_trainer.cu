@@ -1412,6 +1412,11 @@ int TalkerDepthTrainer::talker_d_model() const noexcept { return impl_->C; }
 int TalkerDepthTrainer::vocab_size() const noexcept { return impl_->V; }
 int32_t TalkerDepthTrainer::step_count() const noexcept { return impl_->step_idx; }
 
+void TalkerDepthTrainer::set_learning_rates(float lr, float miss_lr) noexcept {
+    impl_->cfg.lr = lr;
+    impl_->cfg.miss_lr = miss_lr;
+}
+
 TalkerTrainSample make_talker_sample_from_duplex(
     const DuplexSample& duplex_sample,
     int32_t thinker_d_model

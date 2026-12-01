@@ -101,6 +101,7 @@ public:
     int talker_d_model() const noexcept;
     int vocab_size() const noexcept;
     int32_t step_count() const noexcept;
+    void set_learning_rates(float lr, float miss_lr) noexcept;
 
 private:
     struct Impl;

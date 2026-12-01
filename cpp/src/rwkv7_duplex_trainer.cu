@@ -1495,4 +1495,9 @@ std::array<float, 3> DuplexRwkv7Trainer::get_fusion_scalars() const {
     return {v[0], v[1], v[2]};
 }
 
+void DuplexRwkv7Trainer::set_learning_rates(float lr, float miss_lr) noexcept {
+    impl_->cfg.lr = lr;
+    impl_->cfg.miss_lr = miss_lr;
+}
+
 } // namespace duplex
