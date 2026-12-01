@@ -27,6 +27,8 @@ set(DUPLEX_CORE_SOURCES
     cpp/cuda/modality_fusion.cu
     cpp/cuda/talker_depth_ops.cu
     cpp/src/audio_frontend.cpp
+    cpp/src/wav_io.cpp
+    cpp/src/mimi_codec.cu
     cpp/src/mock_engines.cpp
     cpp/src/tool_runtime.cpp
     cpp/src/duplex_pipeline.cpp
@@ -279,6 +281,13 @@ add_executable(test_duplex_loop
 target_link_libraries(test_duplex_loop PRIVATE duplex_core)
 target_compile_options(test_duplex_loop PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
 add_test(NAME test_duplex_loop COMMAND test_duplex_loop)
+
+add_executable(test_mimi_codec
+    cpp/tests/test_mimi_codec.cpp
+)
+target_link_libraries(test_mimi_codec PRIVATE duplex_core)
+target_compile_options(test_mimi_codec PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+add_test(NAME test_mimi_codec COMMAND test_mimi_codec)
 
 add_executable(test_duplex_dataset
     cpp/tests/test_duplex_dataset.cpp
