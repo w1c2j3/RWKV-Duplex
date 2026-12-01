@@ -316,7 +316,18 @@ add_executable(duplex_pack
 target_link_libraries(duplex_pack PRIVATE duplex_train)
 target_compile_options(duplex_pack PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
 
+add_executable(duplex_wav_pack
+    cpp/tools/duplex_wav_pack.cpp
+)
+target_link_libraries(duplex_wav_pack PRIVATE duplex_train)
+target_compile_options(duplex_wav_pack PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+
 if(WITH_RWKV_LIGHTNING_CUDA)
+    add_executable(duplex_s2s_cli
+        cpp/tools/duplex_s2s_cli.cpp
+    )
+    target_link_libraries(duplex_s2s_cli PRIVATE duplex_core)
+    target_compile_options(duplex_s2s_cli PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
     add_executable(duplex_train_cli
         cpp/tools/duplex_train_cli.cpp
     )
