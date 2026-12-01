@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,13 @@ struct PackItem {
     std::string agent_text;
 };
 
+struct AlignedWord {
+    std::string word;
+    double start_s = 0.0;
+    double end_s = 0.0;
+    std::string speaker;
+};
+
 void print_usage(const char* prog) {
     std::printf(
         "Usage:\n"
@@ -42,8 +50,12 @@ void print_usage(const char* prog) {
         "       [--vocab src/rwkv/rwkv_vocab_v20230424.txt] [--sample-id sample_0001] [--vad-rms 0.01]\n"
         "  Batch manifest (TSV: sample_id<TAB>user_wav<TAB>agent_wav_or_dash<TAB>agent_text):\n"
         "    %s --mimi <mimi/model.safetensors> --manifest <manifest.tsv> --out-shard <out.duplex>\n"
-        "       [--vocab src/rwkv/rwkv_vocab_v20230424.txt] [--vad-rms 0.01]\n",
-        prog, prog
+        "       [--vocab src/rwkv/rwkv_vocab_v20230424.txt] [--vad-rms 0.01]\n"
+        "  Kyutai Stereo Full-Duplex Directory (data_stereo/*.wav + *.json word timestamps):\n"
+        "    %s --mimi <mimi/model.safetensors> --stereo-dir <dir> --out-shard <out.duplex>\n"
+        "       [--vocab src/rwkv/rwkv_vocab_v20230424.txt] [--window-frames 128]\n"
+        "       [--start-index 0] [--max-files 250] [--vad-rms 0.008]\n",
+        prog, prog, prog
     );
 }
 
@@ -83,11 +95,92 @@ std::vector<PackItem> load_manifest_tsv(const std::string& path) {
     return items;
 }
 
+// Parse Kyutai DailyTalkContiguous JSON: {"alignments": [["word", [t0, t1], "SPEAKER_MAIN"], ...]}
+std::vector<AlignedWord> parse_alignments_json(const std::string& json_path) {
+    std::ifstream f(json_path);
+    if (!f) return {};
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    const std::string s = ss.str();
+
+    auto skip_ws = [&](size_t& i) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    };
+    auto parse_str = [&](size_t& i) -> std::string {
+        skip_ws(i);
+        if (i >= s.size() || s[i] != '"') return {};
+        ++i;
+        std::string out;
+        while (i < s.size() && s[i] != '"') {
+            if (s[i] == '\\' && i + 1 < s.size()) {
+                ++i;
+                const char c = s[i++];
+                if (c == 'n') out.push_back('\n');
+                else if (c == 't') out.push_back('\t');
+                else out.push_back(c);
+            } else {
+                out.push_back(s[i++]);
+            }
+        }
+        if (i < s.size() && s[i] == '"') ++i;
+        return out;
+    };
+    auto parse_num = [&](size_t& i) -> double {
+        skip_ws(i);
+        size_t j = i;
+        while (j < s.size() && (std::isdigit(static_cast<unsigned char>(s[j])) ||
+                                s[j] == '.' || s[j] == '-' || s[j] == '+' || s[j] == 'e' || s[j] == 'E')) {
+            ++j;
+        }
+        if (j == i) return 0.0;
+        const double v = std::stod(s.substr(i, j - i));
+        i = j;
+        return v;
+    };
+
+    std::vector<AlignedWord> out;
+    size_t pos = s.find("\"alignments\"");
+    if (pos == std::string::npos) return out;
+    pos = s.find('[', pos);
+    if (pos == std::string::npos) return out;
+    ++pos;
+
+    while (pos < s.size()) {
+        skip_ws(pos);
+        if (pos >= s.size() || s[pos] == ']') break;
+        if (s[pos] == ',') { ++pos; continue; }
+        if (s[pos] != '[') { ++pos; continue; }
+        ++pos; // enter ["word", [t0, t1], "SPEAKER_MAIN"]
+        AlignedWord w;
+        w.word = parse_str(pos);
+        skip_ws(pos);
+        if (pos < s.size() && s[pos] == ',') ++pos;
+        skip_ws(pos);
+        if (pos < s.size() && s[pos] == '[') {
+            ++pos;
+            w.start_s = parse_num(pos);
+            skip_ws(pos);
+            if (pos < s.size() && s[pos] == ',') ++pos;
+            w.end_s = parse_num(pos);
+            skip_ws(pos);
+            if (pos < s.size() && s[pos] == ']') ++pos;
+        }
+        skip_ws(pos);
+        if (pos < s.size() && s[pos] == ',') ++pos;
+        w.speaker = parse_str(pos);
+        while (pos < s.size() && s[pos] != ']') ++pos;
+        if (pos < s.size() && s[pos] == ']') ++pos;
+        if (!w.word.empty()) out.push_back(std::move(w));
+    }
+    return out;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string mimi_path;
     std::string manifest_path;
+    std::string stereo_dir;
     std::string user_wav_path;
     std::string agent_wav_path;
     std::string agent_text;
@@ -95,6 +188,9 @@ int main(int argc, char** argv) {
     std::string out_shard;
     std::string sample_id = "wav_sample_0001";
     float vad_rms = 0.01f;
+    int window_frames = 128;
+    int start_index = 0;
+    int max_files = 1000000;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -105,6 +201,8 @@ int main(int argc, char** argv) {
             mimi_path = argv[++i];
         } else if (arg == "--manifest" && i + 1 < argc) {
             manifest_path = argv[++i];
+        } else if (arg == "--stereo-dir" && i + 1 < argc) {
+            stereo_dir = argv[++i];
         } else if (arg == "--user-wav" && i + 1 < argc) {
             user_wav_path = argv[++i];
         } else if (arg == "--agent-wav" && i + 1 < argc) {
@@ -119,6 +217,12 @@ int main(int argc, char** argv) {
             sample_id = argv[++i];
         } else if (arg == "--vad-rms" && i + 1 < argc) {
             vad_rms = std::stof(argv[++i]);
+        } else if (arg == "--window-frames" && i + 1 < argc) {
+            window_frames = std::stoi(argv[++i]);
+        } else if (arg == "--start-index" && i + 1 < argc) {
+            start_index = std::stoi(argv[++i]);
+        } else if (arg == "--max-files" && i + 1 < argc) {
+            max_files = std::stoi(argv[++i]);
         } else {
             std::fprintf(stderr, "Unknown or incomplete argument: %s\n", arg.c_str());
             print_usage(argv[0]);
@@ -126,23 +230,13 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (mimi_path.empty() || out_shard.empty() || (manifest_path.empty() && user_wav_path.empty())) {
+    if (mimi_path.empty() || out_shard.empty() ||
+        (manifest_path.empty() && user_wav_path.empty() && stereo_dir.empty())) {
         print_usage(argv[0]);
         return 1;
     }
 
     try {
-        std::vector<PackItem> items;
-        if (!manifest_path.empty()) {
-            items = load_manifest_tsv(manifest_path);
-        } else {
-            items.push_back(PackItem{sample_id, user_wav_path, agent_wav_path, agent_text});
-        }
-        if (items.empty()) {
-            std::fprintf(stderr, "No items to pack.\n");
-            return 1;
-        }
-
         duplex::MimiCodec codec(mimi_path);
         cudaStream_t stream = nullptr;
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
@@ -174,141 +268,340 @@ int main(int argc, char** argv) {
         );
 
         size_t total_frames = 0;
-        for (const auto& item : items) {
-            const auto user_wav = duplex::read_wav_file(item.user_wav, true);
-            std::vector<float> user_24k = duplex::resample_linear(
-                user_wav.samples.data(), user_wav.samples.size(), user_wav.sample_rate, duplex::kOutputSampleRate
-            );
 
-            std::vector<float> agent_24k;
-            if (!item.agent_wav.empty()) {
-                const auto agent_wav = duplex::read_wav_file(item.agent_wav, true);
-                agent_24k = duplex::resample_linear(
-                    agent_wav.samples.data(), agent_wav.samples.size(), agent_wav.sample_rate, duplex::kOutputSampleRate
+        // Mode A: Kyutai Stereo Full-Duplex Directory (*.wav + *.json word timestamps)
+        if (!stereo_dir.empty()) {
+            std::vector<std::filesystem::path> wavs;
+            for (const auto& entry : std::filesystem::directory_iterator(stereo_dir)) {
+                if (entry.is_regular_file() && entry.path().extension() == ".wav") {
+                    wavs.push_back(entry.path());
+                }
+            }
+            std::sort(wavs.begin(), wavs.end(), [](const auto& a, const auto& b) {
+                const std::string sa = a.stem().string();
+                const std::string sb = b.stem().string();
+                try {
+                    return std::stoi(sa) < std::stoi(sb);
+                } catch (...) {
+                    return sa < sb;
+                }
+            });
+
+            const size_t begin_idx = std::min(wavs.size(), static_cast<size_t>(std::max(0, start_index)));
+            const size_t end_idx = std::min(wavs.size(), begin_idx + static_cast<size_t>(std::max(0, max_files)));
+
+            for (size_t wi = begin_idx; wi < end_idx; ++wi) {
+                const auto& wpath = wavs[wi];
+                const auto jpath = wpath.parent_path() / (wpath.stem().string() + ".json");
+                const auto wav = duplex::read_wav_file(wpath.string(), /*force_mono=*/false);
+                if (wav.num_channels != 2) continue;
+
+                const size_t n_in = wav.samples.size() / 2;
+                std::vector<float> agent_ch(n_in);
+                std::vector<float> user_ch(n_in);
+                for (size_t i = 0; i < n_in; ++i) {
+                    agent_ch[i] = wav.samples[2 * i];     // Left = SPEAKER_MAIN (Agent)
+                    user_ch[i] = wav.samples[2 * i + 1];  // Right = User
+                }
+                std::vector<float> agent_24k = duplex::resample_linear(
+                    agent_ch.data(), agent_ch.size(), wav.sample_rate, duplex::kOutputSampleRate
                 );
-            }
+                std::vector<float> user_24k = duplex::resample_linear(
+                    user_ch.data(), user_ch.size(), wav.sample_rate, duplex::kOutputSampleRate
+                );
 
-            const size_t max_samples = std::max(user_24k.size(), agent_24k.size());
-            const size_t num_frames = (max_samples + duplex::kOutputFrameSamples - 1) / duplex::kOutputFrameSamples;
-            if (num_frames == 0) continue;
-            user_24k.resize(num_frames * duplex::kOutputFrameSamples, 0.0f);
-            if (!agent_24k.empty()) {
+                const size_t num_frames = (user_24k.size() + duplex::kOutputFrameSamples - 1) / duplex::kOutputFrameSamples;
+                if (num_frames < 8) continue;
+                user_24k.resize(num_frames * duplex::kOutputFrameSamples, 0.0f);
                 agent_24k.resize(num_frames * duplex::kOutputFrameSamples, 0.0f);
+
+                // Encode full conversation once with streaming MimiCodec
+                std::vector<uint16_t> full_feat(num_frames * duplex::MimiCodec::kLatentDim, 0);
+                std::vector<int16_t> full_codes(num_frames * duplex::kMimiNumCodebooks, -1);
+
+                codec.reset_encoder();
+                for (size_t f = 0; f < num_frames; ++f) {
+                    const float* ptr = user_24k.data() + f * duplex::kOutputFrameSamples;
+                    codec.encode_frame_24k(ptr, d_feat_512, nullptr, stream);
+                    cudaMemcpyAsync(
+                        full_feat.data() + f * duplex::MimiCodec::kLatentDim,
+                        d_feat_512,
+                        duplex::MimiCodec::kLatentDim * sizeof(__half),
+                        cudaMemcpyDeviceToHost,
+                        stream
+                    );
+                }
+                cudaStreamSynchronize(stream);
+
+                codec.reset_encoder();
+                for (size_t f = 0; f < num_frames; ++f) {
+                    const float* ptr = agent_24k.data() + f * duplex::kOutputFrameSamples;
+                    const bool active = frame_rms(ptr, duplex::kOutputFrameSamples) >= vad_rms;
+                    std::array<int32_t, duplex::kMimiNumCodebooks> codes{};
+                    codec.encode_frame_24k(ptr, nullptr, &codes, stream);
+                    if (active) {
+                        for (int q = 0; q < duplex::kMimiNumCodebooks; ++q) {
+                            full_codes[f * duplex::kMimiNumCodebooks + q] =
+                                static_cast<int16_t>(codes[static_cast<size_t>(q)]);
+                        }
+                    }
+                }
+
+                // Align word-level SPEAKER_MAIN timestamps onto 12.5 Hz frame grid
+                std::vector<int32_t> target_text(num_frames, kSil);
+                std::vector<float> loss_w(num_frames, 0.15f);
+                const auto words = parse_alignments_json(jpath.string());
+
+                double prev_end = -10.0;
+                size_t cursor = 0;
+                for (size_t idx = 0; idx < words.size(); ++idx) {
+                    const auto& w = words[idx];
+                    if (w.speaker != "SPEAKER_MAIN") continue;
+                    const size_t start_f = static_cast<size_t>(std::max(0.0, std::floor(w.start_s * 12.5)));
+                    if (start_f >= num_frames) break;
+
+                    const bool new_turn = (w.start_s - prev_end) > 0.6;
+                    if (new_turn) {
+                        if (prev_end >= 0.0) {
+                            const size_t eos_f = std::min(num_frames - 1, std::max(cursor, static_cast<size_t>(std::floor(prev_end * 12.5))));
+                            if (eos_f < start_f && target_text[eos_f] == kSil) {
+                                target_text[eos_f] = kEos;
+                                loss_w[eos_f] = 2.0f;
+                            }
+                        }
+                        const size_t bos_f = (start_f > 0 && target_text[start_f - 1] == kSil) ? (start_f - 1) : start_f;
+                        target_text[bos_f] = kBos;
+                        loss_w[bos_f] = 2.0f;
+                        cursor = bos_f + 1;
+                    }
+
+                    const std::string piece = new_turn ? w.word : (" " + w.word);
+                    std::vector<int32_t> tids;
+#ifdef HAVE_RWKV_LIGHTNING_CUDA
+                    if (tokenizer) {
+                        for (int id : tokenizer->encode(piece)) tids.push_back(static_cast<int32_t>(id));
+                    }
+#endif
+                    if (tids.empty()) {
+                        for (unsigned char ch : piece) tids.push_back(static_cast<int32_t>(ch));
+                    }
+
+                    size_t f = std::max(cursor, start_f);
+                    for (int32_t tid : tids) {
+                        if (f >= num_frames) break;
+                        target_text[f] = tid;
+                        loss_w[f] = 1.0f;
+                        ++f;
+                    }
+                    cursor = f;
+                    prev_end = w.end_s;
+                }
+                if (prev_end >= 0.0) {
+                    const size_t eos_f = std::min(num_frames - 1, std::max(cursor, static_cast<size_t>(std::floor(prev_end * 12.5))));
+                    if (target_text[eos_f] == kSil) {
+                        target_text[eos_f] = kEos;
+                        loss_w[eos_f] = 2.0f;
+                    }
+                }
+
+                // Slice into fixed window_frames samples
+                const size_t win = static_cast<size_t>(std::max(16, window_frames));
+                for (size_t off = 0; off < num_frames; off += win) {
+                    const size_t len = std::min(win, num_frames - off);
+                    if (len < 16) break;
+
+                    // Require at least 2 non-silence target tokens in window
+                    int active_toks = 0;
+                    for (size_t f = 0; f < len; ++f) {
+                        if (target_text[off + f] != kSil) ++active_toks;
+                    }
+                    if (active_toks < 2) continue;
+
+                    duplex::DuplexSample s;
+                    s.sample_id = "dt_" + wpath.stem().string() + "_w" + std::to_string(off / win);
+                    s.num_frames = static_cast<uint32_t>(len);
+                    s.audio_feat_dim = duplex::MimiCodec::kLatentDim;
+                    s.mimi_num_codebooks = duplex::kMimiNumCodebooks;
+                    s.flags = duplex::kFlagHasAudioFeat | duplex::kFlagHasMimiCodes;
+
+                    s.audio_feat_fp16.assign(
+                        full_feat.begin() + static_cast<std::ptrdiff_t>(off * duplex::MimiCodec::kLatentDim),
+                        full_feat.begin() + static_cast<std::ptrdiff_t>((off + len) * duplex::MimiCodec::kLatentDim)
+                    );
+                    s.mimi_codes.assign(
+                        full_codes.begin() + static_cast<std::ptrdiff_t>(off * duplex::kMimiNumCodebooks),
+                        full_codes.begin() + static_cast<std::ptrdiff_t>((off + len) * duplex::kMimiNumCodebooks)
+                    );
+                    s.target_text_tokens.assign(
+                        target_text.begin() + static_cast<std::ptrdiff_t>(off),
+                        target_text.begin() + static_cast<std::ptrdiff_t>(off + len)
+                    );
+                    s.text_loss_weights.assign(
+                        loss_w.begin() + static_cast<std::ptrdiff_t>(off),
+                        loss_w.begin() + static_cast<std::ptrdiff_t>(off + len)
+                    );
+                    s.prev_text_tokens.assign(len, kSil);
+                    s.prev_text_tokens[0] = (off > 0) ? target_text[off - 1] : kSil;
+                    for (size_t f = 1; f < len; ++f) s.prev_text_tokens[f] = s.target_text_tokens[f - 1];
+                    s.prev_tool_tokens.assign(len, kToolPad);
+                    s.target_tool_tokens.assign(len, kToolPad);
+                    s.tool_loss_weights.assign(len, 0.0f);
+
+                    writer.write_sample(s);
+                    total_frames += len;
+                }
+
+                if ((wi - begin_idx + 1) % 25 == 0 || wi + 1 == end_idx) {
+                    std::printf("[duplex_wav_pack] processed %zu/%zu stereo files -> samples=%llu frames=%zu\n",
+                                wi - begin_idx + 1, end_idx - begin_idx,
+                                static_cast<unsigned long long>(writer.num_samples()), total_frames);
+                }
+            }
+        } else {
+            // Mode B: Single item or TSV manifest
+            std::vector<PackItem> items;
+            if (!manifest_path.empty()) {
+                items = load_manifest_tsv(manifest_path);
+            } else {
+                items.push_back(PackItem{sample_id, user_wav_path, agent_wav_path, agent_text});
+            }
+            if (items.empty()) {
+                std::fprintf(stderr, "No items to pack.\n");
+                return 1;
             }
 
-            duplex::DuplexSample sample;
-            sample.sample_id = item.sample_id;
-            sample.num_frames = static_cast<uint32_t>(num_frames);
-            sample.audio_feat_dim = duplex::MimiCodec::kLatentDim;
-            sample.mimi_num_codebooks = duplex::kMimiNumCodebooks;
-            sample.flags = duplex::kFlagHasAudioFeat;
-            sample.audio_feat_fp16.resize(num_frames * duplex::MimiCodec::kLatentDim, 0);
+            for (const auto& item : items) {
+                const auto user_wav = duplex::read_wav_file(item.user_wav, true);
+                std::vector<float> user_24k = duplex::resample_linear(
+                    user_wav.samples.data(), user_wav.samples.size(), user_wav.sample_rate, duplex::kOutputSampleRate
+                );
 
-            std::vector<bool> user_active(num_frames, false);
-            codec.reset_encoder();
-            for (size_t f = 0; f < num_frames; ++f) {
-                const float* frame_ptr = user_24k.data() + f * duplex::kOutputFrameSamples;
-                user_active[f] = frame_rms(frame_ptr, duplex::kOutputFrameSamples) >= vad_rms;
-                codec.encode_frame_24k(frame_ptr, d_feat_512, nullptr, stream);
-                if (cudaMemcpyAsync(
+                std::vector<float> agent_24k;
+                if (!item.agent_wav.empty()) {
+                    const auto agent_wav = duplex::read_wav_file(item.agent_wav, true);
+                    agent_24k = duplex::resample_linear(
+                        agent_wav.samples.data(), agent_wav.samples.size(), agent_wav.sample_rate, duplex::kOutputSampleRate
+                    );
+                }
+
+                const size_t max_samples = std::max(user_24k.size(), agent_24k.size());
+                const size_t num_frames = (max_samples + duplex::kOutputFrameSamples - 1) / duplex::kOutputFrameSamples;
+                if (num_frames == 0) continue;
+                user_24k.resize(num_frames * duplex::kOutputFrameSamples, 0.0f);
+                if (!agent_24k.empty()) {
+                    agent_24k.resize(num_frames * duplex::kOutputFrameSamples, 0.0f);
+                }
+
+                duplex::DuplexSample sample;
+                sample.sample_id = item.sample_id;
+                sample.num_frames = static_cast<uint32_t>(num_frames);
+                sample.audio_feat_dim = duplex::MimiCodec::kLatentDim;
+                sample.mimi_num_codebooks = duplex::kMimiNumCodebooks;
+                sample.flags = duplex::kFlagHasAudioFeat;
+                sample.audio_feat_fp16.resize(num_frames * duplex::MimiCodec::kLatentDim, 0);
+
+                std::vector<bool> user_active(num_frames, false);
+                codec.reset_encoder();
+                for (size_t f = 0; f < num_frames; ++f) {
+                    const float* frame_ptr = user_24k.data() + f * duplex::kOutputFrameSamples;
+                    user_active[f] = frame_rms(frame_ptr, duplex::kOutputFrameSamples) >= vad_rms;
+                    codec.encode_frame_24k(frame_ptr, d_feat_512, nullptr, stream);
+                    cudaMemcpyAsync(
                         sample.audio_feat_fp16.data() + f * duplex::MimiCodec::kLatentDim,
                         d_feat_512,
                         duplex::MimiCodec::kLatentDim * sizeof(__half),
                         cudaMemcpyDeviceToHost,
                         stream
-                    ) != cudaSuccess) {
-                    throw std::runtime_error("D2H copy audio_feat_fp16 failed");
+                    );
                 }
-            }
-            if (cudaStreamSynchronize(stream) != cudaSuccess) {
-                throw std::runtime_error("cudaStreamSynchronize failed");
-            }
+                cudaStreamSynchronize(stream);
 
-            std::vector<bool> agent_active(num_frames, false);
-            if (!agent_24k.empty()) {
-                sample.flags |= duplex::kFlagHasMimiCodes;
-                sample.mimi_codes.assign(num_frames * duplex::kMimiNumCodebooks, -1);
-                codec.reset_encoder();
-                for (size_t f = 0; f < num_frames; ++f) {
-                    const float* frame_ptr = agent_24k.data() + f * duplex::kOutputFrameSamples;
-                    const bool active = frame_rms(frame_ptr, duplex::kOutputFrameSamples) >= vad_rms;
-                    agent_active[f] = active;
-                    std::array<int32_t, duplex::kMimiNumCodebooks> codes{};
-                    codec.encode_frame_24k(frame_ptr, nullptr, &codes, stream);
-                    if (active) {
-                        for (int q = 0; q < duplex::kMimiNumCodebooks; ++q) {
-                            sample.mimi_codes[f * duplex::kMimiNumCodebooks + q] =
-                                static_cast<int16_t>(codes[static_cast<size_t>(q)]);
+                std::vector<bool> agent_active(num_frames, false);
+                if (!agent_24k.empty()) {
+                    sample.flags |= duplex::kFlagHasMimiCodes;
+                    sample.mimi_codes.assign(num_frames * duplex::kMimiNumCodebooks, -1);
+                    codec.reset_encoder();
+                    for (size_t f = 0; f < num_frames; ++f) {
+                        const float* frame_ptr = agent_24k.data() + f * duplex::kOutputFrameSamples;
+                        const bool active = frame_rms(frame_ptr, duplex::kOutputFrameSamples) >= vad_rms;
+                        agent_active[f] = active;
+                        std::array<int32_t, duplex::kMimiNumCodebooks> codes{};
+                        codec.encode_frame_24k(frame_ptr, nullptr, &codes, stream);
+                        if (active) {
+                            for (int q = 0; q < duplex::kMimiNumCodebooks; ++q) {
+                                sample.mimi_codes[f * duplex::kMimiNumCodebooks + q] =
+                                    static_cast<int16_t>(codes[static_cast<size_t>(q)]);
+                            }
                         }
                     }
                 }
-            }
 
-            std::vector<int32_t> text_ids;
+                std::vector<int32_t> text_ids;
 #ifdef HAVE_RWKV_LIGHTNING_CUDA
-            if (tokenizer && !item.agent_text.empty()) {
-                for (int id : tokenizer->encode(item.agent_text)) {
-                    text_ids.push_back(static_cast<int32_t>(id));
-                }
-            }
-#endif
-            if (text_ids.empty() && !item.agent_text.empty()) {
-                for (unsigned char ch : item.agent_text) {
-                    text_ids.push_back(static_cast<int32_t>(ch));
-                }
-            }
-
-            sample.prev_text_tokens.assign(num_frames, kSil);
-            sample.target_text_tokens.assign(num_frames, kSil);
-            sample.prev_tool_tokens.assign(num_frames, kToolPad);
-            sample.target_tool_tokens.assign(num_frames, kToolPad);
-            sample.text_loss_weights.assign(num_frames, 0.25f);
-            sample.tool_loss_weights.assign(num_frames, 0.0f);
-
-            size_t first_agent = num_frames;
-            size_t last_agent = 0;
-            for (size_t f = 0; f < num_frames; ++f) {
-                if (agent_active[f]) {
-                    if (first_agent == num_frames) first_agent = f;
-                    last_agent = f;
-                }
-            }
-            if (first_agent == num_frames && !text_ids.empty()) {
-                size_t last_user = 0;
-                for (size_t f = 0; f < num_frames; ++f) {
-                    if (user_active[f]) last_user = f;
-                }
-                first_agent = std::min(num_frames - 1, last_user + 1);
-                last_agent = std::min(num_frames - 1, first_agent + text_ids.size() + 1);
-            }
-
-            if (first_agent < num_frames) {
-                sample.target_text_tokens[first_agent] = kBos;
-                sample.text_loss_weights[first_agent] = 2.0f;
-                size_t tok_idx = 0;
-                for (size_t f = first_agent + 1; f < num_frames && tok_idx < text_ids.size(); ++f) {
-                    if (user_active[f] && agent_active[f]) {
-                        sample.target_text_tokens[f] = kEos;
-                        sample.text_loss_weights[f] = 4.0f;
-                        sample.flags |= duplex::kFlagBargeIn;
-                        break;
+                if (tokenizer && !item.agent_text.empty()) {
+                    for (int id : tokenizer->encode(item.agent_text)) {
+                        text_ids.push_back(static_cast<int32_t>(id));
                     }
-                    sample.target_text_tokens[f] = text_ids[tok_idx++];
-                    sample.text_loss_weights[f] = 1.0f;
                 }
-                const size_t eos_f = std::min(num_frames - 1, std::max(last_agent, first_agent + tok_idx + 1));
-                if (sample.target_text_tokens[eos_f] == kSil) {
-                    sample.target_text_tokens[eos_f] = kEos;
-                    sample.text_loss_weights[eos_f] = 2.0f;
+#endif
+                if (text_ids.empty() && !item.agent_text.empty()) {
+                    for (unsigned char ch : item.agent_text) {
+                        text_ids.push_back(static_cast<int32_t>(ch));
+                    }
                 }
-            }
 
-            for (size_t f = 1; f < num_frames; ++f) {
-                sample.prev_text_tokens[f] = sample.target_text_tokens[f - 1];
-            }
+                sample.prev_text_tokens.assign(num_frames, kSil);
+                sample.target_text_tokens.assign(num_frames, kSil);
+                sample.prev_tool_tokens.assign(num_frames, kToolPad);
+                sample.target_tool_tokens.assign(num_frames, kToolPad);
+                sample.text_loss_weights.assign(num_frames, 0.25f);
+                sample.tool_loss_weights.assign(num_frames, 0.0f);
 
-            writer.write_sample(sample);
-            total_frames += num_frames;
+                size_t first_agent = num_frames;
+                size_t last_agent = 0;
+                for (size_t f = 0; f < num_frames; ++f) {
+                    if (agent_active[f]) {
+                        if (first_agent == num_frames) first_agent = f;
+                        last_agent = f;
+                    }
+                }
+                if (first_agent == num_frames && !text_ids.empty()) {
+                    size_t last_user = 0;
+                    for (size_t f = 0; f < num_frames; ++f) {
+                        if (user_active[f]) last_user = f;
+                    }
+                    first_agent = std::min(num_frames - 1, last_user + 1);
+                    last_agent = std::min(num_frames - 1, first_agent + text_ids.size() + 1);
+                }
+
+                if (first_agent < num_frames) {
+                    sample.target_text_tokens[first_agent] = kBos;
+                    sample.text_loss_weights[first_agent] = 2.0f;
+                    size_t tok_idx = 0;
+                    for (size_t f = first_agent + 1; f < num_frames && tok_idx < text_ids.size(); ++f) {
+                        if (user_active[f] && agent_active[f]) {
+                            sample.target_text_tokens[f] = kEos;
+                            sample.text_loss_weights[f] = 4.0f;
+                            sample.flags |= duplex::kFlagBargeIn;
+                            break;
+                        }
+                        sample.target_text_tokens[f] = text_ids[tok_idx++];
+                        sample.text_loss_weights[f] = 1.0f;
+                    }
+                    const size_t eos_f = std::min(num_frames - 1, std::max(last_agent, first_agent + tok_idx + 1));
+                    if (sample.target_text_tokens[eos_f] == kSil) {
+                        sample.target_text_tokens[eos_f] = kEos;
+                        sample.text_loss_weights[eos_f] = 2.0f;
+                    }
+                }
+
+                for (size_t f = 1; f < num_frames; ++f) {
+                    sample.prev_text_tokens[f] = sample.target_text_tokens[f - 1];
+                }
+
+                writer.write_sample(sample);
+                total_frames += num_frames;
+            }
         }
         writer.close();
 
