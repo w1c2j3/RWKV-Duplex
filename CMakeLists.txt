@@ -25,6 +25,7 @@ find_package(Threads REQUIRED)
 
 set(DUPLEX_CORE_SOURCES
     cpp/cuda/modality_fusion.cu
+    cpp/cuda/talker_depth_ops.cu
     cpp/src/audio_frontend.cpp
     cpp/src/mock_engines.cpp
     cpp/src/tool_runtime.cpp
@@ -129,7 +130,10 @@ if(WITH_RWKV_LIGHTNING_CUDA)
         target_link_libraries(rwkv_lightning_core PUBLIC ${RWKV_JSON_TARGET})
     endif()
 
-    list(APPEND DUPLEX_CORE_SOURCES cpp/src/lightning_thinker_engine.cu)
+    list(APPEND DUPLEX_CORE_SOURCES
+        cpp/src/lightning_thinker_engine.cu
+        cpp/src/rwkv_mimi_talker.cu
+    )
 
     if(NOT EXISTS "${RWKV_LIGHTNING_CUDA_DIR}/src/model/bf16/model_forward.cu")
         message(FATAL_ERROR
@@ -189,6 +193,7 @@ target_include_directories(duplex_core
 target_link_libraries(duplex_core
     PUBLIC
         CUDA::cudart
+        CUDA::cublas
         Threads::Threads
 )
 
@@ -283,7 +288,19 @@ target_link_libraries(test_duplex_train_ops PRIVATE duplex_train)
 target_compile_options(test_duplex_train_ops PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
 add_test(NAME test_duplex_train_ops COMMAND test_duplex_train_ops)
 
+add_executable(duplex_pack
+    cpp/tools/duplex_pack.cpp
+)
+target_link_libraries(duplex_pack PRIVATE duplex_train)
+target_compile_options(duplex_pack PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+
 if(WITH_RWKV_LIGHTNING_CUDA)
+    add_executable(duplex_train_cli
+        cpp/tools/duplex_train_cli.cpp
+    )
+    target_link_libraries(duplex_train_cli PRIVATE duplex_train)
+    target_compile_options(duplex_train_cli PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+
     add_executable(test_lightning_thinker
         cpp/tests/test_lightning_thinker.cpp
     )
@@ -297,4 +314,11 @@ if(WITH_RWKV_LIGHTNING_CUDA)
     target_link_libraries(test_rwkv7_duplex_trainer PRIVATE duplex_train)
     target_compile_options(test_rwkv7_duplex_trainer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
     add_test(NAME test_rwkv7_duplex_trainer COMMAND test_rwkv7_duplex_trainer)
+
+    add_executable(test_closed_loop_e2e
+        cpp/tests/test_closed_loop_e2e.cpp
+    )
+    target_link_libraries(test_closed_loop_e2e PRIVATE duplex_train)
+    target_compile_options(test_closed_loop_e2e PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+    add_test(NAME test_closed_loop_e2e COMMAND test_closed_loop_e2e)
 endif()

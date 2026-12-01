@@ -191,6 +191,91 @@ inline void load_raw_emb_f16_gpu(
     check_cuda(cudaDeviceSynchronize(), "sync pth raw emb load");
 }
 
+inline std::unique_ptr<GpuTensor> load_optional_tool_head_gpu(
+    const std::string& pth_path,
+    const ModelDims& dims,
+    bool required_if_present_file
+) {
+    if (pth_path.empty() || llm_infer::is_quantized_archive(pth_path)) {
+        return nullptr;
+    }
+    auto archive = llm_infer::PthArchive::open(pth_path, true);
+    if (!archive.ok()) {
+        if (required_if_present_file) {
+            throw std::runtime_error("open tool_head pth failed: " + archive.status().message());
+        }
+        return nullptr;
+    }
+    auto records = llm_infer::parse_pth_tensor_records(archive.value());
+    if (!records.ok()) {
+        if (required_if_present_file) {
+            throw std::runtime_error("parse tool_head pth failed: " + records.status().message());
+        }
+        return nullptr;
+    }
+    const llm_infer::TensorRecord* rec_ptr = nullptr;
+    for (const auto& rec : records.value()) {
+        if (rec.name == "tool_head.weight") {
+            rec_ptr = &rec;
+            break;
+        }
+    }
+    if (!rec_ptr) {
+        if (required_if_present_file) {
+            throw std::runtime_error("tool_head_path missing tensor 'tool_head.weight'");
+        }
+        return nullptr;
+    }
+    if (rec_ptr->shape != std::vector<std::int64_t>{dims.vocab, dims.channels}) {
+        throw std::runtime_error("tool_head.weight shape mismatch");
+    }
+
+    auto tensor = std::make_unique<GpuTensor>();
+    tensor->name = rec_ptr->name;
+    tensor->shape = rec_ptr->shape;
+    tensor->dtype = GpuTensor::DType::F16;
+    const std::size_t elems = static_cast<std::size_t>(dims.vocab) * dims.channels;
+    tensor->f16.resize(elems, "alloc tool_head f16");
+
+    if (rec_ptr->dtype == llm_infer::TensorDType::kBFloat16) {
+        auto loaded = llm_infer::load_tensor_select(archive.value(), *rec_ptr, true, false, false);
+        if (!loaded.ok()) throw std::runtime_error("load tool_head bf16: " + loaded.status().message());
+        DeviceBuffer<std::uint16_t> gpu_bf16;
+        gpu_bf16.resize(elems, "alloc tool_head bf16 staging");
+        check_cuda(
+            cudaMemcpy(gpu_bf16.p, loaded.value().values_bf16.data(),
+                       elems * sizeof(std::uint16_t), cudaMemcpyHostToDevice),
+            "copy tool_head bf16"
+        );
+        rwkv7_v4_bf16_to_f16_launch(
+            nullptr, gpu_bf16.p, reinterpret_cast<std::uint16_t*>(tensor->f16.p),
+            static_cast<long long>(elems)
+        );
+        check_cuda(cudaGetLastError(), "convert tool_head bf16->f16");
+    } else if (rec_ptr->dtype == llm_infer::TensorDType::kFloat16) {
+        auto loaded = llm_infer::load_tensor_select(archive.value(), *rec_ptr, false, true, false);
+        if (!loaded.ok()) throw std::runtime_error("load tool_head f16: " + loaded.status().message());
+        check_cuda(
+            cudaMemcpy(tensor->f16.p, loaded.value().values_f16.data(),
+                       elems * sizeof(std::uint16_t), cudaMemcpyHostToDevice),
+            "copy tool_head f16"
+        );
+    } else {
+        auto loaded = llm_infer::load_tensor_as_float(archive.value(), *rec_ptr);
+        if (!loaded.ok()) throw std::runtime_error("load tool_head f32: " + loaded.status().message());
+        std::vector<std::uint16_t> f16_vals(elems);
+        for (std::size_t i = 0; i < elems; ++i) {
+            f16_vals[i] = llm_infer::float_to_f16_bits(loaded.value().values[i]);
+        }
+        check_cuda(
+            cudaMemcpy(tensor->f16.p, f16_vals.data(), elems * sizeof(std::uint16_t), cudaMemcpyHostToDevice),
+            "copy tool_head f32->f16"
+        );
+    }
+    check_cuda(cudaDeviceSynchronize(), "sync tool_head load");
+    return tensor;
+}
+
 inline GenerationState create_zero_state_b1(
     const ModelDims& dims,
     bool use_wkv32,
@@ -290,19 +375,21 @@ inline void copy_state_from_cache(
     check_cuda(cudaStreamSynchronize(stream), "sync cloned state");
 }
 
-inline int32_t run_duplex_embed_step_b1t1(
+struct B1T1ArenaLayout {
+    PathConfig path;
+    std::shared_ptr<ForwardResources> resources;
+    const rwkv7_miss::GpuLease* uniform_adapter = nullptr;
+    half* x0 = nullptr;
+    half* final_x = nullptr;
+    half* logits_f16 = nullptr;
+};
+
+inline B1T1ArenaLayout prepare_b1t1_layout(
     const CudaWeights& weights,
-    const DeviceBuffer<half>& d_emb_raw,
     bool use_wkv32,
     const std::string& cmix_sparse,
-    const duplex::DuplexConfig& cfg,
-    const half* d_audio_embed,
-    int32_t prev_text_token,
-    int32_t prev_tool_token,
     GenerationState& state,
     DeviceLogits& out_logits,
-    DeviceBuffer<half>& hidden_out,
-    DeviceBuffer<int32_t>& argmax_dev,
     cudaStream_t stream
 ) {
     const auto& dims = weights.dims;
@@ -310,6 +397,53 @@ inline int32_t run_duplex_embed_step_b1t1(
         validate_adapter_dims(*state.adapter, dims);
         state.adapter_gpu = rwkv7_miss::adapter_cache().acquire(*state.adapter, &state.adapter_cold);
     }
+    Case run;
+    run.B = 1;
+    run.T = 1;
+    run.wkv32 = use_wkv32;
+    run.cmix_sparse = cmix_sparse;
+
+    B1T1ArenaLayout layout;
+    layout.path = select_path(run, dims.channels);
+
+    if (!out_logits.backend_workspace) {
+        out_logits.backend_workspace = std::make_shared<ForwardResources>();
+    }
+    layout.resources = std::static_pointer_cast<ForwardResources>(out_logits.backend_workspace);
+    layout.resources->arena.allocate(
+        static_cast<std::size_t>(dims.channels) * 21 +
+        static_cast<std::size_t>(dims.channels) +
+        static_cast<std::size_t>(dims.ffn) +
+        static_cast<std::size_t>(kLowrankMax) * 4 +
+        static_cast<std::size_t>(dims.vocab)
+    );
+    layout.resources->lt_workspace.resize(
+        static_cast<std::size_t>(128) << 20, "alloc duplex cublasLt workspace"
+    );
+
+    layout.uniform_adapter = state.adapter ? state.adapter_gpu.get() : nullptr;
+    if (layout.uniform_adapter && state.adapter->scale == 0.0f) {
+        layout.uniform_adapter = nullptr;
+    }
+    if (layout.uniform_adapter) {
+        refresh_uniform_table(*layout.resources, *layout.uniform_adapter, state.adapter->scale, dims, stream);
+    }
+
+    layout.x0 = layout.resources->arena.take(static_cast<std::size_t>(dims.channels), "x0");
+    return layout;
+}
+
+inline void run_layers_b1t1_from_x0(
+    const CudaWeights& weights,
+    bool use_wkv32,
+    const std::string& cmix_sparse,
+    const B1T1ArenaLayout& layout,
+    GenerationState& state,
+    cudaStream_t stream,
+    half*& out_final_x,
+    half*& out_logits_f16
+) {
+    const auto& dims = weights.dims;
     constexpr int B = 1;
     constexpr int T = 1;
     constexpr int rows = 1;
@@ -321,36 +455,20 @@ inline int32_t run_duplex_embed_step_b1t1(
     const int V = dims.vocab;
     const int F = dims.ffn;
 
+    HalfArena& arena = layout.resources->arena;
+    DeviceBuffer<unsigned char>& lt_workspace = layout.resources->lt_workspace;
+    const PathConfig& path = layout.path;
+    const rwkv7_miss::GpuLease* uniform_adapter = layout.uniform_adapter;
+    auto& resources = layout.resources;
+
     Case run;
     run.B = B;
     run.T = T;
     run.wkv32 = use_wkv32;
     run.cmix_sparse = cmix_sparse;
-    PathConfig path = select_path(run, C);
-
-    if (!out_logits.backend_workspace) {
-        out_logits.backend_workspace = std::make_shared<ForwardResources>();
-    }
-    auto resources = std::static_pointer_cast<ForwardResources>(out_logits.backend_workspace);
-    resources->arena.allocate(
-        static_cast<std::size_t>(rows) * C * 21 +
-        static_cast<std::size_t>(output_rows) * C +
-        static_cast<std::size_t>(rows) * F +
-        static_cast<std::size_t>(rows) * kLowrankMax * 4 +
-        static_cast<std::size_t>(output_rows) * V
-    );
-    resources->lt_workspace.resize(static_cast<std::size_t>(128) << 20, "alloc duplex cublasLt workspace");
-    HalfArena& arena = resources->arena;
-    DeviceBuffer<unsigned char>& lt_workspace = resources->lt_workspace;
-
-    const rwkv7_miss::GpuLease* uniform_adapter = state.adapter ? state.adapter_gpu.get() : nullptr;
-    if (uniform_adapter && state.adapter->scale == 0.0f) uniform_adapter = nullptr;
-    if (uniform_adapter) {
-        refresh_uniform_table(*resources, *uniform_adapter, state.adapter->scale, dims, stream);
-    }
 
     const std::size_t row_elems = static_cast<std::size_t>(rows) * C;
-    half* x0 = arena.take(row_elems, "x0");
+    half* x0 = layout.x0;
     half* x1 = arena.take(row_elems, "x1");
     half* xx0 = arena.take(row_elems, "xx0");
     half* xx1 = arena.take(row_elems, "xx1");
@@ -385,28 +503,6 @@ inline int32_t run_duplex_embed_step_b1t1(
     half* cmix_out = v_base;
     half* final_x = arena.take(static_cast<std::size_t>(output_rows) * C, "final_x");
     half* logits_f16 = arena.take(static_cast<std::size_t>(output_rows) * V, "logits_f16");
-
-    // Step 1: Fused modality fusion + unfolded blocks.0.ln0 directly into x0 on caller's stream
-    check_cuda(
-        duplex::cuda::launch_modality_fusion_ln0(
-            d_audio_embed,
-            d_emb_raw.p,
-            prev_text_token,
-            prev_tool_token,
-            V,
-            cfg.alpha_audio,
-            cfg.beta_text,
-            cfg.gamma_tool,
-            hp(weights.layers[0].ln0_w),
-            hp(weights.layers[0].ln0_b),
-            x0,
-            C,
-            cfg.layer_norm_eps,
-            cfg.keep_ln0_unfolded,
-            stream
-        ),
-        "launch_modality_fusion_ln0"
-    );
 
     rwkv7_v3a_layer_norm_f16_launch(
         stream, rows, C, x0, hp(weights.layers[0].ln1_w), hp(weights.layers[0].ln1_b), xx0, kLnEps
@@ -626,8 +722,100 @@ inline int32_t run_duplex_embed_step_b1t1(
     }
 
     rwkv7_v3a_advance_i32_launch(stream, state.elapsed.p, T, B);
+    state.advanced = true;
+    out_final_x = final_x;
+    out_logits_f16 = logits_f16;
+}
 
-    // Preserve post-ln_out hidden state on GPU for unified RWKV-7 Talker
+inline void compute_head_and_argmax(
+    const CudaWeights& weights,
+    const GpuTensor* head_tensor,
+    DeviceBuffer<unsigned char>& lt_workspace,
+    const half* final_x,
+    half* logits_f16,
+    DeviceLogits& out_logits,
+    DeviceBuffer<int32_t>& argmax_dev,
+    cudaStream_t stream
+) {
+    const int C = weights.dims.channels;
+    const int V = weights.dims.vocab;
+    PathConfig head_path;
+    head_path.rows = 1;
+    head_path.use_batched_rkv = false;
+    head_path.cmix = CmixMode::Dense;
+
+    linear_orig_layout_launch(
+        stream, head_path, LinearGroup::Head, 1, C, V, final_x,
+        head_tensor, lt_workspace.p, lt_workspace.n, logits_f16
+    );
+    check_cuda(cudaGetLastError(), "launch duplex head");
+
+    out_logits.rows = 1;
+    out_logits.vocab_size = V;
+    out_logits.values.resize(static_cast<std::size_t>(V), "alloc duplex logits f32");
+    rwkv7_v4_f16_to_f32_launch(stream, logits_f16, out_logits.values.p, static_cast<std::size_t>(V));
+    check_cuda(cudaGetLastError(), "launch duplex logits f16->f32");
+
+    argmax_dev.resize(1, "alloc duplex argmax");
+    argmax_f32_kernel<<<1, kArgmaxBlockThreads, 0, stream>>>(out_logits.values.p, V, argmax_dev.p);
+    check_cuda(cudaGetLastError(), "launch duplex argmax");
+}
+
+inline void run_duplex_embed_step_b1t1(
+    const CudaWeights& weights,
+    const DeviceBuffer<half>& d_emb_raw,
+    const GpuTensor* tool_head_w,
+    bool use_wkv32,
+    const std::string& cmix_sparse,
+    const duplex::DuplexConfig& cfg,
+    const half* d_audio_embed,
+    int32_t prev_text_token,
+    int32_t prev_tool_token,
+    GenerationState& state,
+    DeviceLogits& out_text_logits,
+    DeviceLogits& out_tool_logits,
+    DeviceBuffer<half>& hidden_out,
+    DeviceBuffer<int32_t>& text_argmax_dev,
+    DeviceBuffer<int32_t>& tool_argmax_dev,
+    int32_t& out_text_tok,
+    int32_t& out_tool_tok,
+    cudaStream_t stream
+) {
+    const auto& dims = weights.dims;
+    const int C = dims.channels;
+    const int V = dims.vocab;
+
+    B1T1ArenaLayout layout = prepare_b1t1_layout(
+        weights, use_wkv32, cmix_sparse, state, out_text_logits, stream
+    );
+
+    check_cuda(
+        duplex::cuda::launch_modality_fusion_ln0(
+            d_audio_embed,
+            d_emb_raw.p,
+            prev_text_token,
+            prev_tool_token,
+            V,
+            cfg.alpha_audio,
+            cfg.beta_text,
+            cfg.gamma_tool,
+            hp(weights.layers[0].ln0_w),
+            hp(weights.layers[0].ln0_b),
+            layout.x0,
+            C,
+            cfg.layer_norm_eps,
+            cfg.keep_ln0_unfolded,
+            stream
+        ),
+        "launch_modality_fusion_ln0"
+    );
+
+    half* final_x = nullptr;
+    half* logits_f16 = nullptr;
+    run_layers_b1t1_from_x0(
+        weights, use_wkv32, cmix_sparse, layout, state, stream, final_x, logits_f16
+    );
+
     hidden_out.resize(static_cast<std::size_t>(C), "alloc duplex hidden_out");
     check_cuda(
         cudaMemcpyAsync(hidden_out.p, final_x, static_cast<std::size_t>(C) * sizeof(half),
@@ -635,34 +823,77 @@ inline int32_t run_duplex_embed_step_b1t1(
         "copy duplex hidden_out"
     );
 
-    PathConfig head_path;
-    head_path.rows = output_rows;
-    head_path.use_batched_rkv = false;
-    head_path.cmix = CmixMode::Dense;
-    linear_orig_layout_launch(
-        stream, head_path, LinearGroup::Head, output_rows, C, V, final_x,
-        weights.head_w, lt_workspace.p, lt_workspace.n, logits_f16
+    compute_head_and_argmax(
+        weights, weights.head_w, layout.resources->lt_workspace, final_x, logits_f16,
+        out_text_logits, text_argmax_dev, stream
     );
-    check_cuda(cudaGetLastError(), "launch duplex head");
 
-    out_logits.rows = output_rows;
-    out_logits.vocab_size = V;
-    out_logits.values.resize(static_cast<std::size_t>(output_rows) * V, "alloc duplex logits f32");
-    rwkv7_v4_f16_to_f32_launch(stream, logits_f16, out_logits.values.p, static_cast<std::size_t>(output_rows) * V);
-    check_cuda(cudaGetLastError(), "launch duplex logits f16->f32");
-
-    argmax_dev.resize(1, "alloc duplex argmax");
-    argmax_f32_kernel<<<1, kArgmaxBlockThreads, 0, stream>>>(out_logits.values.p, V, argmax_dev.p);
-    check_cuda(cudaGetLastError(), "launch duplex argmax");
-
-    int32_t host_tok = 0;
+    int32_t host_text = 0;
+    int32_t host_tool = duplex::to_id(duplex::ControlToken::kToolPad);
     check_cuda(
-        cudaMemcpyAsync(&host_tok, argmax_dev.p, sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
-        "copy duplex argmax D2H"
+        cudaMemcpyAsync(&host_text, text_argmax_dev.p, sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+        "copy duplex text argmax D2H"
     );
+
+    if (tool_head_w != nullptr) {
+        compute_head_and_argmax(
+            weights, tool_head_w, layout.resources->lt_workspace, final_x, logits_f16,
+            out_tool_logits, tool_argmax_dev, stream
+        );
+        check_cuda(
+            cudaMemcpyAsync(&host_tool, tool_argmax_dev.p, sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+            "copy duplex tool argmax D2H"
+        );
+    }
+
     check_cuda(cudaStreamSynchronize(stream), "sync duplex step stream");
-    state.advanced = true;
-    return host_tok;
+    out_text_tok = host_text;
+    out_tool_tok = host_tool;
+}
+
+inline void run_raw_embed_step_b1t1(
+    const CudaWeights& weights,
+    bool use_wkv32,
+    const std::string& cmix_sparse,
+    const half* d_embed_in,
+    bool apply_ln0,
+    GenerationState& state,
+    DeviceLogits& workspace_logits,
+    half* d_hidden_out,
+    cudaStream_t stream
+) {
+    const int C = weights.dims.channels;
+    B1T1ArenaLayout layout = prepare_b1t1_layout(
+        weights, use_wkv32, cmix_sparse, state, workspace_logits, stream
+    );
+
+    if (apply_ln0) {
+        rwkv7_v3a_layer_norm_f16_launch(
+            stream, 1, C, d_embed_in, hp(weights.layers[0].ln0_w),
+            hp(weights.layers[0].ln0_b), layout.x0, kLnEps
+        );
+    } else {
+        check_cuda(
+            cudaMemcpyAsync(layout.x0, d_embed_in, static_cast<std::size_t>(C) * sizeof(half),
+                            cudaMemcpyDeviceToDevice, stream),
+            "copy raw embed x0"
+        );
+    }
+
+    half* final_x = nullptr;
+    half* logits_f16 = nullptr;
+    run_layers_b1t1_from_x0(
+        weights, use_wkv32, cmix_sparse, layout, state, stream, final_x, logits_f16
+    );
+    (void)logits_f16;
+
+    if (d_hidden_out != nullptr) {
+        check_cuda(
+            cudaMemcpyAsync(d_hidden_out, final_x, static_cast<std::size_t>(C) * sizeof(half),
+                            cudaMemcpyDeviceToDevice, stream),
+            "copy raw embed hidden_out"
+        );
+    }
 }
 
 struct EngineCore {
@@ -673,14 +904,17 @@ struct EngineCore {
     duplex::DuplexConfig cfg;
     CudaWeights weights;
     DeviceBuffer<half> d_emb_raw;
+    std::unique_ptr<GpuTensor> tool_head_w;
     std::shared_ptr<const rwkv7_miss::AdapterHandle> peft_adapter;
     std::unordered_map<std::string, GenerationState> prompt_cache;
 
     struct SessionSlot {
         GenerationState state;
         DeviceLogits logits;
+        DeviceLogits tool_logits;
         DeviceBuffer<half> hidden_out;
         DeviceBuffer<int32_t> argmax_dev;
+        DeviceBuffer<int32_t> tool_argmax_dev;
     };
     std::unordered_map<duplex::ILightningThinkerEngine::SessionHandle, SessionSlot> sessions;
     std::mutex mu;
@@ -695,6 +929,12 @@ struct EngineCore {
         cfg.vocab_size = weights.dims.vocab;
 
         load_raw_emb_f16_gpu(opt.model_path, weights.dims, d_emb_raw);
+
+        if (!opt.tool_head_path.empty()) {
+            tool_head_w = load_optional_tool_head_gpu(opt.tool_head_path, weights.dims, true);
+        } else if (opt.load_tool_head_from_model) {
+            tool_head_w = load_optional_tool_head_gpu(opt.model_path, weights.dims, false);
+        }
 
         if (!opt.peft_adapter_path.empty()) {
             auto pkg = rwkv7_miss::load_package(opt.peft_adapter_path);
@@ -784,9 +1024,12 @@ void LightningThinkerEngine::forward_duplex_step(
         throw std::runtime_error("forward_duplex_step: invalid session handle");
     }
     auto& slot = it->second;
-    const int32_t next_tok = rwkv7_server::duplex_detail::run_duplex_embed_step_b1t1(
+    int32_t next_text = 0;
+    int32_t next_tool = to_id(ControlToken::kToolPad);
+    rwkv7_server::duplex_detail::run_duplex_embed_step_b1t1(
         impl_->core.weights,
         impl_->core.d_emb_raw,
+        impl_->core.tool_head_w.get(),
         impl_->core.use_wkv32,
         impl_->core.cmix_sparse,
         impl_->core.cfg,
@@ -795,13 +1038,17 @@ void LightningThinkerEngine::forward_duplex_step(
         prev_tool_token,
         slot.state,
         slot.logits,
+        slot.tool_logits,
         slot.hidden_out,
         slot.argmax_dev,
+        slot.tool_argmax_dev,
+        next_text,
+        next_tool,
         stream
     );
     out.d_hidden_out = slot.hidden_out.p;
-    out.text_token = next_tok;
-    out.tool_token = to_id(ControlToken::kToolPad);
+    out.text_token = next_text;
+    out.tool_token = next_tool;
 }
 
 int LightningThinkerEngine::d_model() const noexcept {
@@ -877,6 +1124,10 @@ int LightningThinkerEngine::num_layers() const noexcept {
     return impl_->core.weights.dims.layers;
 }
 
+bool LightningThinkerEngine::has_tool_head() const noexcept {
+    return impl_->core.tool_head_w != nullptr;
+}
+
 const float* LightningThinkerEngine::last_text_logits_gpu(SessionHandle session) const {
     std::lock_guard<std::mutex> lk(impl_->core.mu);
     auto it = impl_->core.sessions.find(session);
@@ -903,6 +1154,51 @@ void LightningThinkerEngine::copy_last_text_logits_host(
             "copy last_text_logits D2H"
         );
     }
+}
+
+void LightningThinkerEngine::copy_last_tool_logits_host(
+    SessionHandle session,
+    std::vector<float>& out
+) const {
+    std::lock_guard<std::mutex> lk(impl_->core.mu);
+    auto it = impl_->core.sessions.find(session);
+    if (it == impl_->core.sessions.end()) {
+        throw std::runtime_error("copy_last_tool_logits_host: invalid session handle");
+    }
+    const auto& vals = it->second.tool_logits.values;
+    out.resize(vals.n);
+    if (vals.n > 0) {
+        rwkv7_fast_v4::check_cuda(
+            cudaMemcpy(out.data(), vals.p, vals.n * sizeof(float), cudaMemcpyDeviceToHost),
+            "copy last_tool_logits D2H"
+        );
+    }
+}
+
+void LightningThinkerEngine::forward_raw_embed_step(
+    SessionHandle session,
+    const __half* d_embed_in,
+    bool apply_ln0,
+    __half* d_hidden_out,
+    cudaStream_t stream
+) {
+    std::lock_guard<std::mutex> lk(impl_->core.mu);
+    auto it = impl_->core.sessions.find(session);
+    if (it == impl_->core.sessions.end()) {
+        throw std::runtime_error("forward_raw_embed_step: invalid session handle");
+    }
+    auto& slot = it->second;
+    rwkv7_server::duplex_detail::run_raw_embed_step_b1t1(
+        impl_->core.weights,
+        impl_->core.use_wkv32,
+        impl_->core.cmix_sparse,
+        d_embed_in,
+        apply_ln0,
+        slot.state,
+        slot.logits,
+        d_hidden_out,
+        stream
+    );
 }
 
 void LightningThinkerEngine::reference_decode_step(

@@ -12,6 +12,8 @@ namespace duplex {
 
 struct LightningThinkerOptions {
     std::string model_path;
+    std::string tool_head_path;
+    bool load_tool_head_from_model = true;
     bool use_wkv32 = false;
     bool chunk_load = false;
     std::string cmix_sparse = "no-fc";
@@ -65,9 +67,24 @@ public:
 
     int vocab_size() const noexcept;
     int num_layers() const noexcept;
+    bool has_tool_head() const noexcept;
 
     const float* last_text_logits_gpu(SessionHandle session) const;
     void copy_last_text_logits_host(SessionHandle session, std::vector<float>& out) const;
+    void copy_last_tool_logits_host(SessionHandle session, std::vector<float>& out) const;
+
+    /**
+     * Runs a single B=1,T=1 RWKV-7 step directly from an external FP16 GPU embedding
+     * `d_embed_in [C]` (applying `blocks.0.ln0` only when `apply_ln0 == true`),
+     * writing the post-ln_out hidden state [C] into `d_hidden_out` on `stream`.
+     */
+    void forward_raw_embed_step(
+        SessionHandle session,
+        const __half* d_embed_in,
+        bool apply_ln0,
+        __half* d_hidden_out,
+        cudaStream_t stream
+    );
 
     /**
      * Stock rwkv-lightning single-token decode path (using cpu_emb_ln0_f16 +
