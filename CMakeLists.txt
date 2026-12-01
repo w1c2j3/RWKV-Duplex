@@ -130,6 +130,52 @@ if(WITH_RWKV_LIGHTNING_CUDA)
     endif()
 
     list(APPEND DUPLEX_CORE_SOURCES cpp/src/lightning_thinker_engine.cu)
+
+    if(NOT EXISTS "${RWKV_LIGHTNING_CUDA_DIR}/src/model/bf16/model_forward.cu")
+        message(FATAL_ERROR
+            "WITH_RWKV_LIGHTNING_CUDA=ON but src/model/bf16/model_forward.cu was not found under "
+            "RWKV_LIGHTNING_CUDA_DIR='${RWKV_LIGHTNING_CUDA_DIR}'"
+        )
+    endif()
+
+    set(RWKV_BF16_TRAINING_SOURCES
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/backend/bf16/ops.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/backend/bf16/backward_kernels.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/backend/bf16/training_kernels.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/model/bf16/block_forward.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/model/bf16/block_backward.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/model/bf16/model_forward.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/model/bf16/model_backward.cpp
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/miss/training_kernels.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/nora/training_kernels.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/io/bf16_model_loader.cpp
+        ${RWKV_LIGHTNING_CUDA_DIR}/cuda/rwkv7_statepassing_clampw.cu
+        ${RWKV_LIGHTNING_CUDA_DIR}/cuda/rwkv7_statepassing_clampw.cpp
+    )
+
+    add_library(rwkv_bf16_training_core STATIC ${RWKV_BF16_TRAINING_SOURCES})
+    set_target_properties(rwkv_bf16_training_core PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_RUNTIME_LIBRARY Shared
+    )
+    target_include_directories(rwkv_bf16_training_core
+        PUBLIC
+            ${RWKV_LIGHTNING_CUDA_DIR}/include
+        PRIVATE
+            ${RWKV_LIGHTNING_CUDA_DIR}/src
+            ${RWKV_LIGHTNING_CUDA_DIR}/src/utils
+            ${RWKV_LIGHTNING_CUDA_DIR}/src/nora
+    )
+    target_link_libraries(rwkv_bf16_training_core
+        PUBLIC
+            rwkv_lightning_core
+            CUDA::cublas
+            CUDA::cublasLt
+            CUDA::cudart
+    )
 endif()
 
 add_library(duplex_core STATIC ${DUPLEX_CORE_SOURCES})
@@ -172,12 +218,17 @@ target_compile_options(duplex_core
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
 )
 
-add_library(duplex_train STATIC
+set(DUPLEX_TRAIN_SOURCES
     cpp/src/dataset.cpp
     cpp/src/timeline_synthesizer.cpp
     cpp/cuda/duplex_train_ops.cu
     cpp/src/train_step.cpp
 )
+if(WITH_RWKV_LIGHTNING_CUDA)
+    list(APPEND DUPLEX_TRAIN_SOURCES cpp/src/rwkv7_duplex_trainer.cu)
+endif()
+
+add_library(duplex_train STATIC ${DUPLEX_TRAIN_SOURCES})
 
 target_link_libraries(duplex_train
     PUBLIC
@@ -188,6 +239,11 @@ target_link_libraries(duplex_train
 )
 
 if(WITH_RWKV_LIGHTNING_CUDA)
+    target_link_libraries(duplex_train PUBLIC rwkv_bf16_training_core)
+    target_include_directories(duplex_train
+        PRIVATE
+            ${RWKV_LIGHTNING_CUDA_DIR}/include
+    )
     set_property(TARGET duplex_train PROPERTY CUDA_RUNTIME_LIBRARY Shared)
 endif()
 
@@ -234,4 +290,11 @@ if(WITH_RWKV_LIGHTNING_CUDA)
     target_link_libraries(test_lightning_thinker PRIVATE duplex_core)
     target_compile_options(test_lightning_thinker PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
     add_test(NAME test_lightning_thinker COMMAND test_lightning_thinker)
+
+    add_executable(test_rwkv7_duplex_trainer
+        cpp/tests/test_rwkv7_duplex_trainer.cpp
+    )
+    target_link_libraries(test_rwkv7_duplex_trainer PRIVATE duplex_train)
+    target_compile_options(test_rwkv7_duplex_trainer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+    add_test(NAME test_rwkv7_duplex_trainer COMMAND test_rwkv7_duplex_trainer)
 endif()

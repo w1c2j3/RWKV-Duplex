@@ -100,8 +100,17 @@ __device__ void block_reduce_3sums(
     __syncthreads();
 }
 
+__device__ __forceinline__ float emb_to_float(float x) {
+    return x;
+}
+
+__device__ __forceinline__ float emb_to_float(__nv_bfloat16 x) {
+    return __bfloat162float(x);
+}
+
+template <typename EmbT>
 __device__ __forceinline__ float fetch_emb_elem(
-    const float* d_emb_base,
+    const EmbT* d_emb_base,
     const float* d_emb_control,
     int32_t tok,
     int32_t vocab_size,
@@ -114,7 +123,7 @@ __device__ __forceinline__ float fetch_emb_elem(
         return d_emb_control[static_cast<size_t>(tok - control_base) * C + col];
     }
     if (d_emb_base != nullptr && tok >= 0 && tok < vocab_size) {
-        return d_emb_base[static_cast<size_t>(tok) * C + col];
+        return emb_to_float(d_emb_base[static_cast<size_t>(tok) * C + col]);
     }
     return 0.0f;
 }
@@ -124,6 +133,53 @@ __global__ void fp16_to_f32_kernel(const __half* __restrict__ src, float* __rest
     if (idx < n) {
         dst[idx] = __half2float(src[idx]);
     }
+}
+
+__global__ void f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __float2bfloat16_rn(src[idx]);
+    }
+}
+
+__global__ void bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ src, float* __restrict__ dst, size_t n) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __bfloat162float(src[idx]);
+    }
+}
+
+__global__ void scale_f32_kernel(float* __restrict__ buf, size_t n, float scale) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        buf[idx] *= scale;
+    }
+}
+
+__global__ void head_control_grad_bf16_f32_kernel(
+    const __nv_bfloat16* __restrict__ d_grad_logits,
+    const __nv_bfloat16* __restrict__ d_final_norm,
+    float* __restrict__ d_grad_head_control,
+    int32_t N,
+    int32_t V,
+    int32_t C,
+    int32_t control_token_base,
+    int32_t num_control
+) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = static_cast<size_t>(num_control) * C;
+    if (idx >= total) return;
+
+    const int32_t k = static_cast<int32_t>(idx / C);
+    const int32_t c = static_cast<int32_t>(idx % C);
+    const int32_t tok = control_token_base + k;
+    float acc = 0.0f;
+    for (int32_t n = 0; n < N; ++n) {
+        const float dy = __bfloat162float(d_grad_logits[static_cast<size_t>(n) * V + tok]);
+        const float x = __bfloat162float(d_final_norm[static_cast<size_t>(n) * C + c]);
+        acc = fmaf(dy, x, acc);
+    }
+    d_grad_head_control[idx] = acc;
 }
 
 __global__ void add_bias_silu_fwd_kernel(
@@ -199,9 +255,10 @@ __global__ void bias_grad_kernel(
     }
 }
 
+template <typename EmbT>
 __global__ void modality_fusion_ln0_fwd_train_kernel(
     const float* __restrict__ d_audio_proj,
-    const float* __restrict__ d_emb_base,
+    const EmbT* __restrict__ d_emb_base,
     const float* __restrict__ d_emb_control,
     const int32_t* __restrict__ d_prev_text,
     const int32_t* __restrict__ d_prev_tool,
@@ -292,10 +349,11 @@ __global__ void modality_fusion_ln0_fwd_train_kernel(
     }
 }
 
+template <typename EmbT>
 __global__ void modality_fusion_ln0_bwd_train_kernel(
     const float* __restrict__ d_grad_x0,
     const float* __restrict__ d_audio_proj,
-    const float* __restrict__ d_emb_base,
+    const EmbT* __restrict__ d_emb_base,
     const float* __restrict__ d_emb_control,
     const int32_t* __restrict__ d_prev_text,
     const int32_t* __restrict__ d_prev_tool,
@@ -514,6 +572,96 @@ __global__ void adamw_step_kernel(
     }
 }
 
+template <typename EmbT>
+cudaError_t launch_modality_fusion_ln0_fwd_train_impl(
+    const float* d_audio_proj,
+    const EmbT* d_emb_base,
+    const float* d_emb_control,
+    const int32_t* d_prev_text,
+    const int32_t* d_prev_tool,
+    int32_t vocab_size,
+    int32_t control_token_base,
+    int32_t num_control,
+    const float* d_fusion_scalars,
+    const float* d_ln0_weight,
+    const float* d_ln0_bias,
+    float* d_pre_ln_u,
+    float* d_save_mean,
+    float* d_save_inv_std,
+    float* d_out_x0,
+    int32_t N,
+    int32_t C,
+    float eps,
+    bool apply_ln0,
+    cudaStream_t stream
+) {
+    if (N <= 0 || C <= 0 || d_out_x0 == nullptr || d_fusion_scalars == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t smem_bytes = apply_ln0
+        ? static_cast<size_t>(2 * kMaxWarps + 2 + C) * sizeof(float)
+        : static_cast<size_t>(2 * kMaxWarps + 2) * sizeof(float);
+    modality_fusion_ln0_fwd_train_kernel<EmbT><<<N, kTrainBlockThreads, smem_bytes, stream>>>(
+        d_audio_proj, d_emb_base, d_emb_control, d_prev_text, d_prev_tool,
+        vocab_size, control_token_base, num_control, d_fusion_scalars,
+        d_ln0_weight, d_ln0_bias, d_pre_ln_u, d_save_mean, d_save_inv_std,
+        d_out_x0, C, eps, apply_ln0
+    );
+    return cudaGetLastError();
+}
+
+template <typename EmbT>
+cudaError_t launch_modality_fusion_ln0_bwd_train_impl(
+    const float* d_grad_x0,
+    const float* d_audio_proj,
+    const EmbT* d_emb_base,
+    const float* d_emb_control,
+    const int32_t* d_prev_text,
+    const int32_t* d_prev_tool,
+    int32_t vocab_size,
+    int32_t control_token_base,
+    int32_t num_control,
+    const float* d_fusion_scalars,
+    const float* d_ln0_weight,
+    const float* d_pre_ln_u,
+    const float* d_save_mean,
+    const float* d_save_inv_std,
+    float* d_grad_audio_proj,
+    float* d_grad_fusion_scalars,
+    float* d_grad_emb_control,
+    float* d_grad_ln0_weight,
+    float* d_grad_ln0_bias,
+    int32_t N,
+    int32_t C,
+    bool apply_ln0,
+    cudaStream_t stream
+) {
+    if (N <= 0 || C <= 0 || d_grad_x0 == nullptr || d_fusion_scalars == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    auto zero_buf = [stream](float* ptr, size_t elems) -> cudaError_t {
+        if (ptr != nullptr && elems > 0) {
+            return cudaMemsetAsync(ptr, 0, elems * sizeof(float), stream);
+        }
+        return cudaSuccess;
+    };
+    cudaError_t err = cudaSuccess;
+    if ((err = zero_buf(d_grad_fusion_scalars, 3)) != cudaSuccess) return err;
+    if ((err = zero_buf(d_grad_emb_control, static_cast<size_t>(num_control) * C)) != cudaSuccess) return err;
+    if ((err = zero_buf(d_grad_ln0_weight, static_cast<size_t>(C))) != cudaSuccess) return err;
+    if ((err = zero_buf(d_grad_ln0_bias, static_cast<size_t>(C))) != cudaSuccess) return err;
+
+    const size_t smem_bytes = static_cast<size_t>(3 * kMaxWarps + 3) * sizeof(float);
+    modality_fusion_ln0_bwd_train_kernel<EmbT><<<N, kTrainBlockThreads, smem_bytes, stream>>>(
+        d_grad_x0, d_audio_proj, d_emb_base, d_emb_control, d_prev_text, d_prev_tool,
+        vocab_size, control_token_base, num_control, d_fusion_scalars, d_ln0_weight,
+        d_pre_ln_u, d_save_mean, d_save_inv_std, d_grad_audio_proj,
+        d_grad_fusion_scalars, d_grad_emb_control, d_grad_ln0_weight, d_grad_ln0_bias,
+        C, apply_ln0
+    );
+    return cudaGetLastError();
+}
+
 } // namespace
 
 cudaError_t launch_fp16_to_f32(
@@ -525,6 +673,64 @@ cudaError_t launch_fp16_to_f32(
     if (num_elems == 0) return cudaSuccess;
     const int blocks = static_cast<int>((num_elems + kTrainBlockThreads - 1) / kTrainBlockThreads);
     fp16_to_f32_kernel<<<blocks, kTrainBlockThreads, 0, stream>>>(d_src, d_dst, num_elems);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_f32_to_bf16(
+    const float* d_src,
+    __nv_bfloat16* d_dst,
+    size_t num_elems,
+    cudaStream_t stream
+) {
+    if (num_elems == 0) return cudaSuccess;
+    const int blocks = static_cast<int>((num_elems + kTrainBlockThreads - 1) / kTrainBlockThreads);
+    f32_to_bf16_kernel<<<blocks, kTrainBlockThreads, 0, stream>>>(d_src, d_dst, num_elems);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_bf16_to_f32(
+    const __nv_bfloat16* d_src,
+    float* d_dst,
+    size_t num_elems,
+    cudaStream_t stream
+) {
+    if (num_elems == 0) return cudaSuccess;
+    const int blocks = static_cast<int>((num_elems + kTrainBlockThreads - 1) / kTrainBlockThreads);
+    bf16_to_f32_kernel<<<blocks, kTrainBlockThreads, 0, stream>>>(d_src, d_dst, num_elems);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_scale_f32(
+    float* d_buf,
+    size_t num_elems,
+    float scale,
+    cudaStream_t stream
+) {
+    if (num_elems == 0) return cudaSuccess;
+    const int blocks = static_cast<int>((num_elems + kTrainBlockThreads - 1) / kTrainBlockThreads);
+    scale_f32_kernel<<<blocks, kTrainBlockThreads, 0, stream>>>(d_buf, num_elems, scale);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_head_control_grad_bf16_f32(
+    const __nv_bfloat16* d_grad_logits,
+    const __nv_bfloat16* d_final_norm,
+    float* d_grad_head_control,
+    int32_t N,
+    int32_t V,
+    int32_t C,
+    int32_t control_token_base,
+    int32_t num_control,
+    cudaStream_t stream
+) {
+    if (N <= 0 || V <= 0 || C <= 0 || num_control <= 0 || d_grad_head_control == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    const size_t total = static_cast<size_t>(num_control) * C;
+    const int blocks = static_cast<int>((total + kTrainBlockThreads - 1) / kTrainBlockThreads);
+    head_control_grad_bf16_f32_kernel<<<blocks, kTrainBlockThreads, 0, stream>>>(
+        d_grad_logits, d_final_norm, d_grad_head_control, N, V, C, control_token_base, num_control
+    );
     return cudaGetLastError();
 }
 
@@ -616,19 +822,42 @@ cudaError_t launch_modality_fusion_ln0_fwd_train(
     bool apply_ln0,
     cudaStream_t stream
 ) {
-    if (N <= 0 || C <= 0 || d_out_x0 == nullptr || d_fusion_scalars == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    const size_t smem_bytes = apply_ln0
-        ? static_cast<size_t>(2 * kMaxWarps + 2 + C) * sizeof(float)
-        : static_cast<size_t>(2 * kMaxWarps + 2) * sizeof(float);
-    modality_fusion_ln0_fwd_train_kernel<<<N, kTrainBlockThreads, smem_bytes, stream>>>(
+    return launch_modality_fusion_ln0_fwd_train_impl<float>(
         d_audio_proj, d_emb_base, d_emb_control, d_prev_text, d_prev_tool,
         vocab_size, control_token_base, num_control, d_fusion_scalars,
         d_ln0_weight, d_ln0_bias, d_pre_ln_u, d_save_mean, d_save_inv_std,
-        d_out_x0, C, eps, apply_ln0
+        d_out_x0, N, C, eps, apply_ln0, stream
     );
-    return cudaGetLastError();
+}
+
+cudaError_t launch_modality_fusion_ln0_fwd_train_bf16emb(
+    const float* d_audio_proj,
+    const __nv_bfloat16* d_emb_base,
+    const float* d_emb_control,
+    const int32_t* d_prev_text,
+    const int32_t* d_prev_tool,
+    int32_t vocab_size,
+    int32_t control_token_base,
+    int32_t num_control,
+    const float* d_fusion_scalars,
+    const float* d_ln0_weight,
+    const float* d_ln0_bias,
+    float* d_pre_ln_u,
+    float* d_save_mean,
+    float* d_save_inv_std,
+    float* d_out_x0,
+    int32_t N,
+    int32_t C,
+    float eps,
+    bool apply_ln0,
+    cudaStream_t stream
+) {
+    return launch_modality_fusion_ln0_fwd_train_impl<__nv_bfloat16>(
+        d_audio_proj, d_emb_base, d_emb_control, d_prev_text, d_prev_tool,
+        vocab_size, control_token_base, num_control, d_fusion_scalars,
+        d_ln0_weight, d_ln0_bias, d_pre_ln_u, d_save_mean, d_save_inv_std,
+        d_out_x0, N, C, eps, apply_ln0, stream
+    );
 }
 
 cudaError_t launch_modality_fusion_ln0_bwd_train(
@@ -656,30 +885,47 @@ cudaError_t launch_modality_fusion_ln0_bwd_train(
     bool apply_ln0,
     cudaStream_t stream
 ) {
-    if (N <= 0 || C <= 0 || d_grad_x0 == nullptr || d_fusion_scalars == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    auto zero_buf = [stream](float* ptr, size_t elems) -> cudaError_t {
-        if (ptr != nullptr && elems > 0) {
-            return cudaMemsetAsync(ptr, 0, elems * sizeof(float), stream);
-        }
-        return cudaSuccess;
-    };
-    cudaError_t err = cudaSuccess;
-    if ((err = zero_buf(d_grad_fusion_scalars, 3)) != cudaSuccess) return err;
-    if ((err = zero_buf(d_grad_emb_control, static_cast<size_t>(num_control) * C)) != cudaSuccess) return err;
-    if ((err = zero_buf(d_grad_ln0_weight, static_cast<size_t>(C))) != cudaSuccess) return err;
-    if ((err = zero_buf(d_grad_ln0_bias, static_cast<size_t>(C))) != cudaSuccess) return err;
-
-    const size_t smem_bytes = static_cast<size_t>(3 * kMaxWarps + 3) * sizeof(float);
-    modality_fusion_ln0_bwd_train_kernel<<<N, kTrainBlockThreads, smem_bytes, stream>>>(
+    return launch_modality_fusion_ln0_bwd_train_impl<float>(
         d_grad_x0, d_audio_proj, d_emb_base, d_emb_control, d_prev_text, d_prev_tool,
         vocab_size, control_token_base, num_control, d_fusion_scalars, d_ln0_weight,
         d_pre_ln_u, d_save_mean, d_save_inv_std, d_grad_audio_proj,
         d_grad_fusion_scalars, d_grad_emb_control, d_grad_ln0_weight, d_grad_ln0_bias,
-        C, apply_ln0
+        N, C, apply_ln0, stream
     );
-    return cudaGetLastError();
+}
+
+cudaError_t launch_modality_fusion_ln0_bwd_train_bf16emb(
+    const float* d_grad_x0,
+    const float* d_audio_proj,
+    const __nv_bfloat16* d_emb_base,
+    const float* d_emb_control,
+    const int32_t* d_prev_text,
+    const int32_t* d_prev_tool,
+    int32_t vocab_size,
+    int32_t control_token_base,
+    int32_t num_control,
+    const float* d_fusion_scalars,
+    const float* d_ln0_weight,
+    const float* d_pre_ln_u,
+    const float* d_save_mean,
+    const float* d_save_inv_std,
+    float* d_grad_audio_proj,
+    float* d_grad_fusion_scalars,
+    float* d_grad_emb_control,
+    float* d_grad_ln0_weight,
+    float* d_grad_ln0_bias,
+    int32_t N,
+    int32_t C,
+    bool apply_ln0,
+    cudaStream_t stream
+) {
+    return launch_modality_fusion_ln0_bwd_train_impl<__nv_bfloat16>(
+        d_grad_x0, d_audio_proj, d_emb_base, d_emb_control, d_prev_text, d_prev_tool,
+        vocab_size, control_token_base, num_control, d_fusion_scalars, d_ln0_weight,
+        d_pre_ln_u, d_save_mean, d_save_inv_std, d_grad_audio_proj,
+        d_grad_fusion_scalars, d_grad_emb_control, d_grad_ln0_weight, d_grad_ln0_bias,
+        N, C, apply_ln0, stream
+    );
 }
 
 cudaError_t launch_weighted_ce_fwd_bwd_f32(
