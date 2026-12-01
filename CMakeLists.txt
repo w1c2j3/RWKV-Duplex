@@ -229,10 +229,14 @@ set(DUPLEX_TRAIN_SOURCES
     cpp/src/dataset.cpp
     cpp/src/timeline_synthesizer.cpp
     cpp/cuda/duplex_train_ops.cu
+    cpp/cuda/talker_depth_train_ops.cu
     cpp/src/train_step.cpp
 )
 if(WITH_RWKV_LIGHTNING_CUDA)
-    list(APPEND DUPLEX_TRAIN_SOURCES cpp/src/rwkv7_duplex_trainer.cu)
+    list(APPEND DUPLEX_TRAIN_SOURCES
+        cpp/src/rwkv7_duplex_trainer.cu
+        cpp/src/talker_depth_trainer.cu
+    )
 endif()
 
 add_library(duplex_train STATIC ${DUPLEX_TRAIN_SOURCES})
@@ -290,6 +294,13 @@ target_link_libraries(test_duplex_train_ops PRIVATE duplex_train)
 target_compile_options(test_duplex_train_ops PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
 add_test(NAME test_duplex_train_ops COMMAND test_duplex_train_ops)
 
+add_executable(test_talker_depth_train_ops
+    cpp/tests/test_talker_depth_train_ops.cu
+)
+target_link_libraries(test_talker_depth_train_ops PRIVATE duplex_train)
+target_compile_options(test_talker_depth_train_ops PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+add_test(NAME test_talker_depth_train_ops COMMAND test_talker_depth_train_ops)
+
 add_executable(duplex_pack
     cpp/tools/duplex_pack.cpp
 )
@@ -302,6 +313,12 @@ if(WITH_RWKV_LIGHTNING_CUDA)
     )
     target_link_libraries(duplex_train_cli PRIVATE duplex_train)
     target_compile_options(duplex_train_cli PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+
+    add_executable(duplex_talker_train_cli
+        cpp/tools/duplex_talker_train_cli.cpp
+    )
+    target_link_libraries(duplex_talker_train_cli PRIVATE duplex_train)
+    target_compile_options(duplex_talker_train_cli PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
 
     add_executable(duplex_bench_real
         cpp/tools/duplex_bench_real.cpp
@@ -322,6 +339,13 @@ if(WITH_RWKV_LIGHTNING_CUDA)
     target_link_libraries(test_rwkv7_duplex_trainer PRIVATE duplex_train)
     target_compile_options(test_rwkv7_duplex_trainer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
     add_test(NAME test_rwkv7_duplex_trainer COMMAND test_rwkv7_duplex_trainer)
+
+    add_executable(test_talker_depth_trainer
+        cpp/tests/test_talker_depth_trainer.cpp
+    )
+    target_link_libraries(test_talker_depth_trainer PRIVATE duplex_train)
+    target_compile_options(test_talker_depth_trainer PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+    add_test(NAME test_talker_depth_trainer COMMAND test_talker_depth_trainer)
 
     add_executable(test_closed_loop_e2e
         cpp/tests/test_closed_loop_e2e.cpp

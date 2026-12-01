@@ -229,6 +229,7 @@ struct LightningRwkvMimiTalker::Impl {
 
         LightningThinkerOptions bb_opts;
         bb_opts.model_path = opts.talker_model_path;
+        bb_opts.duplex_checkpoint_path = opts.depth_weights_path;
         bb_opts.load_tool_head_from_model = false;
         bb_opts.use_wkv32 = opts.use_wkv32;
         bb_opts.cmix_sparse = opts.cmix_sparse;
