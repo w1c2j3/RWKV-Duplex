@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace duplex {
 
@@ -64,6 +65,7 @@ public:
 
     DuplexTrainStepMetrics train_step_sample(const DuplexSample& sample);
     float evaluate_sample(const DuplexSample& sample);
+    void forward_sample_logits(const DuplexSample& sample, std::vector<float>& out_logits_txv);
 
     void export_duplex_checkpoint_pth(const std::string& output_path) const;
     void load_duplex_checkpoint_pth(const std::string& checkpoint_path);

@@ -63,6 +63,8 @@ if(WITH_RWKV_LIGHTNING_CUDA)
         ${RWKV_LIGHTNING_CUDA_DIR}/src/io/pth_archive.cpp
         ${RWKV_LIGHTNING_CUDA_DIR}/src/io/pth_tensor.cpp
         ${RWKV_LIGHTNING_CUDA_DIR}/src/io/pth_writer.cpp
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/utils/tokenizer.cpp
+        ${RWKV_LIGHTNING_CUDA_DIR}/src/inference/rwkv_tokenizer.cpp
         ${RWKV_LIGHTNING_CUDA_DIR}/quant/modeling/rwkv_quantized.cpp
         ${RWKV_LIGHTNING_CUDA_DIR}/src/miss/kernels.cu
         ${RWKV_LIGHTNING_CUDA_DIR}/src/nora/kernels.cu

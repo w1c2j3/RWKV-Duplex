@@ -1220,6 +1220,18 @@ struct DuplexRwkv7Trainer::Impl {
         }
         return out;
     }
+
+    void forward_sample_logits(const DuplexSample& sample, std::vector<float>& out_logits_txv) {
+        int32_t T = 0;
+        double valid_weight_sum = 0.0;
+        forward_frontend_and_backbone(sample, /*record_tape=*/false, T, valid_weight_sum);
+        const size_t total = static_cast<size_t>(T) * static_cast<size_t>(V);
+        const std::vector<uint16_t> bf16_bits = download_bf16_slice(logits_bf16.p, total);
+        out_logits_txv.resize(total);
+        for (size_t i = 0; i < total; ++i) {
+            out_logits_txv[i] = llm_infer::bf16_bits_to_float(bf16_bits[i]);
+        }
+    }
 };
 
 DuplexRwkv7Trainer::DuplexRwkv7Trainer(const DuplexRwkv7TrainConfig& cfg)
@@ -1235,6 +1247,13 @@ float DuplexRwkv7Trainer::evaluate_sample(const DuplexSample& sample) {
     int32_t T = 0;
     double valid_weight_sum = 0.0;
     return impl_->forward_frontend_and_backbone(sample, /*record_tape=*/false, T, valid_weight_sum);
+}
+
+void DuplexRwkv7Trainer::forward_sample_logits(
+    const DuplexSample& sample,
+    std::vector<float>& out_logits_txv
+) {
+    impl_->forward_sample_logits(sample, out_logits_txv);
 }
 
 void DuplexRwkv7Trainer::export_duplex_checkpoint_pth(const std::string& output_path) const {

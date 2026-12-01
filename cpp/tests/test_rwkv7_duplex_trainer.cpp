@@ -457,6 +457,110 @@ int main() {
         cudaStreamDestroy(st);
     }
 
+    // 7. Cross-precision parity test: Trainer BF16 forward vs Overlay Inference FP16 forward
+    {
+        std::vector<float> train_logits;
+        trainer.forward_sample_logits(loaded_barge, train_logits);
+        const int T = loaded_barge.num_frames;
+        TEST_CHECK(static_cast<int>(train_logits.size()) == T * kVocab);
+
+        duplex::LightningThinkerOptions ov_opts;
+        ov_opts.model_path = base_pth;
+        ov_opts.duplex_checkpoint_path = ckpt_pth;
+        ov_opts.cmix_sparse = "off";
+        ov_opts.use_wkv32 = true;
+        ov_opts.duplex_cfg.keep_ln0_unfolded = true;
+        auto ov_engine = std::make_unique<duplex::LightningThinkerEngine>(ov_opts);
+
+        cudaStream_t st = nullptr;
+        TEST_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+
+        __half* d_feat = nullptr;
+        __half* d_proj_emb = nullptr;
+        TEST_CHECK(cudaMalloc(&d_feat, static_cast<size_t>(kAudioFeatDim) * sizeof(__half)) == cudaSuccess);
+        TEST_CHECK(cudaMalloc(&d_proj_emb, static_cast<size_t>(kChannels) * sizeof(__half)) == cudaSuccess);
+
+        auto sess = ov_engine->create_session("zero");
+        double min_cos_sim = 1.0;
+        float worst_max_abs_err = 0.0f;
+        double worst_mean_abs_err = 0.0;
+        int argmax_matches = 0;
+
+        for (int t = 0; t < T; ++t) {
+            const uint16_t* frame_feat =
+                loaded_barge.audio_feat_fp16.data() + static_cast<size_t>(t) * kAudioFeatDim;
+            TEST_CHECK(
+                cudaMemcpyAsync(
+                    d_feat,
+                    frame_feat,
+                    static_cast<size_t>(kAudioFeatDim) * sizeof(__half),
+                    cudaMemcpyHostToDevice,
+                    st
+                ) == cudaSuccess
+            );
+            ov_engine->project_audio_features_gpu(d_feat, d_proj_emb, st);
+
+            duplex::ThinkerStepOutput out;
+            ov_engine->forward_duplex_step(
+                sess,
+                d_proj_emb,
+                loaded_barge.prev_text_tokens[static_cast<size_t>(t)],
+                loaded_barge.prev_tool_tokens[static_cast<size_t>(t)],
+                out,
+                st
+            );
+
+            std::vector<float> inf_logits;
+            ov_engine->copy_last_text_logits_host(sess, inf_logits);
+            TEST_CHECK(static_cast<int>(inf_logits.size()) == kVocab);
+
+            const float* tr = train_logits.data() + static_cast<size_t>(t) * kVocab;
+            float max_abs = 0.0f;
+            double sum_abs = 0.0;
+            double dot = 0.0;
+            double norm_tr = 0.0;
+            double norm_inf = 0.0;
+            int32_t tr_arg = 0;
+            float tr_best = tr[0];
+            for (int v = 0; v < kVocab; ++v) {
+                const float a = tr[v];
+                const float b = inf_logits[static_cast<size_t>(v)];
+                TEST_CHECK(std::isfinite(a) && std::isfinite(b));
+                if (a > tr_best) {
+                    tr_best = a;
+                    tr_arg = v;
+                }
+                const float diff = std::fabs(a - b);
+                max_abs = std::max(max_abs, diff);
+                sum_abs += static_cast<double>(diff);
+                dot += static_cast<double>(a) * static_cast<double>(b);
+                norm_tr += static_cast<double>(a) * static_cast<double>(a);
+                norm_inf += static_cast<double>(b) * static_cast<double>(b);
+            }
+            const double cos_sim =
+                (norm_tr > 0.0 && norm_inf > 0.0) ? (dot / (std::sqrt(norm_tr) * std::sqrt(norm_inf))) : 0.0;
+            min_cos_sim = std::min(min_cos_sim, cos_sim);
+            worst_max_abs_err = std::max(worst_max_abs_err, max_abs);
+            worst_mean_abs_err = std::max(worst_mean_abs_err, sum_abs / static_cast<double>(kVocab));
+            if (tr_arg == out.text_token) {
+                ++argmax_matches;
+            }
+        }
+
+        std::printf(
+            "[CrossPrecision Parity] frames=%d min_cos_sim=%.6f worst_max_abs=%.6f worst_mean_abs=%.6f argmax_match=%d/%d\n",
+            T, min_cos_sim, worst_max_abs_err, worst_mean_abs_err, argmax_matches, T
+        );
+        TEST_CHECK(min_cos_sim > 0.999);
+        TEST_CHECK(worst_max_abs_err < 0.25f);
+        TEST_CHECK(argmax_matches == T);
+
+        ov_engine->destroy_session(sess);
+        cudaFree(d_feat);
+        cudaFree(d_proj_emb);
+        cudaStreamDestroy(st);
+    }
+
     std::printf("[ALL PASS] End-to-end RWKV-7 BF16 + MiSS + FrontEnd GPU trainer verified\n");
     return 0;
 }
