@@ -109,13 +109,35 @@ int main(int argc, char** argv) {
     }
 
     try {
-        duplex::DuplexShardReader reader(shard_path);
-        const size_t n_samples = reader.num_samples();
-        if (n_samples == 0) {
-            std::fprintf(stderr, "Shard has 0 samples: %s\n", shard_path.c_str());
+        std::vector<std::unique_ptr<duplex::DuplexShardReader>> readers;
+        std::vector<std::pair<size_t, size_t>> sample_index; // (reader_idx, local_sample_idx)
+        {
+            size_t start = 0;
+            while (start <= shard_path.size()) {
+                const size_t comma = shard_path.find(',', start);
+                const std::string sp = (comma == std::string::npos)
+                    ? shard_path.substr(start)
+                    : shard_path.substr(start, comma - start);
+                if (!sp.empty()) {
+                    auto r = std::make_unique<duplex::DuplexShardReader>(sp);
+                    const size_t ridx = readers.size();
+                    for (size_t k = 0; k < r->num_samples(); ++k) {
+                        sample_index.emplace_back(ridx, k);
+                    }
+                    readers.push_back(std::move(r));
+                }
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
+        const size_t n_samples = sample_index.size();
+        if (n_samples == 0 || readers.empty()) {
+            std::fprintf(stderr, "Shard(s) have 0 samples: %s\n", shard_path.c_str());
             return 1;
         }
-        cfg.audio_feat_dim = static_cast<int>(reader.audio_feat_dim());
+        cfg.audio_feat_dim = static_cast<int>(readers[0]->audio_feat_dim());
+        std::printf("[duplex_train_cli] loaded %zu shard(s), total train samples=%zu\n",
+                    readers.size(), n_samples);
         const float base_lr = cfg.lr;
         const float base_miss_lr = cfg.miss_lr;
 
@@ -156,9 +178,10 @@ int main(int argc, char** argv) {
             const float mult = compute_lr_mult(step, steps, warmup_steps, min_lr_ratio);
             trainer.set_learning_rates(base_lr * mult, base_miss_lr * mult);
 
-            const auto sample = reader.read_sample(order[pos]);
+            const auto [ridx, sidx] = sample_index[order[pos]];
+            const auto sample = readers[ridx]->read_sample(sidx);
             const auto m = trainer.train_step_sample(sample);
-            if (step < 5 || (step + 1) % 10 == 0 || step + 1 == steps) {
+            if (step < 5 || (step + 1) % 100 == 0 || step + 1 == steps) {
                 std::printf(
                     "[step %d/%d] sample=%s lr=%.2e loss=%.4f grad(w1=%.2f w2=%.2f fusion=%.3f "
                     "emb=%.2f head=%.2f miss=%.2f total=%.2f) clipped=%d applied=%d\n",

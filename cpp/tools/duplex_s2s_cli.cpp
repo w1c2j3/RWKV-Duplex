@@ -19,7 +19,9 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <random>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -30,9 +32,63 @@ void print_usage(const char* prog) {
         "          --in-wav <user.wav> --out-wav <agent.wav>\n"
         "          [--thinker-ckpt <duplex_ckpt.pth>] [--talker <rwkv7_talker.pth>]\n"
         "          [--talker-ckpt <talker_depth_ckpt.pth>] [--vocab src/rwkv/rwkv_vocab_v20230424.txt]\n"
-        "          [--cmix-sparse no-fc] [--force-speak-after <frame_idx>]\n",
+        "          [--cmix-sparse no-fc] [--temperature 0.0] [--top-p 0.9] [--rep-penalty 1.15]\n"
+        "          [--seed 42] [--force-speak-after <frame_idx>]\n",
         prog
     );
+}
+
+int32_t sample_logits_top_p(
+    std::vector<float>& logits,
+    const std::unordered_map<int32_t, int>& recent_counts,
+    float temperature,
+    float top_p,
+    float rep_penalty,
+    std::mt19937& rng
+) {
+    const int V = static_cast<int>(logits.size());
+    if (rep_penalty > 1.0f) {
+        for (const auto& [tok, cnt] : recent_counts) {
+            if (tok >= 0 && tok < V && !duplex::is_control_token(tok) && cnt > 0) {
+                float& v = logits[static_cast<size_t>(tok)];
+                v = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+            }
+        }
+    }
+    if (temperature <= 1e-5f) {
+        return static_cast<int32_t>(std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
+    }
+    float max_v = logits[0];
+    for (float v : logits) max_v = std::max(max_v, v);
+    const float inv_t = 1.0f / temperature;
+    std::vector<std::pair<float, int32_t>> probs;
+    probs.reserve(64);
+    double sum_exp = 0.0;
+    for (int i = 0; i < V; ++i) {
+        const float e = std::exp((logits[static_cast<size_t>(i)] - max_v) * inv_t);
+        sum_exp += static_cast<double>(e);
+        if (e > 1e-6f) probs.emplace_back(e, i);
+    }
+    if (probs.empty()) {
+        return static_cast<int32_t>(std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
+    }
+    std::sort(probs.begin(), probs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    const double cutoff = std::clamp(static_cast<double>(top_p), 0.05, 1.0) * sum_exp;
+    double cum = 0.0;
+    size_t keep = 0;
+    for (; keep < probs.size(); ++keep) {
+        cum += static_cast<double>(probs[keep].first);
+        if (cum >= cutoff) { ++keep; break; }
+    }
+    keep = std::max<size_t>(1, keep);
+    std::uniform_real_distribution<double> uni(0.0, cum);
+    const double r = uni(rng);
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; ++i) {
+        acc += static_cast<double>(probs[i].first);
+        if (acc >= r) return probs[i].second;
+    }
+    return probs[0].second;
 }
 
 } // namespace
@@ -47,6 +103,10 @@ int main(int argc, char** argv) {
     std::string out_wav_path;
     std::string vocab_path = "src/rwkv/rwkv_vocab_v20230424.txt";
     std::string cmix_sparse = "no-fc";
+    float temperature = 0.0f;
+    float top_p = 0.9f;
+    float rep_penalty = 1.15f;
+    uint32_t seed = 42;
     int force_speak_after = -1;
 
     for (int i = 1; i < argc; ++i) {
@@ -72,6 +132,14 @@ int main(int argc, char** argv) {
             vocab_path = argv[++i];
         } else if (arg == "--cmix-sparse" && i + 1 < argc) {
             cmix_sparse = argv[++i];
+        } else if (arg == "--temperature" && i + 1 < argc) {
+            temperature = std::stof(argv[++i]);
+        } else if (arg == "--top-p" && i + 1 < argc) {
+            top_p = std::stof(argv[++i]);
+        } else if (arg == "--rep-penalty" && i + 1 < argc) {
+            rep_penalty = std::stof(argv[++i]);
+        } else if (arg == "--seed" && i + 1 < argc) {
+            seed = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--force-speak-after" && i + 1 < argc) {
             force_speak_after = std::stoi(argv[++i]);
         } else {
@@ -148,6 +216,9 @@ int main(int argc, char** argv) {
 
         int32_t prev_text = duplex::to_id(duplex::ControlToken::kDuplexSil);
         const int32_t tool_pad = duplex::to_id(duplex::ControlToken::kToolPad);
+        std::mt19937 rng(seed);
+        std::unordered_map<int32_t, int> recent_counts;
+        std::vector<float> host_logits;
 
         for (size_t f = 0; f < num_frames; ++f) {
             const float* in_frame = pcm_16k.data() + f * duplex::kInputFrameSamples;
@@ -159,7 +230,20 @@ int main(int argc, char** argv) {
             duplex::ThinkerStepOutput th_out;
             thinker->forward_duplex_step(sess, d_audio_embed, prev_text, tool_pad, th_out, stream);
 
-            int32_t talk_tok = th_out.text_token;
+            int32_t sampled_tok = th_out.text_token;
+            if (temperature > 1e-5f || rep_penalty > 1.0f) {
+                thinker->copy_last_text_logits_host(sess, host_logits);
+                sampled_tok = sample_logits_top_p(
+                    host_logits, recent_counts, temperature, top_p, rep_penalty, rng
+                );
+            }
+            if (duplex::is_speech_text_token(sampled_tok)) {
+                recent_counts[sampled_tok] += 1;
+            } else if (sampled_tok == duplex::to_id(duplex::ControlToken::kAgentEos)) {
+                recent_counts.clear();
+            }
+
+            int32_t talk_tok = sampled_tok;
             if (force_speak_after >= 0 && static_cast<int>(f) >= force_speak_after &&
                 !duplex::is_speech_text_token(talk_tok)) {
                 talk_tok = (static_cast<int>(f) == force_speak_after)
@@ -182,10 +266,10 @@ int main(int argc, char** argv) {
             const auto t1 = std::chrono::steady_clock::now();
             lat_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
 
-            if (duplex::is_speech_text_token(th_out.text_token)) {
-                emitted_text_ids.push_back(static_cast<int>(th_out.text_token));
+            if (duplex::is_speech_text_token(sampled_tok)) {
+                emitted_text_ids.push_back(static_cast<int>(sampled_tok));
             }
-            prev_text = th_out.text_token;
+            prev_text = sampled_tok;
         }
 
         duplex::write_wav_pcm16(out_wav_path, out_pcm_24k.data(), out_pcm_24k.size(), duplex::kOutputSampleRate);
