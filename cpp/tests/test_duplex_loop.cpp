@@ -7,14 +7,23 @@
 #include "duplex/types.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <thread>
 #include <vector>
+
+#define TEST_CHECK(cond)                                                            \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            std::fprintf(stderr, "CHECK FAILED %s:%d: %s\n", __FILE__, __LINE__,    \
+                         #cond);                                                    \
+            std::exit(1);                                                           \
+        }                                                                           \
+    } while (0)
 
 namespace {
 
@@ -43,36 +52,36 @@ float max_abs(const float* data, size_t n) {
 
 void test_ring_buffer() {
     duplex::SpscRingBuffer<int> rb(8);
-    assert(rb.capacity() == 8);
-    assert(rb.available_read() == 0);
-    assert(rb.available_write() == 8);
+    TEST_CHECK(rb.capacity() == 8);
+    TEST_CHECK(rb.available_read() == 0);
+    TEST_CHECK(rb.available_write() == 8);
 
     const int in1[6] = {1, 2, 3, 4, 5, 6};
-    assert(rb.push(in1, 6) == 6);
-    assert(rb.available_read() == 6);
-    assert(rb.available_write() == 2);
+    TEST_CHECK(rb.push(in1, 6) == 6);
+    TEST_CHECK(rb.available_read() == 6);
+    TEST_CHECK(rb.available_write() == 2);
 
     int out1[4] = {};
-    assert(rb.pop(out1, 4) == 4);
-    assert(out1[0] == 1 && out1[3] == 4);
-    assert(rb.available_read() == 2);
+    TEST_CHECK(rb.pop(out1, 4) == 4);
+    TEST_CHECK(out1[0] == 1 && out1[3] == 4);
+    TEST_CHECK(rb.available_read() == 2);
 
     // Wrap-around push
     const int in2[6] = {7, 8, 9, 10, 11, 12};
-    assert(rb.push(in2, 6) == 6);
-    assert(rb.available_read() == 8);
-    assert(rb.available_write() == 0);
+    TEST_CHECK(rb.push(in2, 6) == 6);
+    TEST_CHECK(rb.available_read() == 8);
+    TEST_CHECK(rb.available_write() == 0);
 
     int out2[8] = {};
-    assert(rb.pop(out2, 8) == 8);
+    TEST_CHECK(rb.pop(out2, 8) == 8);
     const int expected[8] = {5, 6, 7, 8, 9, 10, 11, 12};
     for (int i = 0; i < 8; ++i) {
-        assert(out2[i] == expected[i]);
+        TEST_CHECK(out2[i] == expected[i]);
     }
 
     rb.push(in1, 3);
     rb.clear();
-    assert(rb.available_read() == 0);
+    TEST_CHECK(rb.available_read() == 0);
     std::printf("[Pass] SpscRingBuffer wrap-around & clear\n");
 }
 
@@ -80,11 +89,11 @@ void test_cosine_fade_out() {
     std::vector<float> pcm(duplex::kFadeOutSamples, 1.0f);
     duplex::apply_cosine_fade_out(pcm.data(), pcm.size());
 
-    assert(std::fabs(pcm.front() - 1.0f) < 1e-6f);
-    assert(std::fabs(pcm.back()) < 1e-6f);
+    TEST_CHECK(std::fabs(pcm.front() - 1.0f) < 1e-6f);
+    TEST_CHECK(std::fabs(pcm.back()) < 1e-6f);
     for (size_t i = 1; i < pcm.size(); ++i) {
-        assert(!std::isnan(pcm[i]) && !std::isinf(pcm[i]));
-        assert(pcm[i] <= pcm[i - 1] + 1e-6f);
+        TEST_CHECK(!std::isnan(pcm[i]) && !std::isinf(pcm[i]));
+        TEST_CHECK(pcm[i] <= pcm[i - 1] + 1e-6f);
     }
     std::printf("[Pass] apply_cosine_fade_out (%d samples)\n", duplex::kFadeOutSamples);
 }
@@ -105,7 +114,7 @@ void test_sync_closed_loop_phases() {
     bool weather_called = false;
     pipeline->tool_runtime().register_tool("weather", [&](const std::string& payload) {
         weather_called = true;
-        assert(payload.find("Beijing") != std::string::npos);
+        TEST_CHECK(payload.find("Beijing") != std::string::npos);
         return R"({"temp":"18C","cond":"clear"})";
     });
     pipeline->tool_runtime().start();
@@ -119,9 +128,9 @@ void test_sync_closed_loop_phases() {
     for (int i = 0; i < 6; ++i) {
         duplex::FrameTrace tr;
         pipeline->step_frame(sil.data(), out_pcm.data(), &tr);
-        assert(tr.text_token == duplex::to_id(duplex::ControlToken::kDuplexSil));
-        assert(tr.talker_out.is_silent);
-        assert(max_abs(out_pcm.data(), out_pcm.size()) == 0.0f);
+        TEST_CHECK(tr.text_token == duplex::to_id(duplex::ControlToken::kDuplexSil));
+        TEST_CHECK(tr.talker_out.is_silent);
+        TEST_CHECK(max_abs(out_pcm.data(), out_pcm.size()) == 0.0f);
         frame_totals_us.push_back(tr.metrics.total_us);
     }
 
@@ -129,21 +138,21 @@ void test_sync_closed_loop_phases() {
     for (int i = 0; i < 5; ++i) {
         duplex::FrameTrace tr;
         pipeline->step_frame(speech.data(), out_pcm.data(), &tr);
-        assert(tr.text_token == duplex::to_id(duplex::ControlToken::kDuplexSil));
+        TEST_CHECK(tr.text_token == duplex::to_id(duplex::ControlToken::kDuplexSil));
         frame_totals_us.push_back(tr.metrics.total_us);
     }
 
     duplex::FrameTrace tr_sil1, tr_bos;
     pipeline->step_frame(sil.data(), out_pcm.data(), &tr_sil1);
-    assert(tr_sil1.text_token == duplex::to_id(duplex::ControlToken::kDuplexSil));
+    TEST_CHECK(tr_sil1.text_token == duplex::to_id(duplex::ControlToken::kDuplexSil));
 
     pipeline->step_frame(sil.data(), out_pcm.data(), &tr_bos);
-    assert(tr_bos.text_token == duplex::to_id(duplex::ControlToken::kAgentBos));
-    assert(!tr_bos.talker_out.is_silent);
+    TEST_CHECK(tr_bos.text_token == duplex::to_id(duplex::ControlToken::kAgentBos));
+    TEST_CHECK(!tr_bos.talker_out.is_silent);
     for (int code : tr_bos.talker_out.mimi_codes) {
-        assert(code >= 0 && code < duplex::kMimiCodebookSize);
+        TEST_CHECK(code >= 0 && code < duplex::kMimiCodebookSize);
     }
-    assert(max_abs(out_pcm.data(), out_pcm.size()) > 0.01f);
+    TEST_CHECK(max_abs(out_pcm.data(), out_pcm.size()) > 0.01f);
 
     // Phase 3: Agent speaks while parallel tool channel emits <tool_bos>...<tool_eos>
     // Run 46 frames so Thread 3 executes tool, injects result tokens, and turn 1 finishes.
@@ -177,11 +186,11 @@ void test_sync_closed_loop_phases() {
 
     // Notice agent_total_steps=20 in MockLightningThinkerEngine; let's trigger a second quick turn
     // specifically to verify barge-in during active speech (in case turn 1 ended at step 20).
-    assert(saw_tool_bos && saw_tool_eos);
-    assert(saw_on_hold_speech_during_tool);
-    assert(weather_called);
-    assert(pipeline->tool_runtime().completed_calls() >= 1);
-    assert(saw_injected_tool_result);
+    TEST_CHECK(saw_tool_bos && saw_tool_eos);
+    TEST_CHECK(saw_on_hold_speech_during_tool);
+    TEST_CHECK(weather_called);
+    TEST_CHECK(pipeline->tool_runtime().completed_calls() >= 1);
+    TEST_CHECK(saw_injected_tool_result);
 
     // Phase 4: Start a fresh turn and interrupt mid-utterance (User barge-in)
     for (int i = 0; i < 3; ++i) {
@@ -190,25 +199,25 @@ void test_sync_closed_loop_phases() {
     pipeline->step_frame(sil.data(), out_pcm.data(), nullptr);
     duplex::FrameTrace tr_turn2_bos;
     pipeline->step_frame(sil.data(), out_pcm.data(), &tr_turn2_bos);
-    assert(tr_turn2_bos.text_token == duplex::to_id(duplex::ControlToken::kAgentBos));
+    TEST_CHECK(tr_turn2_bos.text_token == duplex::to_id(duplex::ControlToken::kAgentBos));
 
     // Agent speaks 3 frames
     for (int i = 0; i < 3; ++i) {
         duplex::FrameTrace tr;
         pipeline->step_frame(sil.data(), out_pcm.data(), &tr);
-        assert(duplex::is_speech_text_token(tr.text_token));
-        assert(max_abs(out_pcm.data(), out_pcm.size()) > 0.01f);
+        TEST_CHECK(duplex::is_speech_text_token(tr.text_token));
+        TEST_CHECK(max_abs(out_pcm.data(), out_pcm.size()) > 0.01f);
     }
 
     // User barges in!
     duplex::FrameTrace tr_barge_in;
     pipeline->step_frame(speech.data(), out_pcm.data(), &tr_barge_in);
-    assert(tr_barge_in.text_token == duplex::to_id(duplex::ControlToken::kAgentEos));
-    assert(tr_barge_in.talker_out.trigger_fade_out);
+    TEST_CHECK(tr_barge_in.text_token == duplex::to_id(duplex::ControlToken::kAgentEos));
+    TEST_CHECK(tr_barge_in.talker_out.trigger_fade_out);
     // Verify 20ms cosine fade-out followed by strict zero tail
-    assert(max_abs(out_pcm.data(), duplex::kFadeOutSamples) > 0.01f);
-    assert(std::fabs(out_pcm[duplex::kFadeOutSamples - 1]) < 1e-5f);
-    assert(max_abs(out_pcm.data() + duplex::kFadeOutSamples,
+    TEST_CHECK(max_abs(out_pcm.data(), duplex::kFadeOutSamples) > 0.01f);
+    TEST_CHECK(std::fabs(out_pcm[duplex::kFadeOutSamples - 1]) < 1e-5f);
+    TEST_CHECK(max_abs(out_pcm.data() + duplex::kFadeOutSamples,
                    duplex::kOutputFrameSamples - duplex::kFadeOutSamples) == 0.0f);
 
     pipeline->tool_runtime().stop();
@@ -218,7 +227,7 @@ void test_sync_closed_loop_phases() {
     const double max_us = *std::max_element(frame_totals_us.begin(), frame_totals_us.end());
     std::printf("[Pass] Sync 4-phase closed-loop test: frames=%zu avg=%.1f us max=%.1f us (budget=80000 us)\n",
                 frame_totals_us.size(), avg_us, max_us);
-    assert(max_us < 80000.0);
+    TEST_CHECK(max_us < 80000.0);
 }
 
 void test_async_threaded_pipeline() {
@@ -268,8 +277,8 @@ void test_async_threaded_pipeline() {
         std::chrono::steady_clock::now() - t_stop0
     ).count();
 
-    assert(total_out_samples == expected_samples);
-    assert(stop_ms < 2000);
+    TEST_CHECK(total_out_samples == expected_samples);
+    TEST_CHECK(stop_ms < 2000);
     std::printf("[Pass] Async multi-threaded pipeline: out_samples=%zu stop_ms=%lld\n",
                 total_out_samples, static_cast<long long>(stop_ms));
 }
