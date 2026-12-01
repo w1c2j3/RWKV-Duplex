@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -29,6 +30,29 @@ cudaError_t launch_modality_fusion_ln0(
     float gamma_tool,
     const __half* d_ln0_weight,
     const __half* d_ln0_bias,
+    __half* d_fused_out,
+    int32_t dim,
+    float eps,
+    bool apply_ln0,
+    cudaStream_t stream
+);
+
+/**
+ * Exact-BF16-input variant matching upstream rwkv7_v4 emb+ln0 precision:
+ * fetches raw __nv_bfloat16 emb.weight and blocks.0.ln0.{weight,bias},
+ * computes two-pass LayerNorm in FP32, and rounds once with __float2half_rn.
+ */
+cudaError_t launch_modality_fusion_ln0_bf16emb(
+    const __half* d_audio_embed,
+    const __nv_bfloat16* d_emb_raw,
+    int32_t prev_text_token,
+    int32_t prev_tool_token,
+    int32_t vocab_size,
+    float alpha_audio,
+    float beta_text,
+    float gamma_tool,
+    const __nv_bfloat16* d_ln0_weight,
+    const __nv_bfloat16* d_ln0_bias,
     __half* d_fused_out,
     int32_t dim,
     float eps,

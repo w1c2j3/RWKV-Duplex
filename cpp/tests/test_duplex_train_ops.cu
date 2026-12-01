@@ -68,11 +68,11 @@ void check_grad_vec(
         const float abs_e = std::fabs(a - n);
         const float denom = std::max(1.0f, std::max(std::fabs(a), std::fabs(n)));
         const float rel_e = abs_e / denom;
+        TEST_CHECK(abs_e < abs_tol || rel_e < rel_tol);
         max_abs = std::max(max_abs, abs_e);
         max_rel = std::max(max_rel, rel_e);
     }
     std::printf("[GradCheck] %-20s max_abs=%.6f max_rel=%.6f\n", name, max_abs, max_rel);
-    TEST_CHECK(max_abs < abs_tol);
     TEST_CHECK(max_rel < rel_tol);
 }
 

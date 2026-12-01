@@ -292,7 +292,6 @@ __global__ void modality_fusion_ln0_fwd_train_kernel(
     const float gamma = d_fusion_scalars[2];
 
     float local_sum = 0.0f;
-    float local_sq = 0.0f;
 
     for (int32_t i = threadIdx.x; i < C; i += blockDim.x) {
         const float a = d_audio_proj ? d_audio_proj[row_off + i] : 0.0f;
@@ -309,7 +308,6 @@ __global__ void modality_fusion_ln0_fwd_train_kernel(
         if (apply_ln0) {
             s_u[i] = u;
             local_sum += u;
-            local_sq += u * u;
         } else {
             d_out_x0[row_off + i] = u;
         }
@@ -324,22 +322,30 @@ __global__ void modality_fusion_ln0_fwd_train_kernel(
     }
 
     float sum_all = 0.0f;
-    float sq_all = 0.0f;
-    block_reduce_2sums(local_sum, local_sq, s_w0, s_w1, &sum_all, &sq_all);
+    float dummy_sq = 0.0f;
+    block_reduce_2sums(local_sum, 0.0f, s_w0, s_w1, &sum_all, &dummy_sq);
+    if (threadIdx.x == 0) {
+        *s_mean = sum_all / static_cast<float>(C);
+    }
+    __syncthreads();
+    const float mean = *s_mean;
+
+    float local_var = 0.0f;
+    for (int32_t i = threadIdx.x; i < C; i += blockDim.x) {
+        const float d = s_u[i] - mean;
+        local_var += d * d;
+    }
+    float sum_var = 0.0f;
+    block_reduce_2sums(local_var, 0.0f, s_w0, s_w1, &sum_var, &dummy_sq);
 
     if (threadIdx.x == 0) {
-        const float mean = sum_all / static_cast<float>(C);
-        float var = (sq_all / static_cast<float>(C)) - mean * mean;
-        if (var < 0.0f) var = 0.0f;
-        const float inv_std = rsqrtf(var + eps);
-        *s_mean = mean;
+        const float inv_std = rsqrtf((sum_var / static_cast<float>(C)) + eps);
         *s_inv_std = inv_std;
         if (d_save_mean) d_save_mean[n] = mean;
         if (d_save_inv_std) d_save_inv_std[n] = inv_std;
     }
     __syncthreads();
 
-    const float mean = *s_mean;
     const float inv_std = *s_inv_std;
     for (int32_t i = threadIdx.x; i < C; i += blockDim.x) {
         float y = (s_u[i] - mean) * inv_std;

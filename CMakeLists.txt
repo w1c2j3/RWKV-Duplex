@@ -301,6 +301,12 @@ if(WITH_RWKV_LIGHTNING_CUDA)
     target_link_libraries(duplex_train_cli PRIVATE duplex_train)
     target_compile_options(duplex_train_cli PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
 
+    add_executable(duplex_bench_real
+        cpp/tools/duplex_bench_real.cpp
+    )
+    target_link_libraries(duplex_bench_real PRIVATE duplex_train)
+    target_compile_options(duplex_bench_real PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+
     add_executable(test_lightning_thinker
         cpp/tests/test_lightning_thinker.cpp
     )

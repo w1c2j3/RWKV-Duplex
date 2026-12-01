@@ -41,18 +41,16 @@ __global__ void f16_layernorm_kernel(
 ) {
     extern __shared__ float smem[];
     float* s_wsum = smem;
-    float* s_wsq = smem + kMaxWarps;
+    float* s_wvar = smem + kMaxWarps;
     float* s_mean = smem + 2 * kMaxWarps;
     float* s_inv_std = smem + 2 * kMaxWarps + 1;
     float* s_buf = smem + 2 * kMaxWarps + 2;
 
     float local_sum = 0.0f;
-    float local_sq = 0.0f;
     for (int32_t i = threadIdx.x; i < D; i += blockDim.x) {
         const float v = __half2float(d_x[i]);
         s_buf[i] = v;
         local_sum += v;
-        local_sq += v * v;
     }
 
     const int tid = threadIdx.x;
@@ -61,35 +59,47 @@ __global__ void f16_layernorm_kernel(
     const int num_warps = blockDim.x >> 5;
 
     local_sum = warp_reduce_sum(local_sum);
-    local_sq = warp_reduce_sum(local_sq);
     if (lane == 0) {
         s_wsum[warp_id] = local_sum;
-        s_wsq[warp_id] = local_sq;
     }
     __syncthreads();
 
     if (warp_id == 0) {
         float wsum = (lane < num_warps) ? s_wsum[lane] : 0.0f;
-        float wsq = (lane < num_warps) ? s_wsq[lane] : 0.0f;
         wsum = warp_reduce_sum(wsum);
-        wsq = warp_reduce_sum(wsq);
         if (lane == 0) {
-            const float mean = wsum / static_cast<float>(D);
-            float var = (wsq / static_cast<float>(D)) - (mean * mean);
-            if (var < 0.0f) var = 0.0f;
-            *s_mean = mean;
-            *s_inv_std = rsqrtf(var + eps);
+            *s_mean = wsum / static_cast<float>(D);
         }
     }
     __syncthreads();
 
     const float mean = *s_mean;
+    float local_var = 0.0f;
+    for (int32_t i = threadIdx.x; i < D; i += blockDim.x) {
+        const float d = s_buf[i] - mean;
+        local_var += d * d;
+    }
+    local_var = warp_reduce_sum(local_var);
+    if (lane == 0) {
+        s_wvar[warp_id] = local_var;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float wvar = (lane < num_warps) ? s_wvar[lane] : 0.0f;
+        wvar = warp_reduce_sum(wvar);
+        if (lane == 0) {
+            *s_inv_std = rsqrtf((wvar / static_cast<float>(D)) + eps);
+        }
+    }
+    __syncthreads();
+
     const float inv_std = *s_inv_std;
     for (int32_t i = threadIdx.x; i < D; i += blockDim.x) {
         float norm = (s_buf[i] - mean) * inv_std;
         if (d_w != nullptr) norm *= __half2float(d_w[i]);
         if (d_b != nullptr) norm += __half2float(d_b[i]);
-        d_out[i] = __float2half(norm);
+        d_out[i] = __float2half_rn(norm);
     }
 }
 

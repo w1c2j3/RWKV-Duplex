@@ -13,6 +13,7 @@ namespace duplex {
 struct LightningThinkerOptions {
     std::string model_path;
     std::string tool_head_path;
+    std::string duplex_checkpoint_path; // Optional trained checkpoint (Adapter+Fusion+Control+MiSS)
     bool load_tool_head_from_model = true;
     bool use_wkv32 = false;
     bool chunk_load = false;
@@ -64,10 +65,23 @@ public:
         const std::vector<int64_t>& token_ids
     );
     void set_fusion_weights(float alpha_audio, float beta_text, float gamma_tool);
+    void set_cmix_sparse(const std::string& mode);
 
     int vocab_size() const noexcept;
     int num_layers() const noexcept;
     bool has_tool_head() const noexcept;
+    bool has_duplex_checkpoint() const noexcept;
+    int audio_feat_dim() const noexcept;
+
+    /**
+     * Projects one 12.5 Hz FP16 acoustic feature frame `d_audio_feat_F [F]`
+     * through the trained AudioAdapter MLP (`W1/b1 -> SiLU -> W2/b2`) into `d_embed_C_out [C]`.
+     */
+    void project_audio_features_gpu(
+        const __half* d_audio_feat_F,
+        __half* d_embed_C_out,
+        cudaStream_t stream
+    );
 
     const float* last_text_logits_gpu(SessionHandle session) const;
     void copy_last_text_logits_host(SessionHandle session, std::vector<float>& out) const;

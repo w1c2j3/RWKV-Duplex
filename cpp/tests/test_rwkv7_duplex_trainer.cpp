@@ -389,6 +389,74 @@ int main() {
         std::printf("[Pass] Patched inference round-trip valid (pred_token=%d)\n", out.text_token);
     }
 
+    // 6. In-VRAM checkpoint overlay test (AudioAdapter + Control + Fusion + MiSS directly over base_pth)
+    {
+        duplex::LightningThinkerOptions base_opts;
+        base_opts.model_path = base_pth;
+        base_opts.cmix_sparse = "off";
+        base_opts.duplex_cfg.keep_ln0_unfolded = true;
+        auto base_engine = std::make_unique<duplex::LightningThinkerEngine>(base_opts);
+        TEST_CHECK(!base_engine->has_duplex_checkpoint());
+        TEST_CHECK(base_engine->audio_feat_dim() == 0);
+
+        duplex::LightningThinkerOptions ov_opts = base_opts;
+        ov_opts.duplex_checkpoint_path = ckpt_pth;
+        auto ov_engine = std::make_unique<duplex::LightningThinkerEngine>(ov_opts);
+        TEST_CHECK(ov_engine->has_duplex_checkpoint());
+        TEST_CHECK(ov_engine->audio_feat_dim() == kAudioFeatDim);
+
+        cudaStream_t st = nullptr;
+        TEST_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+
+        std::vector<__half> h_feat(kAudioFeatDim);
+        for (int i = 0; i < kAudioFeatDim; ++i) {
+            h_feat[static_cast<size_t>(i)] = __float2half(0.6f * std::sin(static_cast<float>(i) * 0.05f));
+        }
+        __half* d_feat = nullptr;
+        __half* d_proj_emb = nullptr;
+        TEST_CHECK(cudaMalloc(&d_feat, kAudioFeatDim * sizeof(__half)) == cudaSuccess);
+        TEST_CHECK(cudaMalloc(&d_proj_emb, kChannels * sizeof(__half)) == cudaSuccess);
+        TEST_CHECK(
+            cudaMemcpy(d_feat, h_feat.data(), kAudioFeatDim * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess
+        );
+
+        ov_engine->project_audio_features_gpu(d_feat, d_proj_emb, st);
+
+        auto s_base = base_engine->create_session("zero");
+        auto s_ov = ov_engine->create_session("zero");
+        duplex::ThinkerStepOutput out_base, out_ov;
+        base_engine->forward_duplex_step(
+            s_base, d_proj_emb,
+            duplex::to_id(duplex::ControlToken::kAgentBos),
+            duplex::to_id(duplex::ControlToken::kToolPad),
+            out_base, st
+        );
+        ov_engine->forward_duplex_step(
+            s_ov, d_proj_emb,
+            duplex::to_id(duplex::ControlToken::kAgentBos),
+            duplex::to_id(duplex::ControlToken::kToolPad),
+            out_ov, st
+        );
+
+        std::vector<float> logits_base, logits_ov;
+        base_engine->copy_last_text_logits_host(s_base, logits_base);
+        ov_engine->copy_last_text_logits_host(s_ov, logits_ov);
+        TEST_CHECK(logits_base.size() == kVocab && logits_ov.size() == kVocab);
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < kVocab; ++i) {
+            TEST_CHECK(std::isfinite(logits_ov[i]));
+            max_diff = std::max(max_diff, std::fabs(logits_ov[i] - logits_base[i]));
+        }
+        TEST_CHECK(max_diff > 1e-3f);
+        std::printf("[Pass] In-VRAM duplex checkpoint overlay verified (delta_vs_base=%.4f)\n", max_diff);
+
+        base_engine->destroy_session(s_base);
+        ov_engine->destroy_session(s_ov);
+        cudaFree(d_feat);
+        cudaFree(d_proj_emb);
+        cudaStreamDestroy(st);
+    }
+
     std::printf("[ALL PASS] End-to-end RWKV-7 BF16 + MiSS + FrontEnd GPU trainer verified\n");
     return 0;
 }

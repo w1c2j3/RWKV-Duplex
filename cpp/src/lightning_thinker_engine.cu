@@ -3,11 +3,13 @@
 #include "duplex/lightning_thinker_engine.hpp"
 #include "modality_fusion.cuh"
 
+#include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,33 @@ namespace rwkv7_server {
 namespace duplex_detail {
 
 constexpr int kArgmaxBlockThreads = 256;
+
+__global__ void f16_add_bias_silu_kernel(
+    const half* d_x,
+    const half* d_bias,
+    half* d_out,
+    int32_t D
+) {
+    const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < D) {
+        const float z = __half2float(d_x[i]) + (d_bias ? __half2float(d_bias[i]) : 0.0f);
+        const float s = 1.0f / (1.0f + expf(-z));
+        d_out[i] = __float2half(z * s);
+    }
+}
+
+__global__ void f16_add_bias_vec_kernel(
+    const half* d_x,
+    const half* d_bias,
+    half* d_out,
+    int32_t D
+) {
+    const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < D) {
+        const float v = __half2float(d_x[i]) + (d_bias ? __half2float(d_bias[i]) : 0.0f);
+        d_out[i] = __float2half(v);
+    }
+}
 
 __global__ void argmax_f32_kernel(
     const float* __restrict__ logits,
@@ -62,7 +91,10 @@ __global__ void argmax_f32_kernel(
 inline void load_raw_emb_f16_gpu(
     const std::string& model_path,
     const ModelDims& dims,
-    DeviceBuffer<half>& d_emb_raw
+    DeviceBuffer<half>& d_emb_raw,
+    DeviceBuffer<__nv_bfloat16>& d_emb_raw_bf16,
+    DeviceBuffer<__nv_bfloat16>& d_ln0_w_bf16,
+    DeviceBuffer<__nv_bfloat16>& d_ln0_b_bf16
 ) {
     const std::size_t elems = static_cast<std::size_t>(dims.vocab) * dims.channels;
     d_emb_raw.resize(elems, "alloc unfolded emb.weight_raw");
@@ -129,11 +161,12 @@ inline void load_raw_emb_f16_gpu(
         throw std::runtime_error("parse pth records for raw emb: " + records.status().message());
     }
     const llm_infer::TensorRecord* emb_rec = nullptr;
+    const llm_infer::TensorRecord* ln0_w_rec = nullptr;
+    const llm_infer::TensorRecord* ln0_b_rec = nullptr;
     for (const auto& rec : records.value()) {
-        if (rec.name == "emb.weight") {
-            emb_rec = &rec;
-            break;
-        }
+        if (rec.name == "emb.weight") emb_rec = &rec;
+        else if (rec.name == "blocks.0.ln0.weight") ln0_w_rec = &rec;
+        else if (rec.name == "blocks.0.ln0.bias") ln0_b_rec = &rec;
     }
     if (!emb_rec) {
         throw std::runtime_error("pth archive missing emb.weight");
@@ -146,8 +179,10 @@ inline void load_raw_emb_f16_gpu(
     const std::size_t max_chunk_elems = kWeightLoadChunkBytes / sizeof(std::uint16_t);
     std::vector<std::uint16_t> host_chunk(std::min<std::size_t>(elems, max_chunk_elems));
     DeviceBuffer<std::uint16_t> gpu_bf16;
-    if (emb_rec->dtype == llm_infer::TensorDType::kBFloat16) {
+    const bool is_bf16_emb = (emb_rec->dtype == llm_infer::TensorDType::kBFloat16);
+    if (is_bf16_emb) {
         gpu_bf16.resize(host_chunk.size(), "alloc pth raw emb bf16 chunk");
+        d_emb_raw_bf16.resize(elems, "alloc unfolded emb.weight_raw bf16");
     } else if (emb_rec->dtype != llm_infer::TensorDType::kFloat16) {
         throw std::runtime_error("unsupported emb.weight dtype (expected BF16 or FP16)");
     }
@@ -179,6 +214,15 @@ inline void load_raw_emb_f16_gpu(
                 cudaMemcpy(gpu_bf16.p, host_chunk.data(), chunk_bytes, cudaMemcpyHostToDevice),
                 "copy pth bf16 raw emb chunk"
             );
+            check_cuda(
+                cudaMemcpyAsync(
+                    reinterpret_cast<std::uint16_t*>(d_emb_raw_bf16.p) + off,
+                    gpu_bf16.p,
+                    chunk_bytes,
+                    cudaMemcpyDeviceToDevice
+                ),
+                "copy pth bf16 raw emb to bf16 buf"
+            );
             rwkv7_v4_bf16_to_f16_launch(
                 nullptr,
                 gpu_bf16.p,
@@ -188,6 +232,29 @@ inline void load_raw_emb_f16_gpu(
             check_cuda(cudaGetLastError(), "convert pth raw emb bf16->f16");
         }
     }
+
+    if (is_bf16_emb && ln0_w_rec && ln0_b_rec &&
+        ln0_w_rec->dtype == llm_infer::TensorDType::kBFloat16 &&
+        ln0_b_rec->dtype == llm_infer::TensorDType::kBFloat16) {
+        auto upload_bf16_vec = [&](const llm_infer::TensorRecord& rec,
+                                   DeviceBuffer<__nv_bfloat16>& dst,
+                                   const char* label) {
+            auto td = llm_infer::load_tensor_select(archive.value(), rec, true, false, false);
+            if (!td.ok() || static_cast<int>(td.value().values_bf16.size()) != dims.channels) {
+                return;
+            }
+            dst.resize(static_cast<std::size_t>(dims.channels), label);
+            check_cuda(
+                cudaMemcpy(dst.p, td.value().values_bf16.data(),
+                           static_cast<std::size_t>(dims.channels) * sizeof(std::uint16_t),
+                           cudaMemcpyHostToDevice),
+                label
+            );
+        };
+        upload_bf16_vec(*ln0_w_rec, d_ln0_w_bf16, "upload raw ln0_w bf16");
+        upload_bf16_vec(*ln0_b_rec, d_ln0_b_bf16, "upload raw ln0_b bf16");
+    }
+
     check_cuda(cudaDeviceSynchronize(), "sync pth raw emb load");
 }
 
@@ -764,6 +831,9 @@ inline void compute_head_and_argmax(
 inline void run_duplex_embed_step_b1t1(
     const CudaWeights& weights,
     const DeviceBuffer<half>& d_emb_raw,
+    const DeviceBuffer<__nv_bfloat16>& d_emb_raw_bf16,
+    const DeviceBuffer<__nv_bfloat16>& d_ln0_w_bf16,
+    const DeviceBuffer<__nv_bfloat16>& d_ln0_b_bf16,
     const GpuTensor* tool_head_w,
     bool use_wkv32,
     const std::string& cmix_sparse,
@@ -789,26 +859,49 @@ inline void run_duplex_embed_step_b1t1(
         weights, use_wkv32, cmix_sparse, state, out_text_logits, stream
     );
 
-    check_cuda(
-        duplex::cuda::launch_modality_fusion_ln0(
-            d_audio_embed,
-            d_emb_raw.p,
-            prev_text_token,
-            prev_tool_token,
-            V,
-            cfg.alpha_audio,
-            cfg.beta_text,
-            cfg.gamma_tool,
-            hp(weights.layers[0].ln0_w),
-            hp(weights.layers[0].ln0_b),
-            layout.x0,
-            C,
-            cfg.layer_norm_eps,
-            cfg.keep_ln0_unfolded,
-            stream
-        ),
-        "launch_modality_fusion_ln0"
-    );
+    if (d_emb_raw_bf16.p != nullptr && d_ln0_w_bf16.p != nullptr && d_ln0_b_bf16.p != nullptr) {
+        check_cuda(
+            duplex::cuda::launch_modality_fusion_ln0_bf16emb(
+                d_audio_embed,
+                d_emb_raw_bf16.p,
+                prev_text_token,
+                prev_tool_token,
+                V,
+                cfg.alpha_audio,
+                cfg.beta_text,
+                cfg.gamma_tool,
+                d_ln0_w_bf16.p,
+                d_ln0_b_bf16.p,
+                layout.x0,
+                C,
+                cfg.layer_norm_eps,
+                cfg.keep_ln0_unfolded,
+                stream
+            ),
+            "launch_modality_fusion_ln0_bf16emb"
+        );
+    } else {
+        check_cuda(
+            duplex::cuda::launch_modality_fusion_ln0(
+                d_audio_embed,
+                d_emb_raw.p,
+                prev_text_token,
+                prev_tool_token,
+                V,
+                cfg.alpha_audio,
+                cfg.beta_text,
+                cfg.gamma_tool,
+                hp(weights.layers[0].ln0_w),
+                hp(weights.layers[0].ln0_b),
+                layout.x0,
+                C,
+                cfg.layer_norm_eps,
+                cfg.keep_ln0_unfolded,
+                stream
+            ),
+            "launch_modality_fusion_ln0"
+        );
+    }
 
     half* final_x = nullptr;
     half* logits_f16 = nullptr;
@@ -904,9 +997,23 @@ struct EngineCore {
     duplex::DuplexConfig cfg;
     CudaWeights weights;
     DeviceBuffer<half> d_emb_raw;
+    DeviceBuffer<__nv_bfloat16> d_emb_raw_bf16;
+    DeviceBuffer<__nv_bfloat16> d_ln0_w_bf16;
+    DeviceBuffer<__nv_bfloat16> d_ln0_b_bf16;
     std::unique_ptr<GpuTensor> tool_head_w;
     std::shared_ptr<const rwkv7_miss::AdapterHandle> peft_adapter;
     std::unordered_map<std::string, GenerationState> prompt_cache;
+
+    // Optional duplex checkpoint overlay (AudioAdapter + control tokens + MiSS)
+    bool has_duplex_ckpt = false;
+    int adap_feat_dim = 0;
+    int adap_hidden_dim = 0;
+    cublasHandle_t adap_cublas = nullptr;
+    DeviceBuffer<half> d_adap_w1;
+    DeviceBuffer<half> d_adap_b1;
+    DeviceBuffer<half> d_adap_w2;
+    DeviceBuffer<half> d_adap_b2;
+    DeviceBuffer<half> d_adap_hid;
 
     struct SessionSlot {
         GenerationState state;
@@ -928,7 +1035,9 @@ struct EngineCore {
         cfg.thinker_d_model = weights.dims.channels;
         cfg.vocab_size = weights.dims.vocab;
 
-        load_raw_emb_f16_gpu(opt.model_path, weights.dims, d_emb_raw);
+        load_raw_emb_f16_gpu(
+            opt.model_path, weights.dims, d_emb_raw, d_emb_raw_bf16, d_ln0_w_bf16, d_ln0_b_bf16
+        );
 
         if (!opt.tool_head_path.empty()) {
             tool_head_w = load_optional_tool_head_gpu(opt.tool_head_path, weights.dims, true);
@@ -943,6 +1052,215 @@ struct EngineCore {
             );
             validate_adapter_dims(*peft_adapter, weights.dims);
         }
+
+        if (!opt.duplex_checkpoint_path.empty()) {
+            apply_duplex_checkpoint_overlay(opt.duplex_checkpoint_path);
+        }
+    }
+
+    ~EngineCore() {
+        if (adap_cublas) {
+            cublasDestroy(adap_cublas);
+            adap_cublas = nullptr;
+        }
+    }
+
+    void apply_duplex_checkpoint_overlay(const std::string& ckpt_path) {
+        auto opened = llm_infer::PthArchive::open(ckpt_path, true);
+        if (!opened.ok()) {
+            throw std::runtime_error("open duplex checkpoint failed: " + opened.status().message());
+        }
+        auto parsed = llm_infer::parse_pth_tensor_records(opened.value());
+        if (!parsed.ok()) {
+            throw std::runtime_error("parse duplex checkpoint failed: " + parsed.status().message());
+        }
+
+        std::map<std::string, llm_infer::TensorRecord> recs;
+        for (const auto& r : parsed.value()) {
+            recs.emplace(r.name, r);
+        }
+
+        const int C = weights.dims.channels;
+        const int V = weights.dims.vocab;
+        const int ctrl_base = duplex::to_id(duplex::ControlToken::kDuplexSil);
+
+        auto load_f32 = [&](const llm_infer::TensorRecord& r) -> std::vector<float> {
+            auto td = llm_infer::load_tensor_as_float(opened.value(), r);
+            if (!td.ok()) {
+                throw std::runtime_error("load ckpt tensor " + r.name + ": " + td.status().message());
+            }
+            for (float v : td.value().values) {
+                if (!std::isfinite(v)) {
+                    throw std::runtime_error("non-finite value in duplex checkpoint: " + r.name);
+                }
+            }
+            return std::move(td.value().values);
+        };
+
+        auto to_f16_vec = [](const std::vector<float>& vals) -> std::vector<std::uint16_t> {
+            std::vector<std::uint16_t> out(vals.size());
+            for (std::size_t i = 0; i < vals.size(); ++i) {
+                out[i] = llm_infer::float_to_f16_bits(vals[i]);
+            }
+            return out;
+        };
+
+        // 1. Fusion scalars
+        if (auto it = recs.find("duplex.fusion_scalars"); it != recs.end()) {
+            const auto vals = load_f32(it->second);
+            if (vals.size() != 3) {
+                throw std::runtime_error("duplex.fusion_scalars must have 3 elements");
+            }
+            cfg.alpha_audio = vals[0];
+            cfg.beta_text = vals[1];
+            cfg.gamma_tool = vals[2];
+        }
+
+        // 2. Control embeddings [num_ctrl, C] -> GPU d_emb_raw[65530..] & d_emb_raw_bf16[65530..]
+        if (auto it = recs.find("duplex.emb_control"); it != recs.end()) {
+            if (it->second.shape.size() != 2 || it->second.shape[1] != C ||
+                ctrl_base + it->second.shape[0] > V) {
+                throw std::runtime_error("duplex.emb_control shape mismatch");
+            }
+            const auto vals = load_f32(it->second);
+            const auto f16 = to_f16_vec(vals);
+            check_cuda(
+                cudaMemcpy(
+                    reinterpret_cast<std::uint16_t*>(d_emb_raw.p) +
+                        static_cast<std::size_t>(ctrl_base) * C,
+                    f16.data(),
+                    f16.size() * sizeof(std::uint16_t),
+                    cudaMemcpyHostToDevice
+                ),
+                "patch duplex.emb_control"
+            );
+            if (d_emb_raw_bf16.p != nullptr) {
+                std::vector<std::uint16_t> bf16(vals.size());
+                for (std::size_t i = 0; i < vals.size(); ++i) {
+                    bf16[i] = llm_infer::float_to_bf16_bits(vals[i]);
+                }
+                check_cuda(
+                    cudaMemcpy(
+                        reinterpret_cast<std::uint16_t*>(d_emb_raw_bf16.p) +
+                            static_cast<std::size_t>(ctrl_base) * C,
+                        bf16.data(),
+                        bf16.size() * sizeof(std::uint16_t),
+                        cudaMemcpyHostToDevice
+                    ),
+                    "patch duplex.emb_control bf16"
+                );
+            }
+        }
+
+        // 3. Control head rows [num_ctrl, C] -> GPU weights.head_w->f16[65530..]
+        if (auto it = recs.find("duplex.head_control"); it != recs.end()) {
+            if (it->second.shape.size() != 2 || it->second.shape[1] != C ||
+                ctrl_base + it->second.shape[0] > V) {
+                throw std::runtime_error("duplex.head_control shape mismatch");
+            }
+            if (!weights.head_w->is_int8() && !weights.head_w->is_asym()) {
+                const auto f16 = to_f16_vec(load_f32(it->second));
+                check_cuda(
+                    cudaMemcpy(
+                        reinterpret_cast<std::uint16_t*>(weights.head_w->f16.p) +
+                            static_cast<std::size_t>(ctrl_base) * C,
+                        f16.data(),
+                        f16.size() * sizeof(std::uint16_t),
+                        cudaMemcpyHostToDevice
+                    ),
+                    "patch duplex.head_control"
+                );
+            }
+        }
+
+        // 4. Audio Adapter MLP (W1/b1/W2/b2)
+        if (auto w1_it = recs.find("duplex.audio_adapter.w1"); w1_it != recs.end()) {
+            auto b1_it = recs.find("duplex.audio_adapter.b1");
+            auto w2_it = recs.find("duplex.audio_adapter.w2");
+            auto b2_it = recs.find("duplex.audio_adapter.b2");
+            if (b1_it == recs.end() || w2_it == recs.end() || b2_it == recs.end()) {
+                throw std::runtime_error("incomplete duplex.audio_adapter tensors in checkpoint");
+            }
+            if (w1_it->second.shape.size() != 2 || w2_it->second.shape.size() != 2) {
+                throw std::runtime_error("invalid audio_adapter weight rank");
+            }
+            const int H_adap = static_cast<int>(w1_it->second.shape[0]);
+            const int F_in = static_cast<int>(w1_it->second.shape[1]);
+            if (H_adap <= 0 || F_in <= 0 ||
+                b1_it->second.shape != std::vector<std::int64_t>{H_adap} ||
+                w2_it->second.shape != std::vector<std::int64_t>{C, H_adap} ||
+                b2_it->second.shape != std::vector<std::int64_t>{C}) {
+                throw std::runtime_error("audio_adapter shape mismatch against model channels");
+            }
+
+            adap_hidden_dim = H_adap;
+            adap_feat_dim = F_in;
+            auto upload_f16 = [&](DeviceBuffer<half>& dst, const llm_infer::TensorRecord& r, const char* lbl) {
+                const auto f16 = to_f16_vec(load_f32(r));
+                dst.resize(f16.size(), lbl);
+                check_cuda(
+                    cudaMemcpy(dst.p, f16.data(), f16.size() * sizeof(half), cudaMemcpyHostToDevice),
+                    lbl
+                );
+            };
+            upload_f16(d_adap_w1, w1_it->second, "upload adap w1");
+            upload_f16(d_adap_b1, b1_it->second, "upload adap b1");
+            upload_f16(d_adap_w2, w2_it->second, "upload adap w2");
+            upload_f16(d_adap_b2, b2_it->second, "upload adap b2");
+            d_adap_hid.resize(static_cast<std::size_t>(H_adap), "alloc adap hid");
+
+            if (cublasCreate(&adap_cublas) != CUBLAS_STATUS_SUCCESS) {
+                throw std::runtime_error("adap_cublas create failed");
+            }
+        }
+
+        // 5. MiSS Adapter weights (blocks.{l}.{target_name}.miss_D)
+        float miss_scale = 1.0f;
+        if (auto meta_it = recs.find("duplex.miss_meta"); meta_it != recs.end()) {
+            const auto meta = load_f32(meta_it->second);
+            if (meta.size() >= 2 && meta[0] > 0.0f) {
+                miss_scale = meta[1] / meta[0];
+            }
+        }
+
+        auto pkg = std::make_shared<rwkv7_miss::Package>();
+        pkg->version = rwkv7_miss::fingerprint_file(ckpt_path);
+        for (int l = 0; l < weights.dims.layers; ++l) {
+            for (int t = 0; t < rwkv7_miss::TargetCount; ++t) {
+                const std::string tname = "blocks." + std::to_string(l) + "." +
+                                          rwkv7_miss::target_names[static_cast<std::size_t>(t)] + ".miss_D";
+                auto it = recs.find(tname);
+                if (it == recs.end()) continue;
+                const auto& r = it->second;
+                if (r.shape.size() != 2) {
+                    throw std::runtime_error("invalid miss_D tensor shape: " + tname);
+                }
+                const int expected_in = (t == rwkv7_miss::FfnValue) ? weights.dims.ffn : C;
+                const int expected_out = (t == rwkv7_miss::FfnKey) ? weights.dims.ffn : C;
+                const int out_dim = static_cast<int>(r.shape[0]);
+                const int rank = static_cast<int>(r.shape[1]);
+                if (out_dim != expected_out || rank <= 0) {
+                    throw std::runtime_error("miss_D dims mismatch: " + tname);
+                }
+                rwkv7_miss::HostTensor ht;
+                ht.layer = l;
+                ht.target = t;
+                ht.in = expected_in;
+                ht.out = out_dim;
+                ht.rank = rank;
+                ht.offset = pkg->data.size();
+                ht.a_offset = 0;
+                const auto f16 = to_f16_vec(load_f32(r));
+                pkg->data.insert(pkg->data.end(), f16.begin(), f16.end());
+                pkg->tensors.push_back(ht);
+            }
+        }
+        if (!pkg->tensors.empty()) {
+            peft_adapter = std::make_shared<rwkv7_miss::AdapterHandle>(std::move(pkg), miss_scale);
+            validate_adapter_dims(*peft_adapter, weights.dims);
+        }
+
+        has_duplex_ckpt = true;
     }
 };
 
@@ -1029,6 +1347,9 @@ void LightningThinkerEngine::forward_duplex_step(
     rwkv7_server::duplex_detail::run_duplex_embed_step_b1t1(
         impl_->core.weights,
         impl_->core.d_emb_raw,
+        impl_->core.d_emb_raw_bf16,
+        impl_->core.d_ln0_w_bf16,
+        impl_->core.d_ln0_b_bf16,
         impl_->core.tool_head_w.get(),
         impl_->core.use_wkv32,
         impl_->core.cmix_sparse,
@@ -1116,6 +1437,11 @@ void LightningThinkerEngine::set_fusion_weights(
     impl_->core.cfg.gamma_tool = gamma_tool;
 }
 
+void LightningThinkerEngine::set_cmix_sparse(const std::string& mode) {
+    std::lock_guard<std::mutex> lk(impl_->core.mu);
+    impl_->core.cmix_sparse = mode;
+}
+
 int LightningThinkerEngine::vocab_size() const noexcept {
     return impl_->core.weights.dims.vocab;
 }
@@ -1126,6 +1452,95 @@ int LightningThinkerEngine::num_layers() const noexcept {
 
 bool LightningThinkerEngine::has_tool_head() const noexcept {
     return impl_->core.tool_head_w != nullptr;
+}
+
+bool LightningThinkerEngine::has_duplex_checkpoint() const noexcept {
+    return impl_->core.has_duplex_ckpt;
+}
+
+int LightningThinkerEngine::audio_feat_dim() const noexcept {
+    return impl_->core.adap_feat_dim;
+}
+
+void LightningThinkerEngine::project_audio_features_gpu(
+    const __half* d_audio_feat_F,
+    __half* d_embed_C_out,
+    cudaStream_t stream
+) {
+    std::lock_guard<std::mutex> lk(impl_->core.mu);
+    auto& c = impl_->core;
+    if (!c.adap_cublas || c.adap_feat_dim <= 0 || c.adap_hidden_dim <= 0) {
+        throw std::runtime_error("project_audio_features_gpu called without loaded duplex audio_adapter");
+    }
+    if (!d_audio_feat_F || !d_embed_C_out) {
+        throw std::invalid_argument("project_audio_features_gpu null pointer");
+    }
+    if (cublasSetStream(c.adap_cublas, stream) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("adap_cublas SetStream failed");
+    }
+    const int F = c.adap_feat_dim;
+    const int H_adap = c.adap_hidden_dim;
+    const int C = c.weights.dims.channels;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+
+    // 1. hidden = W1[H_adap, F] @ x[F]
+    if (cublasGemmEx(
+            c.adap_cublas,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            H_adap,
+            1,
+            F,
+            &alpha,
+            c.d_adap_w1.p,
+            CUDA_R_16F,
+            F,
+            d_audio_feat_F,
+            CUDA_R_16F,
+            F,
+            &beta,
+            c.d_adap_hid.p,
+            CUDA_R_16F,
+            H_adap,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT
+        ) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("adap_cublas w1 gemm failed");
+    }
+    rwkv7_server::duplex_detail::f16_add_bias_silu_kernel<<<(H_adap + 255) / 256, 256, 0, stream>>>(
+        c.d_adap_hid.p, c.d_adap_b1.p, c.d_adap_hid.p, H_adap
+    );
+    rwkv7_fast_v4::check_cuda(cudaGetLastError(), "adap silu kernel");
+
+    // 2. out = W2[C, H_adap] @ hidden + b2
+    if (cublasGemmEx(
+            c.adap_cublas,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            C,
+            1,
+            H_adap,
+            &alpha,
+            c.d_adap_w2.p,
+            CUDA_R_16F,
+            H_adap,
+            c.d_adap_hid.p,
+            CUDA_R_16F,
+            H_adap,
+            &beta,
+            d_embed_C_out,
+            CUDA_R_16F,
+            C,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT
+        ) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("adap_cublas w2 gemm failed");
+    }
+    rwkv7_server::duplex_detail::f16_add_bias_vec_kernel<<<(C + 255) / 256, 256, 0, stream>>>(
+        d_embed_C_out, c.d_adap_b2.p, d_embed_C_out, C
+    );
+    rwkv7_fast_v4::check_cuda(cudaGetLastError(), "adap b2 kernel");
 }
 
 const float* LightningThinkerEngine::last_text_logits_gpu(SessionHandle session) const {

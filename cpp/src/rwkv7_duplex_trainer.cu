@@ -1270,6 +1270,13 @@ void DuplexRwkv7Trainer::export_duplex_checkpoint_pth(const std::string& output_
     }
 
     if (impl_->miss_total_elems > 0) {
+        {
+            llm_infer::WriteTensor meta;
+            meta.name = "duplex.miss_meta";
+            meta.shape = {2};
+            meta.data = floats_to_f32_bytes({static_cast<float>(cfg.miss_rank), cfg.miss_alpha});
+            tensors.push_back(std::move(meta));
+        }
         const std::vector<uint16_t> all_miss_bf16 =
             impl_->download_bf16_slice(impl_->miss_fwd.p, impl_->miss_total_elems);
         for (const auto& s : impl_->miss_slots) {
