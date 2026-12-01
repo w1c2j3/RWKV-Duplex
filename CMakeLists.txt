@@ -172,6 +172,31 @@ target_compile_options(duplex_core
         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
 )
 
+add_library(duplex_train STATIC
+    cpp/src/dataset.cpp
+    cpp/src/timeline_synthesizer.cpp
+    cpp/cuda/duplex_train_ops.cu
+    cpp/src/train_step.cpp
+)
+
+target_link_libraries(duplex_train
+    PUBLIC
+        duplex_core
+        CUDA::cudart
+        CUDA::cublas
+        Threads::Threads
+)
+
+if(WITH_RWKV_LIGHTNING_CUDA)
+    set_property(TARGET duplex_train PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+endif()
+
+target_compile_options(duplex_train
+    PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
+)
+
 enable_testing()
 
 add_executable(test_modality_fusion
@@ -187,6 +212,20 @@ add_executable(test_duplex_loop
 target_link_libraries(test_duplex_loop PRIVATE duplex_core)
 target_compile_options(test_duplex_loop PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
 add_test(NAME test_duplex_loop COMMAND test_duplex_loop)
+
+add_executable(test_duplex_dataset
+    cpp/tests/test_duplex_dataset.cpp
+)
+target_link_libraries(test_duplex_dataset PRIVATE duplex_train)
+target_compile_options(test_duplex_dataset PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+add_test(NAME test_duplex_dataset COMMAND test_duplex_dataset)
+
+add_executable(test_duplex_train_ops
+    cpp/tests/test_duplex_train_ops.cu
+)
+target_link_libraries(test_duplex_train_ops PRIVATE duplex_train)
+target_compile_options(test_duplex_train_ops PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+add_test(NAME test_duplex_train_ops COMMAND test_duplex_train_ops)
 
 if(WITH_RWKV_LIGHTNING_CUDA)
     add_executable(test_lightning_thinker
