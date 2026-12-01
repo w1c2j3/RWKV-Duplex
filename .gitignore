@@ -1,0 +1,24 @@
+# Build artifacts
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.ptx
+*.cubin
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Model weights & compiled inference engines
+*.pth
+*.safetensors
+*.onnx
+*.engine
+*.plan
+
+# Editor / tool caches
+.cache/
+.vscode/
