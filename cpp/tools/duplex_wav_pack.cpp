@@ -41,6 +41,12 @@ struct AlignedWord {
     std::string speaker;
 };
 
+struct AsrPackItem {
+    std::string sample_id;
+    std::string audio_wav;
+    std::string transcript;
+};
+
 void print_usage(const char* prog) {
     std::printf(
         "Usage:\n"
@@ -51,11 +57,14 @@ void print_usage(const char* prog) {
         "  Batch manifest (TSV: sample_id<TAB>user_wav<TAB>agent_wav_or_dash<TAB>agent_text):\n"
         "    %s --mimi <mimi/model.safetensors> --manifest <manifest.tsv> --out-shard <out.duplex>\n"
         "       [--vocab src/rwkv/rwkv_vocab_v20230424.txt] [--vad-rms 0.01]\n"
+        "  Stage-1 ASR Alignment Manifest (TSV: sample_id<TAB>audio_wav<TAB>transcript_utf8):\n"
+        "    %s --mimi <mimi/model.safetensors> --asr-manifest <asr.tsv> --out-shard <out.duplex>\n"
+        "       [--vocab src/rwkv/rwkv_vocab_v20230424.txt] [--max-frames 512]\n"
         "  Kyutai Stereo Full-Duplex Directory (data_stereo/*.wav + *.json word timestamps):\n"
         "    %s --mimi <mimi/model.safetensors> --stereo-dir <dir> --out-shard <out.duplex>\n"
         "       [--vocab src/rwkv/rwkv_vocab_v20230424.txt] [--window-frames 128]\n"
         "       [--start-index 0] [--max-files 250] [--vad-rms 0.008]\n",
-        prog, prog, prog
+        prog, prog, prog, prog
     );
 }
 
@@ -91,6 +100,29 @@ std::vector<PackItem> load_manifest_tsv(const std::string& path) {
         if (cols.size() >= 3 && cols[2] != "-") it.agent_wav = cols[2];
         if (cols.size() >= 4) it.agent_text = cols[3];
         items.push_back(std::move(it));
+    }
+    return items;
+}
+
+std::vector<AsrPackItem> load_asr_manifest_tsv(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("cannot open asr manifest: " + path);
+    std::vector<AsrPackItem> items;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        AsrPackItem it;
+        it.sample_id = line.substr(0, t1);
+        it.audio_wav = line.substr(t1 + 1, t2 - t1 - 1);
+        it.transcript = line.substr(t2 + 1);
+        if (!it.sample_id.empty() && !it.audio_wav.empty() && !it.transcript.empty()) {
+            items.push_back(std::move(it));
+        }
     }
     return items;
 }
@@ -180,6 +212,7 @@ std::vector<AlignedWord> parse_alignments_json(const std::string& json_path) {
 int main(int argc, char** argv) {
     std::string mimi_path;
     std::string manifest_path;
+    std::string asr_manifest_path;
     std::string stereo_dir;
     std::string user_wav_path;
     std::string agent_wav_path;
@@ -189,6 +222,7 @@ int main(int argc, char** argv) {
     std::string sample_id = "wav_sample_0001";
     float vad_rms = 0.01f;
     int window_frames = 128;
+    int max_frames = 512;
     int start_index = 0;
     int max_files = 1000000;
 
@@ -201,6 +235,8 @@ int main(int argc, char** argv) {
             mimi_path = argv[++i];
         } else if (arg == "--manifest" && i + 1 < argc) {
             manifest_path = argv[++i];
+        } else if (arg == "--asr-manifest" && i + 1 < argc) {
+            asr_manifest_path = argv[++i];
         } else if (arg == "--stereo-dir" && i + 1 < argc) {
             stereo_dir = argv[++i];
         } else if (arg == "--user-wav" && i + 1 < argc) {
@@ -219,6 +255,8 @@ int main(int argc, char** argv) {
             vad_rms = std::stof(argv[++i]);
         } else if (arg == "--window-frames" && i + 1 < argc) {
             window_frames = std::stoi(argv[++i]);
+        } else if (arg == "--max-frames" && i + 1 < argc) {
+            max_frames = std::max(32, std::stoi(argv[++i]));
         } else if (arg == "--start-index" && i + 1 < argc) {
             start_index = std::stoi(argv[++i]);
         } else if (arg == "--max-files" && i + 1 < argc) {
@@ -231,7 +269,7 @@ int main(int argc, char** argv) {
     }
 
     if (mimi_path.empty() || out_shard.empty() ||
-        (manifest_path.empty() && user_wav_path.empty() && stereo_dir.empty())) {
+        (manifest_path.empty() && asr_manifest_path.empty() && user_wav_path.empty() && stereo_dir.empty())) {
         print_usage(argv[0]);
         return 1;
     }
@@ -457,8 +495,100 @@ int main(int argc, char** argv) {
                                 static_cast<unsigned long long>(writer.num_samples()), total_frames);
                 }
             }
+        } else if (!asr_manifest_path.empty()) {
+            // Mode B: Stage-1 ASR Auditory Alignment (TSV: sample_id<TAB>audio_wav<TAB>transcript_utf8)
+            const auto items = load_asr_manifest_tsv(asr_manifest_path);
+            if (items.empty()) {
+                std::fprintf(stderr, "No items in ASR manifest: %s\n", asr_manifest_path.c_str());
+                return 1;
+            }
+            size_t skipped_long = 0;
+            for (size_t idx = 0; idx < items.size(); ++idx) {
+                const auto& item = items[idx];
+                const auto wav = duplex::read_wav_file(item.audio_wav, true);
+                std::vector<float> audio_24k = duplex::resample_linear(
+                    wav.samples.data(), wav.samples.size(), wav.sample_rate, duplex::kOutputSampleRate
+                );
+                const size_t n_audio = (audio_24k.size() + duplex::kOutputFrameSamples - 1) / duplex::kOutputFrameSamples;
+                if (n_audio == 0) continue;
+
+                std::vector<int32_t> text_ids;
+#ifdef HAVE_RWKV_LIGHTNING_CUDA
+                if (tokenizer) {
+                    for (int id : tokenizer->encode(item.transcript)) {
+                        text_ids.push_back(static_cast<int32_t>(id));
+                    }
+                }
+#endif
+                if (text_ids.empty()) {
+                    for (unsigned char ch : item.transcript) {
+                        text_ids.push_back(static_cast<int32_t>(ch));
+                    }
+                }
+                if (text_ids.empty()) continue;
+
+                // Layout: [0..n_audio-1: listen (kSil)] [n_audio: kBos] [transcript tokens] [kEos]
+                const size_t num_frames = n_audio + 1 + text_ids.size() + 1;
+                if (num_frames > static_cast<size_t>(max_frames)) {
+                    ++skipped_long;
+                    continue;
+                }
+                audio_24k.resize(n_audio * duplex::kOutputFrameSamples, 0.0f);
+
+                duplex::DuplexSample sample;
+                sample.sample_id = item.sample_id;
+                sample.num_frames = static_cast<uint32_t>(num_frames);
+                sample.audio_feat_dim = duplex::MimiCodec::kLatentDim;
+                sample.mimi_num_codebooks = duplex::kMimiNumCodebooks;
+                sample.flags = duplex::kFlagHasAudioFeat;
+                sample.audio_feat_fp16.assign(num_frames * duplex::MimiCodec::kLatentDim, 0);
+
+                codec.reset_encoder();
+                for (size_t f = 0; f < n_audio; ++f) {
+                    const float* frame_ptr = audio_24k.data() + f * duplex::kOutputFrameSamples;
+                    codec.encode_frame_24k(frame_ptr, d_feat_512, nullptr, stream);
+                    cudaMemcpyAsync(
+                        sample.audio_feat_fp16.data() + f * duplex::MimiCodec::kLatentDim,
+                        d_feat_512,
+                        duplex::MimiCodec::kLatentDim * sizeof(__half),
+                        cudaMemcpyDeviceToHost,
+                        stream
+                    );
+                }
+                cudaStreamSynchronize(stream);
+
+                sample.prev_text_tokens.assign(num_frames, kSil);
+                sample.target_text_tokens.assign(num_frames, kSil);
+                sample.prev_tool_tokens.assign(num_frames, kToolPad);
+                sample.target_tool_tokens.assign(num_frames, kToolPad);
+                sample.text_loss_weights.assign(num_frames, 0.05f);
+                sample.tool_loss_weights.assign(num_frames, 0.0f);
+
+                sample.target_text_tokens[n_audio] = kBos;
+                sample.text_loss_weights[n_audio] = 2.0f;
+                for (size_t ti = 0; ti < text_ids.size(); ++ti) {
+                    sample.target_text_tokens[n_audio + 1 + ti] = text_ids[ti];
+                    sample.text_loss_weights[n_audio + 1 + ti] = 1.0f;
+                }
+                sample.target_text_tokens[n_audio + 1 + text_ids.size()] = kEos;
+                sample.text_loss_weights[n_audio + 1 + text_ids.size()] = 2.0f;
+
+                for (size_t f = 1; f < num_frames; ++f) {
+                    sample.prev_text_tokens[f] = sample.target_text_tokens[f - 1];
+                }
+
+                writer.write_sample(sample);
+                total_frames += num_frames;
+
+                if ((idx + 1) % 200 == 0 || idx + 1 == items.size()) {
+                    std::printf("[duplex_wav_pack] ASR %zu/%zu -> samples=%llu frames=%zu (skipped_long=%zu)\n",
+                                idx + 1, items.size(),
+                                static_cast<unsigned long long>(writer.num_samples()),
+                                total_frames, skipped_long);
+                }
+            }
         } else {
-            // Mode B: Single item or TSV manifest
+            // Mode C: Single item or TSV manifest
             std::vector<PackItem> items;
             if (!manifest_path.empty()) {
                 items = load_manifest_tsv(manifest_path);

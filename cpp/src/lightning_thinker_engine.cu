@@ -581,6 +581,13 @@ inline void run_layers_b1t1_from_x0(
     half* xx_next = xx1;
     bool pre_mix_ready = false;
 
+    if (uniform_adapter) {
+        resources->adapter_latent.resize(
+            rwkv7_miss::forward_rows_scratch(rows, std::max(C, F), resources->uniform_max_rank),
+            "duplex adapter latent"
+        );
+    }
+
     for (int layer = 0; layer < dims.layers; ++layer) {
         const LayerWeights& w = weights.layers[layer];
         const auto miss_add = [&](int target, const half* input, half* output, bool relu2_input = false) {
@@ -591,10 +598,6 @@ inline void run_layers_b1t1_from_x0(
             const int max_rank = resources->uniform_max_rank;
             const int in = target == rwkv7_miss::FfnValue ? F : C;
             const int out_features = target == rwkv7_miss::FfnKey ? F : C;
-            resources->adapter_latent.resize(
-                rwkv7_miss::forward_rows_scratch(rows, in, max_rank),
-                "duplex adapter latent"
-            );
             rwkv7_miss::forward_rows(
                 stream, rows, in, out_features, max_rank, nullptr, table,
                 input, output, resources->adapter_latent.p, relu2_input

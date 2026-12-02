@@ -15,14 +15,27 @@ namespace {
 
 void print_usage(const char* prog) {
     std::printf(
-        "Usage: %s --talker-model <rwkv7_talker.pth> --shard <train.duplex> --out-ckpt <talker_ckpt.pth>\n"
+        "Usage: %s --talker-model <rwkv7_talker.pth> --shard <s0.duplex[,s1.duplex,...]> --out-ckpt <talker_ckpt.pth>\n"
         "          [--resume <prev_ckpt.pth>] [--eval-shard <val.duplex>] [--eval-every 20]\n"
-        "          [--save-every 0] [--thinker-dim 2560] [--depth-dim 512] [--depth-ffn 1024]\n"
+        "          [--save-every 0] [--log-every 50] [--thinker-dim 2560] [--depth-dim 512] [--depth-ffn 1024]\n"
         "          [--depth-layers 4] [--steps 100] [--warmup-steps 10] [--min-lr-ratio 0.1]\n"
         "          [--shuffle] [--seed 42] [--miss-rank 16] [--miss-alpha 16.0]\n"
         "          [--lr 1e-3] [--miss-lr 2e-4] [--max-grad-norm 5.0]\n",
         prog
     );
+}
+
+std::vector<std::string> split_comma_paths(const std::string& raw) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t pos = raw.find(',', start);
+        if (pos == std::string::npos) pos = raw.size();
+        if (pos > start) out.push_back(raw.substr(start, pos - start));
+        if (pos == raw.size()) break;
+        start = pos + 1;
+    }
+    return out;
 }
 
 float compute_lr_mult(int step, int total_steps, int warmup_steps, float min_lr_ratio) {
@@ -49,6 +62,7 @@ int main(int argc, char** argv) {
     int warmup_steps = 0;
     int eval_every = 20;
     int save_every = 0;
+    int log_every = 50;
     float min_lr_ratio = 0.1f;
     bool do_shuffle = false;
     uint32_t seed = 42;
@@ -84,6 +98,8 @@ int main(int argc, char** argv) {
             eval_every = std::stoi(argv[++i]);
         } else if (arg == "--save-every" && i + 1 < argc) {
             save_every = std::stoi(argv[++i]);
+        } else if (arg == "--log-every" && i + 1 < argc) {
+            log_every = std::max(1, std::stoi(argv[++i]));
         } else if (arg == "--min-lr-ratio" && i + 1 < argc) {
             min_lr_ratio = std::stof(argv[++i]);
         } else if (arg == "--shuffle") {
@@ -113,13 +129,30 @@ int main(int argc, char** argv) {
     }
 
     try {
-        duplex::DuplexShardReader reader(shard_path);
-        const size_t n_samples = reader.num_samples();
-        if (n_samples == 0) {
-            std::fprintf(stderr, "Shard has 0 samples: %s\n", shard_path.c_str());
+        const auto shard_paths = split_comma_paths(shard_path);
+        if (shard_paths.empty()) {
+            std::fprintf(stderr, "No valid shard paths provided: %s\n", shard_path.c_str());
             return 1;
         }
-        cfg.mimi_num_codebooks = static_cast<int>(reader.mimi_num_codebooks());
+        std::vector<std::unique_ptr<duplex::DuplexShardReader>> readers;
+        std::vector<std::pair<size_t, size_t>> sample_index;
+        readers.reserve(shard_paths.size());
+        for (size_t r_idx = 0; r_idx < shard_paths.size(); ++r_idx) {
+            auto r = std::make_unique<duplex::DuplexShardReader>(shard_paths[r_idx]);
+            const size_t cnt = r->num_samples();
+            for (size_t s_idx = 0; s_idx < cnt; ++s_idx) {
+                sample_index.emplace_back(r_idx, s_idx);
+            }
+            readers.push_back(std::move(r));
+        }
+        const size_t n_samples = sample_index.size();
+        if (n_samples == 0) {
+            std::fprintf(stderr, "Shards have 0 samples: %s\n", shard_path.c_str());
+            return 1;
+        }
+        std::printf("[duplex_talker_train_cli] loaded %zu shard(s), total train samples=%zu\n",
+                    readers.size(), n_samples);
+        cfg.mimi_num_codebooks = static_cast<int>(readers[0]->mimi_num_codebooks());
         const float base_lr = cfg.lr;
         const float base_miss_lr = cfg.miss_lr;
 
@@ -148,25 +181,24 @@ int main(int argc, char** argv) {
                         sum_loss / static_cast<double>(eval_reader->num_samples()));
         };
 
-        std::vector<size_t> order(n_samples);
-        std::iota(order.begin(), order.end(), 0);
         std::mt19937 rng(seed);
-        if (do_shuffle) std::shuffle(order.begin(), order.end(), rng);
+        if (do_shuffle) std::shuffle(sample_index.begin(), sample_index.end(), rng);
 
         run_eval(0);
 
         for (int step = 0; step < steps; ++step) {
             const size_t pos = static_cast<size_t>(step) % n_samples;
             if (do_shuffle && step > 0 && pos == 0) {
-                std::shuffle(order.begin(), order.end(), rng);
+                std::shuffle(sample_index.begin(), sample_index.end(), rng);
             }
             const float mult = compute_lr_mult(step, steps, warmup_steps, min_lr_ratio);
             trainer.set_learning_rates(base_lr * mult, base_miss_lr * mult);
 
-            const auto d_sample = reader.read_sample(order[pos]);
+            const auto [r_idx, s_idx] = sample_index[pos];
+            const auto d_sample = readers[r_idx]->read_sample(s_idx);
             const auto t_sample = duplex::make_talker_sample_from_duplex(d_sample, cfg.thinker_d_model);
             const auto m = trainer.train_step_sample(t_sample);
-            if (step < 5 || (step + 1) % 10 == 0 || step + 1 == steps) {
+            if (step < 5 || (step + 1) % log_every == 0 || step + 1 == steps) {
                 std::printf(
                     "[talker step %d/%d] sample=%s lr=%.2e loss=%.4f valid=%d "
                     "grad(proj=%.3f ac=%.3f d_in=%.3f d_l=%.3f heads=%.3f d_ce=%.3f miss=%.3f total=%.3f) "

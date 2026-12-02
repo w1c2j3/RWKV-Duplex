@@ -231,7 +231,7 @@ int main(int argc, char** argv) {
             thinker->forward_duplex_step(sess, d_audio_embed, prev_text, tool_pad, th_out, stream);
 
             int32_t sampled_tok = th_out.text_token;
-            if (temperature > 1e-5f || rep_penalty > 1.0f) {
+            if (temperature > 1e-5f || (rep_penalty > 1.0f && !recent_counts.empty())) {
                 thinker->copy_last_text_logits_host(sess, host_logits);
                 sampled_tok = sample_logits_top_p(
                     host_logits, recent_counts, temperature, top_p, rep_penalty, rng
