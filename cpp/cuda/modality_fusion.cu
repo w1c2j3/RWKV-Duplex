@@ -174,7 +174,9 @@ __global__ void talker_cond_fusion_kernel(
     __half* __restrict__ d_talker_in,
     int32_t dim,
     float eps,
-    bool apply_ln0
+    bool apply_ln0,
+    float text_scale,
+    float acoustic_scale
 ) {
     extern __shared__ float smem[];
     float* s_warp = smem;
@@ -197,18 +199,20 @@ __global__ void talker_cond_fusion_kernel(
             : 0.0f;
 
         if (use_text) {
-            val += __half2float(text_row[i]);
+            val += text_scale * __half2float(text_row[i]);
         }
 
         if (use_acoustic) {
+            float ac_sum = 0.0f;
             for (int32_t q = 0; q < num_codebooks; ++q) {
                 const int32_t code = d_prev_codes[q];
                 if (code >= 0 && code < codebook_size) {
                     const size_t row = static_cast<size_t>(q) * static_cast<size_t>(codebook_size) +
                                        static_cast<size_t>(code);
-                    val += __half2float(d_acoustic_emb[row * static_cast<size_t>(dim) + i]);
+                    ac_sum += __half2float(d_acoustic_emb[row * static_cast<size_t>(dim) + i]);
                 }
             }
+            val += acoustic_scale * ac_sum;
         }
 
         if (apply_ln0) {
@@ -336,7 +340,9 @@ cudaError_t launch_talker_cond_fusion(
     int32_t dim,
     float eps,
     bool apply_ln0,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float text_scale,
+    float acoustic_scale
 ) {
     if (dim <= 0 || d_talker_in == nullptr) {
         return cudaErrorInvalidValue;
@@ -359,7 +365,9 @@ cudaError_t launch_talker_cond_fusion(
         d_talker_in,
         dim,
         eps,
-        apply_ln0
+        apply_ln0,
+        text_scale,
+        acoustic_scale
     );
     return cudaGetLastError();
 }

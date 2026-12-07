@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace duplex {
@@ -20,6 +21,12 @@ public:
     virtual ~IRwkvTalkerEngine() = default;
 
     virtual void reset_state() = 0;
+
+    virtual void request_barge_in() noexcept {}
+
+    virtual void enqueue_speech_tokens(const int32_t* /*ids*/, size_t /*count*/) {}
+
+    virtual void enqueue_utf8_text(const std::string& /*utf8*/) {}
 
     virtual void step(
         const __half* d_thinker_hidden,

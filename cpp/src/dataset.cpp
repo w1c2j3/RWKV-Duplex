@@ -1,6 +1,8 @@
 #include "duplex/dataset.hpp"
+#include "duplex/crypto_vault.hpp"
 
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
 
 namespace duplex {
@@ -21,6 +23,62 @@ struct ShardHeader {
 };
 
 static_assert(sizeof(ShardHeader) == 40, "ShardHeader must be 40 bytes");
+
+struct EncShardHeader {
+    char magic[8];              // "RWKVDPE1"
+    uint32_t version;           // 1
+    uint32_t audio_feat_dim;
+    uint32_t mimi_num_codebooks;
+    uint32_t wrapped_dek_len;
+    uint64_t num_samples;
+    uint64_t index_offset;
+    uint8_t base_nonce[12];
+    uint8_t reserved[12];
+};
+
+static_assert(sizeof(EncShardHeader) == 64, "EncShardHeader must be 64 bytes");
+
+DuplexSample parse_sample_stream(std::istream& is, size_t index) {
+    DuplexSample sample;
+    uint32_t id_len = 0;
+    is.read(reinterpret_cast<char*>(&id_len), sizeof(id_len));
+    if (id_len > 0) {
+        sample.sample_id.resize(id_len);
+        is.read(sample.sample_id.data(), static_cast<std::streamsize>(id_len));
+    }
+    is.read(reinterpret_cast<char*>(&sample.num_frames), sizeof(sample.num_frames));
+    is.read(reinterpret_cast<char*>(&sample.audio_feat_dim), sizeof(sample.audio_feat_dim));
+    is.read(reinterpret_cast<char*>(&sample.mimi_num_codebooks), sizeof(sample.mimi_num_codebooks));
+    is.read(reinterpret_cast<char*>(&sample.flags), sizeof(sample.flags));
+
+    auto rvec = [&](auto& v, size_t count) {
+        v.resize(count);
+        if (count > 0) {
+            is.read(reinterpret_cast<char*>(v.data()),
+                    static_cast<std::streamsize>(count * sizeof(v[0])));
+        }
+    };
+
+    const size_t T = sample.num_frames;
+    if (sample.flags & kFlagHasAudioFeat) {
+        rvec(sample.audio_feat_fp16, T * sample.audio_feat_dim);
+    }
+    rvec(sample.prev_text_tokens, T);
+    rvec(sample.target_text_tokens, T);
+    rvec(sample.text_loss_weights, T);
+    if (sample.flags & kFlagHasToolChannel) {
+        rvec(sample.prev_tool_tokens, T);
+        rvec(sample.target_tool_tokens, T);
+        rvec(sample.tool_loss_weights, T);
+    }
+    if (sample.flags & kFlagHasMimiCodes) {
+        rvec(sample.mimi_codes, T * sample.mimi_num_codebooks);
+    }
+    if (!is) {
+        throw std::runtime_error("DuplexShardReader: truncated sample at index " + std::to_string(index));
+    }
+    return sample;
+}
 
 template <typename T>
 void write_pod(std::ostream& os, const T& val) {
@@ -193,26 +251,71 @@ void DuplexShardWriter::close() {
     file_.close();
 }
 
-DuplexShardReader::DuplexShardReader(const std::string& path) : path_(path) {
+DuplexShardReader::DuplexShardReader(const std::string& path, const KeyRing* keyring) : path_(path) {
     std::ifstream file(path_, std::ios::binary);
     if (!file) {
         throw std::runtime_error("DuplexShardReader: failed to open " + path_);
     }
-    ShardHeader hdr{};
-    read_pod(file, hdr);
-    if (!file || std::memcmp(hdr.magic, kMagic, sizeof(kMagic)) != 0) {
-        throw std::runtime_error("DuplexShardReader: invalid magic in " + path_);
-    }
-    if (hdr.version != kFormatVersion) {
-        throw std::runtime_error("DuplexShardReader: unsupported version in " + path_);
-    }
-    audio_feat_dim_ = hdr.audio_feat_dim;
-    mimi_num_codebooks_ = hdr.mimi_num_codebooks;
-
-    file.seekg(static_cast<std::streamoff>(hdr.index_offset), std::ios::beg);
-    read_vec(file, offsets_, static_cast<size_t>(hdr.num_samples));
+    char magic[8];
+    file.read(magic, sizeof(magic));
     if (!file) {
-        throw std::runtime_error("DuplexShardReader: failed reading offset index in " + path_);
+        throw std::runtime_error("DuplexShardReader: failed reading magic in " + path_);
+    }
+    file.seekg(0, std::ios::beg);
+
+    if (std::memcmp(magic, kMagic, sizeof(kMagic)) == 0) {
+        ShardHeader hdr{};
+        read_pod(file, hdr);
+        if (!file || hdr.version != kFormatVersion) {
+            throw std::runtime_error("DuplexShardReader: invalid or unsupported version in " + path_);
+        }
+        audio_feat_dim_ = hdr.audio_feat_dim;
+        mimi_num_codebooks_ = hdr.mimi_num_codebooks;
+        encrypted_ = false;
+
+        file.seekg(static_cast<std::streamoff>(hdr.index_offset), std::ios::beg);
+        read_vec(file, offsets_, static_cast<size_t>(hdr.num_samples));
+        if (!file) {
+            throw std::runtime_error("DuplexShardReader: failed reading offset index in " + path_);
+        }
+    } else if (std::memcmp(magic, kEncShardMagic, sizeof(kEncShardMagic)) == 0) {
+        if (keyring == nullptr) {
+            throw std::runtime_error(
+                "DuplexShardReader: encrypted shard " + path_ + " requires --key-fd KeyRing"
+            );
+        }
+        EncShardHeader ehdr{};
+        read_pod(file, ehdr);
+        if (!file || ehdr.version != 1) {
+            throw std::runtime_error("DuplexShardReader: unsupported encrypted shard version in " + path_);
+        }
+        if (ehdr.wrapped_dek_len == 0 || ehdr.wrapped_dek_len > 4096U) {
+            throw std::runtime_error("DuplexShardReader: invalid wrapped_dek_len in " + path_);
+        }
+        std::vector<uint8_t> wrapped_dek(ehdr.wrapped_dek_len);
+        file.read(reinterpret_cast<char*>(wrapped_dek.data()), static_cast<std::streamsize>(ehdr.wrapped_dek_len));
+        if (!file) {
+            throw std::runtime_error("DuplexShardReader: failed reading wrapped_dek in " + path_);
+        }
+        dek_ptr_ = keyring->find_dek_for_wrapped(wrapped_dek.data(), wrapped_dek.size());
+        if (dek_ptr_ == nullptr) {
+            throw std::runtime_error(
+                "DuplexShardReader: matching DEK not found in KeyRing for encrypted shard " + path_
+            );
+        }
+        audio_feat_dim_ = ehdr.audio_feat_dim;
+        mimi_num_codebooks_ = ehdr.mimi_num_codebooks;
+        encrypted_ = true;
+        std::memcpy(base_nonce_.data(), ehdr.base_nonce, 12);
+
+        file.seekg(static_cast<std::streamoff>(ehdr.index_offset), std::ios::beg);
+        read_vec(file, offsets_, static_cast<size_t>(ehdr.num_samples));
+        read_vec(file, cipher_lens_, static_cast<size_t>(ehdr.num_samples));
+        if (!file) {
+            throw std::runtime_error("DuplexShardReader: failed reading encrypted index in " + path_);
+        }
+    } else {
+        throw std::runtime_error("DuplexShardReader: invalid magic in " + path_);
     }
 }
 
@@ -226,37 +329,49 @@ DuplexSample DuplexShardReader::read_sample(size_t index) const {
     }
     file.seekg(static_cast<std::streamoff>(offsets_[index]), std::ios::beg);
 
-    DuplexSample sample;
-    uint32_t id_len = 0;
-    read_pod(file, id_len);
-    if (id_len > 0) {
-        sample.sample_id.resize(id_len);
-        file.read(sample.sample_id.data(), static_cast<std::streamsize>(id_len));
+    if (!encrypted_) {
+        return parse_sample_stream(file, index);
     }
-    read_pod(file, sample.num_frames);
-    read_pod(file, sample.audio_feat_dim);
-    read_pod(file, sample.mimi_num_codebooks);
-    read_pod(file, sample.flags);
 
-    const size_t T = sample.num_frames;
-    if (sample.flags & kFlagHasAudioFeat) {
-        read_vec(file, sample.audio_feat_fp16, T * sample.audio_feat_dim);
+    const uint32_t clen = cipher_lens_[index];
+    std::vector<uint8_t> cipher(clen);
+    uint8_t tag[16];
+    if (clen > 0) {
+        file.read(reinterpret_cast<char*>(cipher.data()), static_cast<std::streamsize>(clen));
     }
-    read_vec(file, sample.prev_text_tokens, T);
-    read_vec(file, sample.target_text_tokens, T);
-    read_vec(file, sample.text_loss_weights, T);
-    if (sample.flags & kFlagHasToolChannel) {
-        read_vec(file, sample.prev_tool_tokens, T);
-        read_vec(file, sample.target_tool_tokens, T);
-        read_vec(file, sample.tool_loss_weights, T);
-    }
-    if (sample.flags & kFlagHasMimiCodes) {
-        read_vec(file, sample.mimi_codes, T * sample.mimi_num_codebooks);
-    }
+    file.read(reinterpret_cast<char*>(tag), 16);
     if (!file) {
-        throw std::runtime_error("DuplexShardReader: truncated sample at index " + std::to_string(index));
+        throw std::runtime_error("DuplexShardReader: truncated encrypted sample at index " + std::to_string(index));
     }
-    return sample;
+
+    uint8_t nonce[12];
+    derive_sample_nonce(base_nonce_.data(), static_cast<uint64_t>(index), nonce);
+    uint8_t aad[16];
+    std::memcpy(aad, kEncShardMagic, 8);
+    const uint64_t idx64 = static_cast<uint64_t>(index);
+    std::memcpy(aad + 8, &idx64, 8);
+
+    std::vector<uint8_t> plain;
+    aes256_gcm_decrypt(dek_ptr_, nonce, aad, sizeof(aad), cipher.data(), cipher.size(), tag, plain);
+
+    // Parse in-memory decrypted bytes and immediately scrub plaintext buffer
+    struct PlainScrubber {
+        std::vector<uint8_t>& buf;
+        ~PlainScrubber() {
+            secure_zero(buf.data(), buf.size());
+        }
+    } scrubber{plain};
+
+    std::string raw(reinterpret_cast<const char*>(plain.data()), plain.size());
+    struct StrScrubber {
+        std::string& s;
+        ~StrScrubber() {
+            if (!s.empty()) secure_zero(&s[0], s.size());
+        }
+    } str_scrubber{raw};
+
+    std::istringstream iss(raw, std::ios::binary);
+    return parse_sample_stream(iss, index);
 }
 
 } // namespace duplex

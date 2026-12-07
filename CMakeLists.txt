@@ -21,6 +21,7 @@ set(RWKV_LIGHTNING_CUDA_DIR
 )
 
 find_package(CUDAToolkit REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
 set(DUPLEX_CORE_SOURCES
@@ -29,6 +30,7 @@ set(DUPLEX_CORE_SOURCES
     cpp/src/audio_frontend.cpp
     cpp/src/wav_io.cpp
     cpp/src/mimi_codec.cu
+    cpp/src/kokoro_talker.cpp
     cpp/src/mock_engines.cpp
     cpp/src/tool_runtime.cpp
     cpp/src/duplex_pipeline.cpp
@@ -199,7 +201,18 @@ target_link_libraries(duplex_core
         CUDA::cudart
         CUDA::cublas
         Threads::Threads
+        ${CMAKE_DL_LIBS}
 )
+
+file(GLOB SHERPA_ONNX_INCLUDE_DIRS
+    "${CMAKE_CURRENT_SOURCE_DIR}/.venv/lib/python*/site-packages/sherpa_onnx/include"
+)
+if(SHERPA_ONNX_INCLUDE_DIRS)
+    list(GET SHERPA_ONNX_INCLUDE_DIRS 0 SHERPA_ONNX_INCLUDE_DIR)
+    message(STATUS "duplex_core: enabling KokoroTalkerEngine (${SHERPA_ONNX_INCLUDE_DIR})")
+    target_include_directories(duplex_core PRIVATE "${SHERPA_ONNX_INCLUDE_DIR}")
+    target_compile_definitions(duplex_core PUBLIC HAVE_SHERPA_ONNX_HEADER=1)
+endif()
 
 if(WITH_RWKV_LIGHTNING_CUDA)
     target_include_directories(duplex_core
@@ -228,6 +241,7 @@ target_compile_options(duplex_core
 )
 
 set(DUPLEX_TRAIN_SOURCES
+    cpp/src/crypto_vault.cpp
     cpp/src/dataset.cpp
     cpp/src/timeline_synthesizer.cpp
     cpp/cuda/duplex_train_ops.cu
@@ -248,6 +262,7 @@ target_link_libraries(duplex_train
         duplex_core
         CUDA::cudart
         CUDA::cublas
+        OpenSSL::Crypto
         Threads::Threads
 )
 

@@ -23,3 +23,5 @@ models/
 # Editor / tool caches
 .cache/
 .vscode/
+.venv/
+third_party/seed-vc/

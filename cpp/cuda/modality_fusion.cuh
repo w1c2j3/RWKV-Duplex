@@ -83,7 +83,9 @@ cudaError_t launch_talker_cond_fusion(
     int32_t dim,
     float eps,
     bool apply_ln0,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float text_scale = 1.0f,
+    float acoustic_scale = 1.0f
 );
 
 } // namespace cuda

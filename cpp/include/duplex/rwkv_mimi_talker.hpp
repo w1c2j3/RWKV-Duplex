@@ -54,6 +54,24 @@ struct LightningTalkerOptions {
     int depth_layers = 4;
     bool use_wkv32 = false;
     std::string cmix_sparse = "off";
+    // Stay in active speaking turn across intra-turn <|duplex_sil|> alignment frames
+    // until <|agent_eos|> or this many consecutive silence frames (0 = legacy immediate reset).
+    int max_in_turn_sil_frames = 16;
+    // Ignore external d_thinker_hidden (feed zeros) for Talker checkpoints trained without
+    // real Thinker hidden states.
+    bool ignore_thinker_hidden = false;
+    // Mimi RVQ codebook sampling (<= 0 uses greedy argmax on GPU).
+    float code_temperature = 0.0f;
+    int code_top_k = 250;
+    uint32_t sample_seed = 42;
+    // Acoustic delay pattern (0 = unshifted, 1 = Moshi delay q=0 at t, q=1..7 at t-1).
+    // Auto-overridden from checkpoint tensor "talker.meta" when present.
+    int acoustic_delay = 0;
+    // Continuous Mimi decoding without resetting on <|duplex_sil|> (for silence-supervised Talkers).
+    bool continuous_stream = false;
+    // Conditioning stream scales (auto-overridden from talker.meta[4..5] when present).
+    float text_scale = 1.0f;
+    float acoustic_scale = 1.0f;
     DuplexConfig duplex_cfg;
 };
 
@@ -75,6 +93,12 @@ public:
     LightningRwkvMimiTalker& operator=(const LightningRwkvMimiTalker&) = delete;
 
     void reset_state() override;
+
+    // Trigger immediate 20ms cosine fade-out + state reset on user barge-in interruption.
+    void request_barge_in() noexcept override;
+
+    // Enqueue decomposed single-character speech tokens for seamless studio pacing.
+    void enqueue_speech_tokens(const int32_t* ids, size_t count) override;
 
     void step(
         const __half* d_thinker_hidden,

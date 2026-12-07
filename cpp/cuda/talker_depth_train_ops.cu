@@ -78,7 +78,9 @@ __global__ void talker_cond_fusion_ln0_fwd_kernel(
     float* __restrict__ d_out,
     int32_t D,
     float eps,
-    bool apply_ln0
+    bool apply_ln0,
+    float text_scale,
+    float acoustic_scale
 ) {
     const int32_t t = static_cast<int32_t>(blockIdx.x);
     const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(D);
@@ -100,18 +102,20 @@ __global__ void talker_cond_fusion_ln0_fwd_kernel(
     for (int32_t i = threadIdx.x; i < D; i += blockDim.x) {
         float u = d_proj_hidden ? d_proj_hidden[row_off + i] : 0.0f;
         if (use_text) {
-            u += bf16_bits_to_f32(text_row[i]);
+            u += text_scale * bf16_bits_to_f32(text_row[i]);
         }
         if (d_acoustic_emb != nullptr && prev_q != nullptr) {
+            float ac_sum = 0.0f;
             for (int32_t q = 0; q < num_codebooks; ++q) {
                 const int32_t c = prev_q[q];
                 if (c >= 0 && c < codebook_size) {
                     const size_t emb_row =
                         static_cast<size_t>(q) * static_cast<size_t>(codebook_size) +
                         static_cast<size_t>(c);
-                    u += d_acoustic_emb[emb_row * static_cast<size_t>(D) + i];
+                    ac_sum += d_acoustic_emb[emb_row * static_cast<size_t>(D) + i];
                 }
             }
+            u += acoustic_scale * ac_sum;
         }
         d_pre_ln_u[row_off + i] = u;
         local_sum += u;
@@ -170,7 +174,12 @@ __global__ void talker_cond_fusion_ln0_bwd_kernel(
     float* __restrict__ d_grad_proj_hidden,
     float* __restrict__ d_grad_acoustic_emb,
     int32_t D,
-    bool apply_ln0
+    bool apply_ln0,
+    float acoustic_scale,
+    const int32_t* __restrict__ d_text_tokens,
+    int32_t vocab_size,
+    float* __restrict__ d_grad_text_emb,
+    float text_scale
 ) {
     const int32_t t = static_cast<int32_t>(blockIdx.x);
     const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(D);
@@ -221,6 +230,12 @@ __global__ void talker_cond_fusion_ln0_bwd_kernel(
         if (d_grad_proj_hidden != nullptr) {
             d_grad_proj_hidden[row_off + i] = du;
         }
+        if (d_grad_text_emb != nullptr && d_text_tokens != nullptr) {
+            const int32_t tok = d_text_tokens[t];
+            if (tok >= 0 && tok < vocab_size) {
+                atomicAdd(&d_grad_text_emb[static_cast<size_t>(tok) * static_cast<size_t>(D) + i], du * text_scale);
+            }
+        }
         if (d_grad_acoustic_emb != nullptr && prev_q != nullptr) {
             for (int32_t q = 0; q < num_codebooks; ++q) {
                 const int32_t c = prev_q[q];
@@ -228,7 +243,7 @@ __global__ void talker_cond_fusion_ln0_bwd_kernel(
                     const size_t emb_row =
                         static_cast<size_t>(q) * static_cast<size_t>(codebook_size) +
                         static_cast<size_t>(c);
-                    atomicAdd(&d_grad_acoustic_emb[emb_row * static_cast<size_t>(D) + i], du);
+                    atomicAdd(&d_grad_acoustic_emb[emb_row * static_cast<size_t>(D) + i], du * acoustic_scale);
                 }
             }
         }
@@ -510,13 +525,16 @@ cudaError_t launch_talker_cond_fusion_ln0_fwd_f32(
     int32_t D,
     float eps,
     bool apply_ln0,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float text_scale,
+    float acoustic_scale
 ) {
     if (T <= 0 || D <= 0) return cudaErrorInvalidValue;
     talker_cond_fusion_ln0_fwd_kernel<<<T, kBlockThreads, 0, stream>>>(
         d_proj_hidden, d_emb_base_bf16, d_acoustic_emb, d_text_tokens, d_prev_codes,
         vocab_size, num_codebooks, codebook_size, d_ln0_w, d_ln0_b,
-        d_pre_ln_u, d_save_mean, d_save_inv_std, d_out, D, eps, apply_ln0
+        d_pre_ln_u, d_save_mean, d_save_inv_std, d_out, D, eps, apply_ln0,
+        text_scale, acoustic_scale
     );
     return cudaGetLastError();
 }
@@ -535,13 +553,18 @@ cudaError_t launch_talker_cond_fusion_ln0_bwd_f32(
     int32_t T,
     int32_t D,
     bool apply_ln0,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float acoustic_scale,
+    const int32_t* d_text_tokens,
+    int32_t vocab_size,
+    float* d_grad_text_emb,
+    float text_scale
 ) {
     if (T <= 0 || D <= 0) return cudaErrorInvalidValue;
     talker_cond_fusion_ln0_bwd_kernel<<<T, kBlockThreads, 0, stream>>>(
         d_grad_out, d_prev_codes, num_codebooks, codebook_size, d_ln0_w,
         d_pre_ln_u, d_save_mean, d_save_inv_std, d_grad_proj_hidden, d_grad_acoustic_emb,
-        D, apply_ln0
+        D, apply_ln0, acoustic_scale, d_text_tokens, vocab_size, d_grad_text_emb, text_scale
     );
     return cudaGetLastError();
 }

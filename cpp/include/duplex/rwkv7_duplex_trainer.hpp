@@ -31,6 +31,9 @@ struct DuplexRwkv7TrainConfig {
     float beta_init = 1.0f;
     float gamma_init = 0.5f;
     bool apply_ln0 = true;
+    // Fusion scalars (alpha_audio/beta_text/gamma_tool) are frozen by default.
+    // When trained freely, alpha_audio collapsed to ~0 (model deafened itself).
+    bool train_fusion_scalars = false;
 };
 
 struct DuplexTrainStepMetrics {

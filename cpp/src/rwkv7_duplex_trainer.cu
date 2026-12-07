@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -820,6 +822,20 @@ struct DuplexRwkv7Trainer::Impl {
             ),
             "modality fusion ln0 fwd bf16emb"
         );
+        if (std::getenv("DUPLEX_DEBUG_RMS") != nullptr && (step_idx % 200) == 0) {
+            std::vector<float> h_audio(static_cast<size_t>(T) * C);
+            std::vector<float> h_u(static_cast<size_t>(T) * C);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(h_audio.data(), d_audio_proj.p, h_audio.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_u.data(), d_pre_ln_u.p, h_u.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            double sa = 0.0, su = 0.0;
+            for (size_t i = 0; i < h_audio.size(); ++i) {
+                sa += static_cast<double>(h_audio[i]) * h_audio[i];
+                su += static_cast<double>(h_u[i]) * h_u[i];
+            }
+            std::printf("[debug rms step %d] audio_proj=%.5f pre_ln_u=%.5f (base emb rms ~0.0069)\n",
+                        static_cast<int>(step_idx), std::sqrt(sa / h_audio.size()), std::sqrt(su / h_u.size()));
+        }
         gpu_check(
             cuda::launch_f32_to_bf16(d_x0_f32.p, d_x0_bf16.p, static_cast<size_t>(T) * C, stream),
             "x0 f32->bf16"
@@ -1166,7 +1182,9 @@ struct DuplexRwkv7Trainer::Impl {
         b1.step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
         W2.step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
         b2.step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
-        fusion_scalars.step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
+        if (cfg.train_fusion_scalars) {
+            fusion_scalars.step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
+        }
         emb_control.step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
         head_control.step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
 

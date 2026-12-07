@@ -2,6 +2,7 @@
 
 #include "duplex/types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -9,6 +10,8 @@
 #include <vector>
 
 namespace duplex {
+
+class KeyRing;
 
 enum DuplexSampleFlags : uint16_t {
     kFlagNone           = 0,
@@ -73,15 +76,18 @@ private:
 };
 
 /**
- * Random-access reader for `.duplex` binary shards.
+ * Random-access reader for `.duplex` (RWKVDPX1) and encrypted `.duplex.enc` (RWKVDPE1) shards.
+ * When reading `.duplex.enc`, decrypts one sample at a time strictly in RAM using the supplied
+ * `KeyRing` (AES-256-GCM) and immediately wipes the decrypted byte buffer.
  */
 class DuplexShardReader {
 public:
-    explicit DuplexShardReader(const std::string& path);
+    explicit DuplexShardReader(const std::string& path, const KeyRing* keyring = nullptr);
 
     size_t num_samples() const noexcept { return offsets_.size(); }
     uint32_t audio_feat_dim() const noexcept { return audio_feat_dim_; }
     uint32_t mimi_num_codebooks() const noexcept { return mimi_num_codebooks_; }
+    bool is_encrypted() const noexcept { return encrypted_; }
 
     DuplexSample read_sample(size_t index) const;
 
@@ -89,7 +95,11 @@ private:
     std::string path_;
     uint32_t audio_feat_dim_ = 0;
     uint32_t mimi_num_codebooks_ = 0;
+    bool encrypted_ = false;
+    std::array<uint8_t, 12> base_nonce_{};
+    const uint8_t* dek_ptr_ = nullptr; // Non-owning pointer into caller's mlock'd KeyRing
     std::vector<uint64_t> offsets_;
+    std::vector<uint32_t> cipher_lens_;
 };
 
 } // namespace duplex

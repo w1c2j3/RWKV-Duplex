@@ -33,7 +33,9 @@ cudaError_t launch_talker_cond_fusion_ln0_fwd_f32(
     int32_t D,
     float eps,
     bool apply_ln0,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float text_scale = 1.0f,
+    float acoustic_scale = 1.0f
 );
 
 /**
@@ -55,7 +57,12 @@ cudaError_t launch_talker_cond_fusion_ln0_bwd_f32(
     int32_t T,
     int32_t D,
     bool apply_ln0,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float acoustic_scale = 1.0f,
+    const int32_t* d_text_tokens = nullptr,
+    int32_t vocab_size = 0,
+    float* d_grad_text_emb = nullptr,
+    float text_scale = 1.0f
 );
 
 /**

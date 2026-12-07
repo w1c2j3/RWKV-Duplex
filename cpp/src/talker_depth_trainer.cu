@@ -341,6 +341,7 @@ struct TalkerDepthTrainer::Impl {
 
     // Raw BF16 Talker base emb + ln0
     DeviceBuffer<uint16_t> d_emb_base_bf16;
+    std::vector<float> host_emb_control; // [6 * C] distinct non-zero embeddings for 65530..65535
     DeviceBuffer<float> d_ln0_w;
     DeviceBuffer<float> d_ln0_b;
 
@@ -348,6 +349,7 @@ struct TalkerDepthTrainer::Impl {
     TrainParam w_proj;
     TrainParam b_proj;
     TrainParam acoustic_emb; // [Q * K * C]
+    TrainParam text_emb;     // Optional trainable [V * C] when cfg.train_text_emb == true
     TrainParam w_in;         // [D_depth * C]
     TrainParam b_in;         // [D_depth]
     std::vector<DepthLayerParam> depth_layers;
@@ -605,12 +607,38 @@ struct TalkerDepthTrainer::Impl {
                 emb_bf16[i] = llm_infer::float_to_bf16_bits(td.value().values[i]);
             }
         }
+        // Patch unused RWKV padding slots 65530..65535 (<|duplex_sil|>, <|agent_bos|>, <|agent_eos|>, ...)
+        // with distinct deterministic embeddings matching RWKV emb.weight RMS (~0.011), since base RWKV7
+        // leaves those slots as exact zeros. Exported as "duplex.emb_control" so inference matches bit-exact.
+        const int ctrl_base = to_id(ControlToken::kDuplexSil);
+        const int num_ctrl = 6;
+        if (ctrl_base + num_ctrl <= V) {
+            host_emb_control = make_det_f32(static_cast<size_t>(num_ctrl) * C, 0.011f, 0.0f, 777);
+            for (int r = 0; r < num_ctrl; ++r) {
+                const size_t dst_off = static_cast<size_t>(ctrl_base + r) * static_cast<size_t>(C);
+                const size_t src_off = static_cast<size_t>(r) * static_cast<size_t>(C);
+                for (int i = 0; i < C; ++i) {
+                    emb_bf16[dst_off + static_cast<size_t>(i)] =
+                        llm_infer::float_to_bf16_bits(host_emb_control[src_off + static_cast<size_t>(i)]);
+                }
+            }
+        }
         d_emb_base_bf16.resize(emb_bf16.size(), "talker emb_base_bf16");
         gpu_check(
             cudaMemcpy(d_emb_base_bf16.p, emb_bf16.data(), emb_bf16.size() * sizeof(uint16_t),
                        cudaMemcpyHostToDevice),
             "upload talker emb_base_bf16"
         );
+        if (cfg.train_text_emb) {
+            std::vector<float> emb_f32(emb_bf16.size());
+            for (size_t i = 0; i < emb_bf16.size(); ++i) {
+                uint32_t u = static_cast<uint32_t>(emb_bf16[i]) << 16;
+                float fv = 0.0f;
+                std::memcpy(&fv, &u, sizeof(float));
+                emb_f32[i] = fv;
+            }
+            text_emb.init(emb_f32, 0.0f, "talker text_emb");
+        }
 
         auto load_vec = [&](const std::string& name, float fallback) -> std::vector<float> {
             auto it = recs.find(name);
@@ -737,7 +765,9 @@ struct TalkerDepthTrainer::Impl {
         const TalkerTrainSample& sample,
         bool record_tape,
         int32_t& out_T,
-        int32_t& out_valid_targets
+        int32_t& out_valid_targets,
+        std::array<float, kMimiNumCodebooks>* out_q_loss = nullptr,
+        std::array<int32_t, kMimiNumCodebooks>* out_q_count = nullptr
     ) {
         const int32_t T = sample.num_frames;
         if (T <= 0) throw std::invalid_argument("TalkerTrainSample has 0 frames");
@@ -755,7 +785,29 @@ struct TalkerDepthTrainer::Impl {
         ensure_sequence_buffers(T);
         out_T = T;
 
-        // Prepare prev_codes [T, Q] and per-codebook targets [Q][T]
+        // Build per-codebook targets [Q][T] applying optional Moshi acoustic delay:
+        // q=0 has delay 0; q>=1 has delay `cfg.acoustic_delay` (e.g. 1 frame -> c_q(t-1) predicted at step t).
+        const int delay = std::max(0, cfg.acoustic_delay);
+        std::vector<std::vector<int32_t>> host_tgt_q(static_cast<size_t>(Q), std::vector<int32_t>(static_cast<size_t>(T), -1));
+        std::array<int32_t, kMimiNumCodebooks> q_counts{};
+        int32_t valid_targets = 0;
+        for (int t = 0; t < T; ++t) {
+            for (int q = 0; q < Q; ++q) {
+                const int src_t = (q == 0) ? t : (t - delay);
+                if (src_t < 0 || src_t >= T) continue;
+                const int32_t c = static_cast<int32_t>(sample.target_mimi_codes[static_cast<size_t>(src_t) * Q + q]);
+                if (c >= 0 && c < K) {
+                    host_tgt_q[static_cast<size_t>(q)][static_cast<size_t>(t)] = c;
+                    ++valid_targets;
+                    if (q < kMimiNumCodebooks) ++q_counts[static_cast<size_t>(q)];
+                }
+            }
+        }
+        out_valid_targets = valid_targets;
+        if (out_q_count != nullptr) *out_q_count = q_counts;
+
+        // Prepare prev_codes [T, Q]:
+        // Matches streaming inference exactly: prev_codes[t, q] = delayed_target[t-1, q] (0 if masked).
         std::vector<int32_t> host_prev(static_cast<size_t>(T) * Q, 0);
         if (!sample.prev_mimi_codes.empty()) {
             if (static_cast<int>(sample.prev_mimi_codes.size()) != T * Q) {
@@ -768,32 +820,21 @@ struct TalkerDepthTrainer::Impl {
                 for (int q = 0; q < Q; ++q) {
                     host_prev[static_cast<size_t>(t) * Q + q] = running[static_cast<size_t>(q)];
                 }
-                bool active_frame = false;
+                bool any_active = false;
                 for (int q = 0; q < Q; ++q) {
-                    const int32_t c = static_cast<int32_t>(sample.target_mimi_codes[static_cast<size_t>(t) * Q + q]);
+                    const int32_t c = host_tgt_q[static_cast<size_t>(q)][static_cast<size_t>(t)];
                     if (c >= 0 && c < K) {
                         running[static_cast<size_t>(q)] = c;
-                        active_frame = true;
+                        any_active = true;
+                    } else if (delay == 0) {
+                        running[static_cast<size_t>(q)] = 0;
                     }
                 }
-                if (!active_frame) {
+                if (!any_active && delay == 0) {
                     std::fill(running.begin(), running.end(), 0);
                 }
             }
         }
-
-        std::vector<std::vector<int32_t>> host_tgt_q(static_cast<size_t>(Q), std::vector<int32_t>(static_cast<size_t>(T), -1));
-        int32_t valid_targets = 0;
-        for (int t = 0; t < T; ++t) {
-            for (int q = 0; q < Q; ++q) {
-                const int32_t c = static_cast<int32_t>(sample.target_mimi_codes[static_cast<size_t>(t) * Q + q]);
-                if (c >= 0 && c < K) {
-                    host_tgt_q[static_cast<size_t>(q)][static_cast<size_t>(t)] = c;
-                    ++valid_targets;
-                }
-            }
-        }
-        out_valid_targets = valid_targets;
 
         if (has_thinker_h) {
             gpu_check(
@@ -856,7 +897,8 @@ struct TalkerDepthTrainer::Impl {
                 d_proj_hidden.p, d_emb_base_bf16.p, acoustic_emb.val.p,
                 d_text_tokens.p, d_prev_codes.p, V, Q, K,
                 d_ln0_w.p, d_ln0_b.p, d_pre_ln_u.p, d_save_mean.p, d_save_inv_std.p,
-                d_talker_in_f32.p, T, C, cfg.layer_norm_eps, cfg.apply_ln0, stream
+                d_talker_in_f32.p, T, C, cfg.layer_norm_eps, cfg.apply_ln0, stream,
+                cfg.text_scale, cfg.acoustic_scale
             ),
             "talker cond fusion ln0 fwd"
         );
@@ -892,8 +934,17 @@ struct TalkerDepthTrainer::Impl {
         );
 
         // 5. Autoregressive Q-step 4L SwiGLU Depth Head + masked cross-entropy
+        static constexpr float kCodebookWeights[kMimiNumCodebooks] = {
+            2.50f, 1.50f, 1.17f, 0.92f, 0.67f, 0.50f, 0.42f, 0.33f
+        };
+        double total_weight = 0.0;
+        for (int q = 0; q < Q; ++q) {
+            const float wq = (cfg.use_codebook_weights && q < kMimiNumCodebooks) ? kCodebookWeights[q] : 1.0f;
+            total_weight += static_cast<double>(q_counts[static_cast<size_t>(q)]) * static_cast<double>(wq);
+        }
+        const float base_loss_scale = (total_weight > 0.0) ? static_cast<float>(1.0 / total_weight) : 0.0f;
         gpu_check(cudaMemsetAsync(d_loss_sum.p, 0, sizeof(float), stream), "zero talker loss_sum");
-        const float loss_scale = (valid_targets > 0) ? (1.0f / static_cast<float>(valid_targets)) : 0.0f;
+        if (out_q_loss != nullptr) out_q_loss->fill(0.0f);
 
         for (int q = 0; q < Q; ++q) {
             const int q_base = q * (L_depth + 1);
@@ -933,19 +984,45 @@ struct TalkerDepthTrainer::Impl {
             gemm_fwd(cublas, T, K, D_depth, code_heads[static_cast<size_t>(q)].val.p, s_final,
                      depth_logits_q[static_cast<size_t>(q)].p, 0.0f, "depth code head fwd");
 
-            gpu_check(
-                cuda::launch_masked_ce_fwd_bwd_f32(
-                    depth_logits_q[static_cast<size_t>(q)].p,
-                    d_target_codes_q[static_cast<size_t>(q)].p,
-                    loss_scale,
-                    d_loss_sum.p,
-                    depth_grad_logits_q[static_cast<size_t>(q)].p,
-                    T,
-                    K,
-                    stream
-                ),
-                "depth masked ce fwd+bwd"
-            );
+            const float wq = (cfg.use_codebook_weights && q < kMimiNumCodebooks) ? kCodebookWeights[q] : 1.0f;
+            if (out_q_loss != nullptr && !record_tape) {
+                // Report unweighted raw CE per codebook during diagnostic eval
+                gpu_check(cudaMemsetAsync(d_loss_sum.p, 0, sizeof(float), stream), "zero per-q loss_sum");
+                const float q_scale = (q_counts[static_cast<size_t>(q)] > 0)
+                    ? (1.0f / static_cast<float>(q_counts[static_cast<size_t>(q)]))
+                    : 0.0f;
+                gpu_check(
+                    cuda::launch_masked_ce_fwd_bwd_f32(
+                        depth_logits_q[static_cast<size_t>(q)].p,
+                        d_target_codes_q[static_cast<size_t>(q)].p,
+                        q_scale,
+                        d_loss_sum.p,
+                        depth_grad_logits_q[static_cast<size_t>(q)].p,
+                        T,
+                        K,
+                        stream
+                    ),
+                    "depth masked ce per-q eval"
+                );
+                float q_val = 0.0f;
+                gpu_check(cudaMemcpyAsync(&q_val, d_loss_sum.p, sizeof(float), cudaMemcpyDeviceToHost, stream), "copy q_loss");
+                gpu_check(cudaStreamSynchronize(stream), "sync q_loss");
+                if (q < kMimiNumCodebooks) (*out_q_loss)[static_cast<size_t>(q)] = q_val;
+            } else {
+                gpu_check(
+                    cuda::launch_masked_ce_fwd_bwd_f32(
+                        depth_logits_q[static_cast<size_t>(q)].p,
+                        d_target_codes_q[static_cast<size_t>(q)].p,
+                        base_loss_scale * wq,
+                        d_loss_sum.p,
+                        depth_grad_logits_q[static_cast<size_t>(q)].p,
+                        T,
+                        K,
+                        stream
+                    ),
+                    "depth masked ce fwd+bwd"
+                );
+            }
 
             if (q + 1 < Q) {
                 float* s_next = depth_states[static_cast<size_t>((q + 1) * (L_depth + 1))].p;
@@ -957,6 +1034,18 @@ struct TalkerDepthTrainer::Impl {
                     "depth add code_emb fwd"
                 );
             }
+        }
+
+        if (out_q_loss != nullptr && !record_tape) {
+            double weighted_sum = 0.0;
+            double w_tot = 0.0;
+            for (int q = 0; q < std::min(Q, kMimiNumCodebooks); ++q) {
+                const float wq = cfg.use_codebook_weights ? kCodebookWeights[q] : 1.0f;
+                weighted_sum += static_cast<double>((*out_q_loss)[static_cast<size_t>(q)]) *
+                                static_cast<double>(q_counts[static_cast<size_t>(q)]) * static_cast<double>(wq);
+                w_tot += static_cast<double>(q_counts[static_cast<size_t>(q)]) * static_cast<double>(wq);
+            }
+            return (w_tot > 0.0) ? static_cast<float>(weighted_sum / w_tot) : 0.0f;
         }
 
         float host_loss = 0.0f;
@@ -977,6 +1066,9 @@ struct TalkerDepthTrainer::Impl {
         w_proj.zero_grad(stream);
         b_proj.zero_grad(stream);
         acoustic_emb.zero_grad(stream);
+        if (cfg.train_text_emb && text_emb.n > 0) {
+            text_emb.zero_grad(stream);
+        }
         w_in.zero_grad(stream);
         b_in.zero_grad(stream);
         for (auto& dl : depth_layers) {
@@ -1082,12 +1174,17 @@ struct TalkerDepthTrainer::Impl {
             "grad_talker_in bf16->f32"
         );
 
-        // Talker cond fusion + LN0 backward -> d_proj_hidden + acoustic_emb.grad
+        // Talker cond fusion + LN0 backward -> d_proj_hidden + acoustic_emb.grad (+ optional text_emb.grad)
         gpu_check(
             cuda::launch_talker_cond_fusion_ln0_bwd_f32(
                 d_grad_talker_in_f32.p, d_prev_codes.p, Q, K,
                 d_ln0_w.p, d_pre_ln_u.p, d_save_mean.p, d_save_inv_std.p,
-                d_grad_proj_hidden.p, acoustic_emb.grad.p, T, C, cfg.apply_ln0, stream
+                d_grad_proj_hidden.p, acoustic_emb.grad.p, T, C, cfg.apply_ln0, stream,
+                cfg.acoustic_scale,
+                (cfg.train_text_emb && text_emb.n > 0) ? d_text_tokens.p : nullptr,
+                V,
+                (cfg.train_text_emb && text_emb.n > 0) ? text_emb.grad.p : nullptr,
+                cfg.text_scale
             ),
             "talker cond fusion ln0 bwd"
         );
@@ -1106,6 +1203,9 @@ struct TalkerDepthTrainer::Impl {
         reg(w_proj, 0);
         reg(b_proj, 0);
         reg(acoustic_emb, 1);
+        if (cfg.train_text_emb && text_emb.n > 0) {
+            reg(text_emb, 1);
+        }
         reg(w_in, 2);
         reg(b_in, 2);
         for (auto& dl : depth_layers) {
@@ -1209,7 +1309,13 @@ struct TalkerDepthTrainer::Impl {
         // AdamW step
         ++step_idx;
         for (TrainParam* p : all_params) {
-            p->step(cfg.lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
+            const float eff_lr = (cfg.train_text_emb && p == &text_emb) ? (cfg.miss_lr * 0.25f) : cfg.lr;
+            p->step(eff_lr, cfg.beta1, cfg.beta2, cfg.adam_eps, step_idx, stream);
+        }
+        if (cfg.train_text_emb && text_emb.n > 0) {
+            rwkv_bf16_miss::cast_master(
+                stream, text_emb.val.p, reinterpret_cast<bf16*>(d_emb_base_bf16.p), text_emb.n
+            );
         }
         if (miss_total_elems > 0) {
             gpu_check(
@@ -1278,6 +1384,16 @@ float TalkerDepthTrainer::evaluate_sample(const TalkerTrainSample& sample) {
     return impl_->forward_sample(sample, /*record_tape=*/false, T, valid_targets);
 }
 
+float TalkerDepthTrainer::evaluate_sample_per_codebook(
+    const TalkerTrainSample& sample,
+    std::array<float, kMimiNumCodebooks>& out_q_loss,
+    std::array<int32_t, kMimiNumCodebooks>& out_q_count
+) {
+    int32_t T = 0;
+    int32_t valid_targets = 0;
+    return impl_->forward_sample(sample, /*record_tape=*/false, T, valid_targets, &out_q_loss, &out_q_count);
+}
+
 void TalkerDepthTrainer::forward_sample_code_logits(
     const TalkerTrainSample& sample,
     std::vector<float>& out_logits_txqxk
@@ -1296,6 +1412,31 @@ void TalkerDepthTrainer::export_talker_weights_pth(const std::string& output_pat
         tensors.push_back(std::move(t));
     };
 
+    push_f32("talker.meta", {6}, {
+        static_cast<float>(s.D_depth),
+        static_cast<float>(s.D_ffn),
+        static_cast<float>(s.L_depth),
+        static_cast<float>(s.cfg.acoustic_delay),
+        s.cfg.text_scale,
+        s.cfg.acoustic_scale
+    });
+    if (!s.host_emb_control.empty()) {
+        const int num_ctrl = static_cast<int>(s.host_emb_control.size() / static_cast<size_t>(s.C));
+        push_f32("duplex.emb_control", {num_ctrl, s.C}, s.host_emb_control);
+    }
+    if (s.cfg.train_text_emb && s.text_emb.n > 0) {
+        const std::vector<float> te = s.download_f32(s.text_emb.val);
+        llm_infer::WriteTensor t;
+        t.name = "talker.text_emb";
+        t.shape = {s.V, s.C};
+        t.bf16 = true;
+        t.data.resize(te.size() * sizeof(uint16_t));
+        uint16_t* dst_b = reinterpret_cast<uint16_t*>(t.data.data());
+        for (size_t i = 0; i < te.size(); ++i) {
+            dst_b[i] = llm_infer::float_to_bf16_bits(te[i]);
+        }
+        tensors.push_back(std::move(t));
+    }
     push_f32("talker.proj.weight", {s.C, s.D_thinker}, s.download_f32(s.w_proj.val));
     push_f32("talker.proj.bias", {s.C}, s.download_f32(s.b_proj.val));
     push_f32("talker.acoustic_emb", {s.Q * s.K, s.C}, s.download_f32(s.acoustic_emb.val));
@@ -1364,6 +1505,51 @@ void TalkerDepthTrainer::load_talker_weights_pth(const std::string& checkpoint_p
             "load talker param"
         );
     };
+
+    if (auto it = recs.find("duplex.emb_control"); it != recs.end()) {
+        auto td = llm_infer::load_tensor_as_float(opened.value(), it->second);
+        const int ctrl_base = to_id(ControlToken::kDuplexSil);
+        if (td.ok() && td.value().values.size() % static_cast<size_t>(s.C) == 0) {
+            const int num_ctrl = static_cast<int>(td.value().values.size() / static_cast<size_t>(s.C));
+            if (ctrl_base + num_ctrl <= s.V) {
+                s.host_emb_control = td.value().values;
+                std::vector<uint16_t> bf16(s.host_emb_control.size());
+                for (size_t i = 0; i < bf16.size(); ++i) {
+                    bf16[i] = llm_infer::float_to_bf16_bits(s.host_emb_control[i]);
+                }
+                gpu_check(
+                    cudaMemcpy(
+                        s.d_emb_base_bf16.p + static_cast<size_t>(ctrl_base) * static_cast<size_t>(s.C),
+                        bf16.data(),
+                        bf16.size() * sizeof(uint16_t),
+                        cudaMemcpyHostToDevice
+                    ),
+                    "reload talker duplex.emb_control"
+                );
+            }
+        }
+    }
+
+    if (auto it = recs.find("talker.text_emb"); it != recs.end()) {
+        auto td = llm_infer::load_tensor_as_float(opened.value(), it->second);
+        const size_t expected = static_cast<size_t>(s.V) * static_cast<size_t>(s.C);
+        if (td.ok() && td.value().values.size() == expected) {
+            std::vector<uint16_t> bf16(expected);
+            for (size_t i = 0; i < expected; ++i) {
+                bf16[i] = llm_infer::float_to_bf16_bits(td.value().values[i]);
+            }
+            gpu_check(
+                cudaMemcpy(s.d_emb_base_bf16.p, bf16.data(), expected * sizeof(uint16_t), cudaMemcpyHostToDevice),
+                "reload talker text_emb bf16"
+            );
+            if (s.cfg.train_text_emb && s.text_emb.n == expected) {
+                gpu_check(
+                    cudaMemcpy(s.text_emb.val.p, td.value().values.data(), expected * sizeof(float), cudaMemcpyHostToDevice),
+                    "reload talker text_emb f32"
+                );
+            }
+        }
+    }
 
     load_into(s.w_proj, "talker.proj.weight");
     load_into(s.b_proj, "talker.proj.bias");

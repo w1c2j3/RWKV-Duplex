@@ -3,6 +3,7 @@
 #include "duplex/dataset.hpp"
 #include "duplex/types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -29,6 +30,11 @@ struct TalkerDepthTrainConfig {
     float max_grad_norm = 5.0f;
     float layer_norm_eps = 1e-5f;
     bool apply_ln0 = true;
+    int acoustic_delay = 0;            // 0 = unshifted, 1 = Moshi delay (q=0 at t, q=1..7 at t-1)
+    bool use_codebook_weights = false; // Emphasize semantic q=0 and core timbre q=1..3
+    float text_scale = 1.0f;           // Scale factor for frozen RWKV emb.weight (e.g. 16.0 to match acoustic_emb)
+    float acoustic_scale = 1.0f;       // Scale factor for summed acoustic_emb (e.g. 0.125 = 1/8 mean)
+    bool train_text_emb = false;       // Fine-tune full [V, C] Talker text_emb table for phonetic clustering
 };
 
 struct TalkerTrainSample {
@@ -84,6 +90,11 @@ public:
 
     TalkerTrainStepMetrics train_step_sample(const TalkerTrainSample& sample);
     float evaluate_sample(const TalkerTrainSample& sample);
+    float evaluate_sample_per_codebook(
+        const TalkerTrainSample& sample,
+        std::array<float, kMimiNumCodebooks>& out_q_loss,
+        std::array<int32_t, kMimiNumCodebooks>& out_q_count
+    );
 
     /**
      * Runs forward pass and exports host FP32 code logits [T * Q * K]
