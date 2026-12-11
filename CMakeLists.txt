@@ -30,7 +30,9 @@ set(DUPLEX_CORE_SOURCES
     cpp/src/audio_frontend.cpp
     cpp/src/wav_io.cpp
     cpp/src/mimi_codec.cu
+    cpp/src/sensevoice_encoder.cu
     cpp/src/kokoro_talker.cpp
+    cpp/src/conv_duplex_engine.cpp
     cpp/src/mock_engines.cpp
     cpp/src/tool_runtime.cpp
     cpp/src/duplex_pipeline.cpp

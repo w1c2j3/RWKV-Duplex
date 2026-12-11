@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rwkv-speechchat-train"
+version = "0.2.0"
+description = "4x RTX 4090 Zero-Disk Encrypted PyTorch Training Stack for All-RWKV7 Full-Duplex SpeechChat"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "torchaudio>=2.4.0",
+    "lightning>=2.4.0",
+    "deepspeed>=0.15.0",
+    "flash-linear-attention>=0.2.1",
+    "funasr>=1.1.12",
+    "modelscope>=1.18.0",
+    "transformers>=4.44.0",
+    "onnx>=1.16.0",
+    "onnxruntime-gpu>=1.19.0",
+    "soundfile>=0.12.1",
+    "numpy>=1.26.0",
+    "jiwer>=3.0.4",
+]
+
+[tool.setuptools.packages.find]
+where = [".."]
+include = ["train_py*"]

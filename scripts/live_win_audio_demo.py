@@ -27,6 +27,9 @@ import uvicorn
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 DEFAULT_MIMI = ROOT_DIR / "models/mimi/model.safetensors"
+DEFAULT_SENSEVOICE_ENC = ROOT_DIR / "models/sensevoice_enc_12p5hz"
+DEFAULT_HYBRID_THINKER = ROOT_DIR / "models/rwkv7-2.9b-duplex-s2-merged.pth"
+DEFAULT_HYBRID_OVERLAY = ROOT_DIR / "models/checkpoints/thinker_s2_sensevoice_overlay.pth"
 DEFAULT_THINKER = ROOT_DIR / "models/rwkv7-g1m-2.9b-20261130-ctx65536.pth"
 DEFAULT_THINKER_CKPT = ROOT_DIR / "models/checkpoints/thinker_s2_clean_pure.pth"
 DEFAULT_TALKER = ROOT_DIR / "models/rwkv7-g1d-0.4b-20260210-ctx8192.pth"
@@ -69,43 +72,80 @@ class DuplexStreamEngine:
         self.out_sr = 24000
         self.in_frame_samples = 1280
         self.out_frame_samples = 1920
+        self.proto_v2 = False
 
     def start(self) -> None:
-        cmd = [
-            str(self.args.bin),
-            "--stream-stdio",
-            "--mimi", str(self.args.mimi),
-            "--thinker", str(self.args.thinker),
-            "--vocab", str(self.args.vocab),
-            "--temperature", str(self.args.temperature),
-            "--top-p", str(self.args.top_p),
-            "--rep-penalty", str(self.args.rep_penalty),
-            "--cmix-sparse", str(self.args.cmix_sparse),
-        ]
-        if self.args.thinker_ckpt and Path(self.args.thinker_ckpt).exists():
-            cmd += ["--thinker-ckpt", str(self.args.thinker_ckpt)]
-        if self.args.talker_backend in ("zipvoice", "kokoro"):
+        if self.args.conv_mode:
             mdir = self.args.kokoro_dir
             if self.args.talker_backend == "kokoro" and "zipvoice" in str(mdir):
                 mdir = str(DEFAULT_KOKORO_DIR)
-            cmd += [
+            cmd = [
+                str(self.args.bin),
+                "--conv-mode",
+                "--stream-v2",
+                "--thinker", str(self.args.thinker),
+                "--vocab", str(self.args.vocab),
+                "--vad-model", str(self.args.vad_model),
+                "--asr-dir", str(self.args.asr_dir),
+                "--online-asr-dir", str(self.args.online_asr_dir),
                 "--talker-kokoro", str(mdir),
                 "--kokoro-sid", str(self.args.kokoro_sid),
                 "--kokoro-speed", str(self.args.kokoro_speed),
+                "--temperature", str(self.args.temperature),
+                "--top-p", str(self.args.top_p),
+                "--rep-penalty", str(self.args.rep_penalty),
+                "--cmix-sparse", str(self.args.cmix_sparse),
             ]
+            if self.args.system_prompt:
+                cmd += ["--system-prompt", self.args.system_prompt]
         else:
-            if self.args.talker and Path(self.args.talker).exists():
-                cmd += ["--talker", str(self.args.talker)]
-            if self.args.talker_ckpt and Path(self.args.talker_ckpt).exists():
+            eff_thinker = str(self.args.thinker)
+            eff_ckpt = str(self.args.thinker_ckpt)
+            eff_sv = str(self.args.sensevoice_enc or "")
+            if getattr(self.args, "hybrid_s2s", False):
+                if not eff_sv and DEFAULT_SENSEVOICE_ENC.exists():
+                    eff_sv = str(DEFAULT_SENSEVOICE_ENC)
+                # Continuous Soft-Semantic Bridge uses pristine RWKV-7 2.9B directly without degraded overlay
+                if eff_ckpt == str(DEFAULT_THINKER_CKPT):
+                    eff_ckpt = ""
+            cmd = [
+                str(self.args.bin),
+                "--stream-stdio",
+                "--thinker", eff_thinker,
+                "--vocab", str(self.args.vocab),
+                "--temperature", str(self.args.temperature),
+                "--top-p", str(self.args.top_p),
+                "--rep-penalty", str(self.args.rep_penalty),
+                "--cmix-sparse", str(self.args.cmix_sparse),
+            ]
+            if eff_sv and Path(eff_sv).exists():
+                cmd += ["--sensevoice-enc", eff_sv]
+            if not (eff_sv and self.args.talker_backend in ("zipvoice", "kokoro")):
+                cmd += ["--mimi", str(self.args.mimi)]
+            if eff_ckpt and Path(eff_ckpt).exists():
+                cmd += ["--thinker-ckpt", eff_ckpt]
+            if self.args.talker_backend in ("zipvoice", "kokoro"):
+                mdir = self.args.kokoro_dir
+                if self.args.talker_backend == "kokoro" and "zipvoice" in str(mdir):
+                    mdir = str(DEFAULT_KOKORO_DIR)
                 cmd += [
-                    "--talker-ckpt", str(self.args.talker_ckpt),
-                    "--talker-temp", str(self.args.talker_temp),
-                    "--talker-top-k", str(self.args.talker_top_k),
+                    "--talker-kokoro", str(mdir),
+                    "--kokoro-sid", str(self.args.kokoro_sid),
+                    "--kokoro-speed", str(self.args.kokoro_speed),
                 ]
-                if self.args.talker_continuous:
-                    cmd.append("--talker-continuous")
-                if self.args.talker_ignore_thinker_hidden:
-                    cmd.append("--talker-ignore-thinker-hidden")
+            else:
+                if self.args.talker and Path(self.args.talker).exists():
+                    cmd += ["--talker", str(self.args.talker)]
+                if self.args.talker_ckpt and Path(self.args.talker_ckpt).exists():
+                    cmd += [
+                        "--talker-ckpt", str(self.args.talker_ckpt),
+                        "--talker-temp", str(self.args.talker_temp),
+                        "--talker-top-k", str(self.args.talker_top_k),
+                    ]
+                    if self.args.talker_continuous:
+                        cmd.append("--talker-continuous")
+                    if self.args.talker_ignore_thinker_hidden:
+                        cmd.append("--talker-ignore-thinker-hidden")
 
         print("[live_demo] Launching engine:", " ".join(cmd), file=sys.stderr, flush=True)
         self.proc = subprocess.Popen(
@@ -117,8 +157,9 @@ class DuplexStreamEngine:
         )
         hdr = read_exact(self.proc.stdout, 20)
         magic, in_sr, out_sr, in_f, out_f = struct.unpack("<4siiii", hdr)
-        if magic != b"RDX1":
+        if magic not in (b"RDX1", b"RDX2"):
             raise RuntimeError(f"Unexpected engine handshake magic: {magic!r}")
+        self.proto_v2 = (magic == b"RDX2")
         self.in_sr = in_sr
         self.out_sr = out_sr
         self.in_frame_samples = in_f
@@ -139,12 +180,18 @@ class DuplexStreamEngine:
             self.proc.stdin.write(b"\x01" + pcm_f32_bytes)
             self.proc.stdin.flush()
             hdr = read_exact(self.proc.stdout, 20)
-            msg_type, is_silent, fade_out, _, tok_id, tool_tok, lat_ms, text_len = struct.unpack(
+            msg_type, is_silent, fade_out, user_state, tok_id, tool_tok, lat_ms, text_len = struct.unpack(
                 "<BBBBiifI", hdr
             )
             if msg_type != 1:
                 raise RuntimeError(f"Unexpected frame response type={msg_type}")
             text_bytes = read_exact(self.proc.stdout, text_len) if text_len > 0 else b""
+            user_text = ""
+            ttfa_ms = 0.0
+            if self.proto_v2:
+                user_len, ttfa_ms = struct.unpack("<If", read_exact(self.proc.stdout, 8))
+                if user_len > 0:
+                    user_text = read_exact(self.proc.stdout, user_len).decode("utf-8", errors="replace")
             pcm_out = read_exact(self.proc.stdout, self.out_frame_samples * 4)
             meta = {
                 "type": "meta",
@@ -152,6 +199,9 @@ class DuplexStreamEngine:
                 "tool_token_id": tool_tok,
                 "control": CONTROL_NAMES.get(tok_id, ""),
                 "text": text_bytes.decode("utf-8", errors="replace"),
+                "user_text": user_text,
+                "user_final": (user_state == 2),
+                "ttfa_ms": round(float(ttfa_ms), 1),
                 "latency_ms": round(float(lat_ms), 2),
                 "is_silent": bool(is_silent),
                 "fade_out": bool(fade_out),
@@ -192,7 +242,12 @@ class DuplexStreamEngine:
 
 def collect_sample_wavs() -> Dict[str, Path]:
     wavs: Dict[str, Path] = {}
-    for folder in (ROOT_DIR / "models/datasets", ROOT_DIR / "models/demo_dataset"):
+    for folder in (
+        ROOT_DIR / "models/demo_dataset",
+        ROOT_DIR / "models/datasets/dc_val",
+        ROOT_DIR / "models/datasets/gate_a",
+        ROOT_DIR / "models/datasets",
+    ):
         if folder.exists():
             for p in sorted(folder.glob("*.wav")):
                 wavs[p.name] = p
@@ -384,16 +439,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="stats" style="margin-top: 14px;">
+      <div class="stat"><div class="k">首声响应延迟 (TTFA)</div><div class="v" id="statTtfa" style="color:#4ade80;">-- ms</div></div>
       <div class="stat"><div class="k">本帧推理耗时 (预算 80ms)</div><div class="v" id="statLat">-- ms</div></div>
-      <div class="stat"><div class="k">平均耗时</div><div class="v" id="statAvg">-- ms</div></div>
+      <div class="stat"><div class="k">平均帧耗时</div><div class="v" id="statAvg">-- ms</div></div>
       <div class="stat"><div class="k">已处理帧数 (12.5Hz)</div><div class="v" id="statFrames">0</div></div>
-      <div class="stat"><div class="k">最新 Token</div><div class="v" id="statTok" style="font-size:14px;">--</div></div>
     </div>
   </div>
 
   <div class="card">
-    <h2>3. Thinker 实时文本输出（纳西妲中文全双工 2.9B Thinker + 0.4B Talker）</h2>
-    <div id="transcript" class="transcript">点击「开始实时对话」后，对着 Windows 默认麦克风说话即可实时看到输出...</div>
+    <h2>3. 实时多轮对话记录（SileroVAD + SenseVoice + 满血 RWKV-7 2.9B + 纳西妲极速首包 TTS）</h2>
+    <div id="transcript" class="transcript" style="min-height:140px; max-height:280px;">点击「开始实时对话」后，直接用自然中文或英文提问即可多轮畅聊，说话中途也可随时插话打断...</div>
     <div id="ctrlLog" class="ctrl-log"></div>
   </div>
 
@@ -420,6 +475,17 @@ let pendingMeta = null;
 let totalFrames = 0;
 let latSum = 0;
 let running = false;
+let historyLines = [];
+let livePartialUser = '';
+let curAgentLine = '';
+
+function renderDialogue() {
+  const lines = [...historyLines];
+  if (livePartialUser) lines.push(`👤 你 (听写中): ${livePartialUser} ...`);
+  if (curAgentLine) lines.push(`🤖 纳西妲: ${curAgentLine}`);
+  $('transcript').textContent = lines.join('\n');
+  $('transcript').scrollTop = $('transcript').scrollHeight;
+}
 
 async function loadStatus() {
   const r = await fetch('/api/status');
@@ -428,6 +494,8 @@ async function loadStatus() {
     `引擎状态: ${d.ready ? 'GPU 已就绪' : '加载中'} | Thinker: ${d.thinker} (${d.thinker_ckpt}) | Talker: ${d.talker} (${d.talker_ckpt})`;
 
   const preferred = [
+    'conv_demo_dialog_out.wav',
+    'conv_test_multi_turn.wav',
     'nahida_aplus_general_tts.wav',
     'nahida_aplus_hello_tts.wav',
     'cn_user_12s_test.wav',
@@ -519,7 +587,7 @@ function scheduleOutputPcm(pcmFloat32, isSilent) {
   src.connect(outCtx.destination);
   const now = outCtx.currentTime;
   if (nextPlayTime < now || nextPlayTime > now + 0.85) {
-    nextPlayTime = now + 0.12;
+    nextPlayTime = now + 0.04;
   }
   src.start(nextPlayTime);
   nextPlayTime += buf.duration;
@@ -583,6 +651,9 @@ async function startLive() {
     latSum = 0;
     framePos = 0;
     resampleCarry = [];
+    historyLines = [];
+    livePartialUser = '';
+    curAgentLine = '';
     $('transcript').textContent = '';
     $('connBadge').textContent = '实时全双工运行中';
     $('connBadge').className = 'badge live';
@@ -592,7 +663,7 @@ async function startLive() {
     sendParams();
 
     micSource = micCtx.createMediaStreamSource(micStream);
-    micProc = micCtx.createScriptProcessor(2048, 1, 1);
+    micProc = micCtx.createScriptProcessor(1024, 1, 1);
     micProc.onaudioprocess = ev => {
       const ch0 = ev.inputBuffer.getChannelData(0);
       pushInputSamples(ch0, micCtx.sampleRate);
@@ -611,7 +682,9 @@ async function startLive() {
         $('statLat').textContent = msg.latency_ms.toFixed(1) + ' ms';
         $('statAvg').textContent = (latSum / totalFrames).toFixed(1) + ' ms';
         $('statFrames').textContent = String(totalFrames);
-        $('statTok').textContent = msg.control || (`#${msg.token_id} ${JSON.stringify(msg.text)}`);
+        if (msg.ttfa_ms && msg.ttfa_ms > 0) {
+          $('statTtfa').textContent = msg.ttfa_ms.toFixed(0) + ' ms';
+        }
         if (msg.is_silent) {
           $('stateBadge').textContent = msg.fade_out ? 'BARGE-IN FADE' : 'LISTENING';
           $('stateBadge').className = 'badge';
@@ -619,15 +692,43 @@ async function startLive() {
           $('stateBadge').textContent = 'SPEAKING';
           $('stateBadge').className = 'badge speak';
         }
-        if (msg.text) {
-          $('transcript').textContent += msg.text;
-          $('transcript').scrollTop = $('transcript').scrollHeight;
+        let dirty = false;
+        if (msg.user_text) {
+          if (msg.user_final) {
+            if (curAgentLine) {
+              historyLines.push(`🤖 纳西妲: ${curAgentLine}`);
+              curAgentLine = '';
+            }
+            livePartialUser = '';
+            historyLines.push(`👤 你: ${msg.user_text}`);
+          } else {
+            livePartialUser = msg.user_text;
+          }
+          dirty = true;
         }
+        if (msg.text) {
+          curAgentLine += msg.text;
+          dirty = true;
+        }
+        if (msg.fade_out && curAgentLine) {
+          if (msg.control === '<|agent_eos|>' && livePartialUser) {
+            historyLines.push(`🤖 纳西妲: ${curAgentLine} [被打断]`);
+          } else {
+            historyLines.push(`🤖 纳西妲: ${curAgentLine}`);
+          }
+          curAgentLine = '';
+          dirty = true;
+        }
+        if (dirty) renderDialogue();
         if (msg.control && msg.control !== '<|duplex_sil|>') {
           $('ctrlLog').textContent = `[帧 ${totalFrames}] 控制事件: ${msg.control}`;
         }
       } else if (msg.type === 'reset_ok') {
+        historyLines = [];
+        livePartialUser = '';
+        curAgentLine = '';
         $('transcript').textContent = '';
+        $('statTtfa').textContent = '-- ms';
         $('ctrlLog').textContent = '会话状态已重置';
         totalFrames = 0; latSum = 0;
       } else if (msg.type === 'feed_done') {
@@ -674,8 +775,8 @@ $('btnReset').onclick = () => { if (ws && ws.readyState === WebSocket.OPEN) ws.s
 $('btnFeedVal').onclick = () => {
   if (ws && ws.readyState === WebSocket.OPEN) {
     $('btnFeedVal').disabled = true;
-    $('ctrlLog').textContent = '正在将 cn_user_12s_test.wav (12s 真实中文对话) 实时流式灌入引擎...';
-    ws.send(JSON.stringify({ type: 'feed_wav', name: 'cn_user_12s_test.wav' }));
+    $('ctrlLog').textContent = '正在将真实中文测试语音实时流式灌入引擎...';
+    ws.send(JSON.stringify({ type: 'feed_wav', name: 'conv_test_multi_turn.wav' }));
   }
 };
 $('tempRange').oninput = sendParams;
@@ -729,7 +830,7 @@ def build_app(engine: DuplexStreamEngine):
                     "ready": engine.ready,
                     "error": engine.error,
                     "thinker": Path(engine.args.thinker).name,
-                    "thinker_ckpt": Path(engine.args.thinker_ckpt).name if engine.args.thinker_ckpt else "none",
+                    "thinker_ckpt": "native-g1-fast-chat" if engine.args.conv_mode else ("soft-semantic-sensevoice" if getattr(engine.args, "hybrid_s2s", False) or getattr(engine.args, "sensevoice_enc", "") else (Path(engine.args.thinker_ckpt).name if engine.args.thinker_ckpt else "none")),
                     "talker": "zipvoice-emilia-zh" if engine.args.talker_backend == "zipvoice" else ("kokoro-v1.1-zh" if engine.args.talker_backend == "kokoro" else (Path(engine.args.talker).name if engine.args.talker else "none")),
                     "talker_ckpt": "ref_nahida_24k" if engine.args.talker_backend == "zipvoice" else (f"sid={engine.args.kokoro_sid}" if engine.args.talker_backend == "kokoro" else (Path(engine.args.talker_ckpt).name if engine.args.talker_ckpt else "none")),
                     "wavs": wavs,
@@ -807,7 +908,7 @@ def build_app(engine: DuplexStreamEngine):
                                         meta, pcm_out = await asyncio.to_thread(engine.step, fbytes)
                                         await send({"type": "websocket.send", "text": json.dumps(meta)})
                                         await send({"type": "websocket.send", "bytes": pcm_out})
-                                        await asyncio.sleep(0.05)
+                                        await asyncio.sleep(0.08)
                                     await send({
                                         "type": "websocket.send",
                                         "text": json.dumps({"type": "feed_done", "frames": len(frames)}),
@@ -827,19 +928,27 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--bin", default=str(DEFAULT_BIN))
+    parser.add_argument("--conv-mode", action="store_true", default=True, help="Enable Route-1 Real Conversational Full-Duplex mode")
+    parser.add_argument("--hybrid-s2s", action="store_true", default=False, help="Enable Hybrid SenseVoice-12.5Hz + RWKV-7 2.9B Full-Duplex + ZipVoice mode")
+    parser.add_argument("--legacy-s2s", dest="conv_mode", action="store_false", help="Fallback to legacy Mimi+S2S checkpoint mode")
+    parser.add_argument("--sensevoice-enc", default="", help="Optional SenseVoice 12.5Hz safetensors dir/file for native full-duplex mode")
+    parser.add_argument("--vad-model", default=str(ROOT_DIR / "models/silero_vad/silero_vad.onnx"))
+    parser.add_argument("--asr-dir", default=str(ROOT_DIR / "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"))
+    parser.add_argument("--online-asr-dir", default=str(ROOT_DIR / "models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"))
+    parser.add_argument("--system-prompt", default="")
     parser.add_argument("--mimi", default=str(DEFAULT_MIMI))
     parser.add_argument("--thinker", default=str(DEFAULT_THINKER))
     parser.add_argument("--thinker-ckpt", default=str(DEFAULT_THINKER_CKPT))
     parser.add_argument("--talker-backend", choices=["zipvoice", "kokoro", "rwkv"], default="zipvoice")
     parser.add_argument("--kokoro-dir", default=str(DEFAULT_ZIPVOICE_DIR))
     parser.add_argument("--kokoro-sid", type=int, default=47)
-    parser.add_argument("--kokoro-speed", type=float, default=0.96)
+    parser.add_argument("--kokoro-speed", type=float, default=0.98)
     parser.add_argument("--talker", default=str(DEFAULT_TALKER))
     parser.add_argument("--talker-ckpt", default=str(DEFAULT_TALKER_CKPT))
     parser.add_argument("--vocab", default=str(DEFAULT_VOCAB))
     parser.add_argument("--cmix-sparse", default="no-fc")
-    parser.add_argument("--temperature", type=float, default=0.68)
-    parser.add_argument("--top-p", type=float, default=0.88)
+    parser.add_argument("--temperature", type=float, default=0.65)
+    parser.add_argument("--top-p", type=float, default=0.85)
     parser.add_argument("--rep-penalty", type=float, default=1.15)
     parser.add_argument("--talker-temp", type=float, default=0.0)
     parser.add_argument("--talker-top-k", type=int, default=1)
@@ -848,6 +957,8 @@ def main() -> None:
     parser.add_argument("--talker-ignore-thinker-hidden", action="store_true", default=True)
     parser.add_argument("--use-thinker-hidden", dest="talker_ignore_thinker_hidden", action="store_false")
     args = parser.parse_args()
+    if args.hybrid_s2s:
+        args.conv_mode = False
 
     engine = DuplexStreamEngine(args)
     app = build_app(engine)

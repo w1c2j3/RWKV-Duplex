@@ -183,13 +183,6 @@ def vc_and_pack_one_stereo_batch(
             ["rsync", "-aP", f"{host}:{shm_dir}/out.duplex.enc", str(out_enc_local)],
             check=True,
         )
-        if sample_out_dir is not None and wav_paths:
-            sample_out_dir.mkdir(parents=True, exist_ok=True)
-            first_name = wav_paths[0].name
-            subprocess.run(
-                ["rsync", "-a", f"{host}:{shm_dir}/vc/{first_name}", str(sample_out_dir / f"{out_enc_local.stem}_{first_name}")],
-                check=False,
-            )
         print(f"[vc-stereo GPU{gpu_id}] DONE -> {out_enc_local} ({out_enc_local.stat().st_size / (1024*1024):.1f} MiB)", flush=True)
     finally:
         ssh_run(host, f"rm -rf {shlex.quote(shm_dir)}", check=False)

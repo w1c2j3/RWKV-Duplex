@@ -1270,3 +1270,35 @@ void MimiPerceptionEncoder::step(
 }
 
 } // namespace duplex
+
+extern "C" {
+
+void* duplex_mimi_create(const char* safetensors_path) {
+    return new duplex::MimiCodec(safetensors_path ? safetensors_path : "");
+}
+
+void duplex_mimi_destroy(void* handle) {
+    delete static_cast<duplex::MimiCodec*>(handle);
+}
+
+int duplex_mimi_encode_utterance_24k(
+    void* handle,
+    const float* pcm_24k,
+    int num_frames,
+    int16_t* out_codes_8
+) {
+    if (!handle || !pcm_24k || !out_codes_8 || num_frames < 0) return -1;
+    auto* codec = static_cast<duplex::MimiCodec*>(handle);
+    codec->reset_encoder();
+    std::array<int32_t, duplex::kMimiNumCodebooks> codes{};
+    for (int f = 0; f < num_frames; ++f) {
+        codec->encode_frame_24k(pcm_24k + static_cast<size_t>(f) * 1920, nullptr, &codes, nullptr);
+        for (int q = 0; q < duplex::kMimiNumCodebooks; ++q) {
+            out_codes_8[static_cast<size_t>(f) * duplex::kMimiNumCodebooks + q] =
+                static_cast<int16_t>(codes[static_cast<size_t>(q)]);
+        }
+    }
+    return 0;
+}
+
+} // extern "C"

@@ -45,7 +45,8 @@ constexpr bool is_control_token(int32_t token_id) noexcept {
 }
 
 constexpr bool is_speech_text_token(int32_t token_id) noexcept {
-    return token_id >= 0 && token_id < to_id(ControlToken::kDuplexSil);
+    // Token 0 in RWKV World vocab is <EOD> (document boundary), never a spoken token.
+    return token_id > 0 && token_id < to_id(ControlToken::kDuplexSil);
 }
 
 struct DuplexConfig {

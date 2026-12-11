@@ -50,33 +50,63 @@ class StreamClient:
         temp: float,
         top_p: float,
         rep_pen: float,
+        conv_mode: bool = False,
+        thinker_model: str = "",
+        talker_model: str = "",
+        sensevoice_enc: str = "",
+        ignore_thinker_hidden: bool = False,
     ):
-        cmd = [
-            str(ROOT / "build/duplex_s2s_cli"),
-            "--stream-stdio",
-            "--mimi", str(ROOT / "models/mimi/model.safetensors"),
-            "--thinker", str(ROOT / "models/rwkv7-g1m-2.9b-20261130-ctx65536.pth"),
-            "--thinker-ckpt", thinker_ckpt,
-            "--vocab", str(ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"),
-            "--temperature", str(temp),
-            "--top-p", str(top_p),
-            "--rep-penalty", str(rep_pen),
-            "--seed", "42",
-        ]
-        if talker_backend in ("zipvoice", "kokoro"):
+        eff_thinker = thinker_model or str(ROOT / "models/rwkv7-g1m-2.9b-20261130-ctx65536.pth")
+        eff_talker = talker_model or str(ROOT / "models/rwkv7-g1d-0.4b-20260210-ctx8192.pth")
+        if conv_mode:
             mdir = kokoro_dir
             if talker_backend == "kokoro" and "zipvoice" in mdir:
                 mdir = str(ROOT / "models/kokoro-multi-lang-v1_1")
-            cmd += ["--talker-kokoro", mdir, "--kokoro-sid", str(kokoro_sid)]
-        else:
-            cmd += [
-                "--talker", str(ROOT / "models/rwkv7-g1d-0.4b-20260210-ctx8192.pth"),
-                "--talker-ckpt", talker_ckpt,
-                "--talker-continuous",
-                "--talker-ignore-thinker-hidden",
-                "--talker-temp", "0.0",
-                "--talker-top-k", "1",
+            cmd = [
+                str(ROOT / "build/duplex_s2s_cli"),
+                "--conv-mode",
+                "--stream-stdio",
+                "--thinker", eff_thinker,
+                "--vocab", str(ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"),
+                "--talker-kokoro", mdir,
+                "--kokoro-sid", str(kokoro_sid),
+                "--temperature", str(temp),
+                "--top-p", str(top_p),
+                "--rep-penalty", str(rep_pen),
+                "--seed", "42",
             ]
+        else:
+            cmd = [
+                str(ROOT / "build/duplex_s2s_cli"),
+                "--stream-stdio",
+                "--thinker", eff_thinker,
+                "--vocab", str(ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"),
+                "--temperature", str(temp),
+                "--top-p", str(top_p),
+                "--rep-penalty", str(rep_pen),
+                "--seed", "42",
+            ]
+            if thinker_ckpt:
+                cmd += ["--thinker-ckpt", thinker_ckpt]
+            if sensevoice_enc:
+                cmd += ["--sensevoice-enc", sensevoice_enc]
+            if not (sensevoice_enc and talker_backend in ("zipvoice", "kokoro")):
+                cmd += ["--mimi", str(ROOT / "models/mimi/model.safetensors")]
+            if talker_backend in ("zipvoice", "kokoro"):
+                mdir = kokoro_dir
+                if talker_backend == "kokoro" and "zipvoice" in mdir:
+                    mdir = str(ROOT / "models/kokoro-multi-lang-v1_1")
+                cmd += ["--talker-kokoro", mdir, "--kokoro-sid", str(kokoro_sid)]
+            else:
+                cmd += [
+                    "--talker", eff_talker,
+                    "--talker-ckpt", talker_ckpt,
+                    "--talker-continuous",
+                    "--talker-temp", "0.0",
+                    "--talker-top-k", "1",
+                ]
+                if ignore_thinker_hidden:
+                    cmd.append("--talker-ignore-thinker-hidden")
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         magic, self.in_sr, self.out_sr, self.in_f, self.out_f = struct.unpack("<4siiii", read_exact(self.proc.stdout, 20))
         if magic != b"RDX1":
@@ -162,20 +192,32 @@ def char_ngrams(s: str, n: int = 2) -> set:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--thinker-ckpt", required=True)
+    ap.add_argument("--conv-mode", action="store_true", help="Test Route-1 Real Conversational Full-Duplex mode")
+    ap.add_argument("--thinker-model", default="")
+    ap.add_argument("--thinker-ckpt", default="")
+    ap.add_argument("--sensevoice-enc", default="")
+    ap.add_argument("--talker-model", default="")
     ap.add_argument("--talker-backend", choices=["zipvoice", "kokoro", "rwkv"], default="zipvoice")
     ap.add_argument("--talker-ckpt", default=str(ROOT / "models/checkpoints/talker_aplus_s3b_b.pth"))
+    ap.add_argument("--ignore-thinker-hidden", action="store_true")
     ap.add_argument("--kokoro-dir", default=str(ROOT / "models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia"))
     ap.add_argument("--kokoro-sid", type=int, default=47)
     ap.add_argument("--n-convs", type=int, default=6)
     ap.add_argument("--max-sec", type=float, default=28.0)
-    ap.add_argument("--temperature", type=float, default=0.68)
-    ap.add_argument("--top-p", type=float, default=0.88)
+    ap.add_argument("--temperature", type=float, default=0.60)
+    ap.add_argument("--top-p", type=float, default=0.85)
     ap.add_argument("--rep-penalty", type=float, default=1.15)
     args = ap.parse_args()
+    if not args.conv_mode and not args.thinker_ckpt and not args.sensevoice_enc:
+        args.conv_mode = True
 
+    th_label = (
+        "rwkv7-2.9b-conv-duplex"
+        if args.conv_mode
+        else (Path(args.thinker_ckpt).name if args.thinker_ckpt else "rwkv7-2.9b-soft-semantic-sv")
+    )
     tk_label = args.talker_backend if args.talker_backend in ("zipvoice", "kokoro") else Path(args.talker_ckpt).name
-    print(f"[accept] Starting unified 12.5Hz streaming engine ({Path(args.thinker_ckpt).name} + {tk_label})...", flush=True)
+    print(f"[accept] Starting unified 12.5Hz streaming engine ({th_label} + {tk_label})...", flush=True)
     cli = StreamClient(
         args.thinker_ckpt,
         args.talker_backend,
@@ -185,6 +227,11 @@ def main() -> None:
         args.temperature,
         args.top_p,
         args.rep_penalty,
+        args.conv_mode,
+        thinker_model=args.thinker_model,
+        talker_model=args.talker_model,
+        sensevoice_enc=args.sensevoice_enc,
+        ignore_thinker_hidden=args.ignore_thinker_hidden,
     )
     pace_audio = args.talker_backend in ("zipvoice", "kokoro")
 

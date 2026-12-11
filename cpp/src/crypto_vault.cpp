@@ -10,7 +10,9 @@
 
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -43,41 +45,25 @@ bool read_exact_fd(int fd, void* dst, size_t n) {
     return true;
 }
 
-std::string random_hex_16() {
-    uint8_t b[16];
-    if (RAND_bytes(b, sizeof(b)) != 1) {
-        throw std::runtime_error("crypto_vault: RAND_bytes failed");
-    }
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string s(32, '0');
-    for (size_t i = 0; i < 16; ++i) {
-        s[2 * i] = kHex[b[i] >> 4];
-        s[2 * i + 1] = kHex[b[i] & 0x0F];
-    }
-    return s;
-}
-
-void wipe_and_unlink(const std::string& p) noexcept {
-    if (p.empty()) return;
-    try {
-        std::error_code ec;
-        const auto sz = std::filesystem::file_size(p, ec);
-        if (!ec && sz > 0) {
-            std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
-            if (f) {
-                std::vector<char> zeros(std::min<size_t>(static_cast<size_t>(sz), 1024 * 1024), 0);
-                uint64_t rem = sz;
-                while (rem > 0) {
-                    const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, zeros.size()));
-                    f.write(zeros.data(), static_cast<std::streamsize>(n));
-                    rem -= n;
-                }
-                f.flush();
-            }
+void wipe_and_close_memfd(int mfd) noexcept {
+    if (mfd < 0) return;
+    struct stat st{};
+    if (::fstat(mfd, &st) == 0 && st.st_size > 0) {
+        std::vector<char> zeros(std::min<size_t>(static_cast<size_t>(st.st_size), 1024 * 1024), 0);
+        off_t off = 0;
+        uint64_t rem = static_cast<uint64_t>(st.st_size);
+        while (rem > 0) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, zeros.size()));
+            const ssize_t w = ::pwrite(mfd, zeros.data(), n, off);
+            if (w <= 0) break;
+            off += w;
+            rem -= static_cast<uint64_t>(w);
         }
-        std::filesystem::remove(p, ec);
-    } catch (...) {
+        if (::ftruncate(mfd, 0) != 0) {
+            // Best-effort zero-truncation before closing anonymous memfd
+        }
     }
+    ::close(mfd);
 }
 
 std::vector<uint8_t> rsa_oaep_wrap_dek(
@@ -122,6 +108,8 @@ std::vector<uint8_t> rsa_oaep_wrap_dek(
 } // namespace
 
 void harden_process_memory() noexcept {
+    struct rlimit rl{0, 0};
+    (void)::setrlimit(RLIMIT_CORE, &rl);
     ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 }
 
@@ -324,22 +312,16 @@ void export_encrypted_checkpoint_zero_disk(
 ) {
     harden_process_memory();
 
-    // Stage transient plaintext strictly on RAM-backed tmpfs (/dev/shm) inside a 0700 private dir,
-    // never touching the SSD; wipe and unlink immediately after reading into RAM.
-    const std::string shm_dir = "/dev/shm/.dpx_" + std::to_string(::getpid()) + "_" + random_hex_16();
-    if (::mkdir(shm_dir.c_str(), 0700) != 0) {
-        throw std::runtime_error("export_encrypted_checkpoint_zero_disk: mkdir on /dev/shm failed");
+    // Stage transient plaintext strictly inside an anonymous unlinked kernel memfd (0 directory entries anywhere)
+    const int mfd = ::memfd_create("rwkv_ckpt_exp", MFD_CLOEXEC);
+    if (mfd < 0) {
+        throw std::runtime_error("export_encrypted_checkpoint_zero_disk: memfd_create failed");
     }
-    const std::string stage_path = shm_dir + "/ckpt.pth";
-    struct ShmGuard {
-        std::string dir;
-        std::string file;
-        ~ShmGuard() {
-            wipe_and_unlink(file);
-            wipe_and_unlink(file + ".tmp");
-            ::rmdir(dir.c_str());
-        }
-    } guard{shm_dir, stage_path};
+    struct MemfdGuard {
+        int fd;
+        ~MemfdGuard() { wipe_and_close_memfd(fd); }
+    } guard{mfd};
+    const std::string stage_path = "/proc/self/fd/" + std::to_string(mfd);
 
     const mode_t old_umask = ::umask(0077);
     try {
@@ -350,30 +332,27 @@ void export_encrypted_checkpoint_zero_disk(
     }
     ::umask(old_umask);
 
-    std::ifstream ifs(stage_path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        throw std::runtime_error("export_encrypted_checkpoint_zero_disk: failed reading staged checkpoint");
-    }
-    const std::streamoff size_off = ifs.tellg();
-    if (size_off <= 0) {
+    struct stat st{};
+    if (::fstat(mfd, &st) != 0 || st.st_size <= 0) {
         throw std::runtime_error("export_encrypted_checkpoint_zero_disk: exported checkpoint is empty");
     }
-    const uint64_t plain_size = static_cast<uint64_t>(size_off);
-    ifs.seekg(0, std::ios::beg);
+    const uint64_t plain_size = static_cast<uint64_t>(st.st_size);
     std::vector<uint8_t> plain(static_cast<size_t>(plain_size));
-    ifs.read(reinterpret_cast<char*>(plain.data()), size_off);
-    ifs.close();
-    // Wipe tmpfs copy immediately before encryption even begins
-    wipe_and_unlink(stage_path);
-    if (!ifs) {
+    const bool locked = (::mlock(plain.data(), plain.size()) == 0);
+    if (::lseek(mfd, 0, SEEK_SET) < 0 || !read_exact_fd(mfd, plain.data(), plain.size())) {
         secure_zero(plain.data(), plain.size());
-        throw std::runtime_error("export_encrypted_checkpoint_zero_disk: short read on staged checkpoint");
+        if (locked) ::munlock(plain.data(), plain.size());
+        throw std::runtime_error("export_encrypted_checkpoint_zero_disk: short read on memfd checkpoint");
     }
+    // Wipe and close memfd immediately before encryption even begins
+    wipe_and_close_memfd(guard.fd);
+    guard.fd = -1;
 
     uint8_t dek[32];
     uint8_t nonce[12];
     if (RAND_bytes(dek, sizeof(dek)) != 1 || RAND_bytes(nonce, sizeof(nonce)) != 1) {
         secure_zero(plain.data(), plain.size());
+        if (locked) ::munlock(plain.data(), plain.size());
         secure_zero(dek, sizeof(dek));
         throw std::runtime_error("export_encrypted_checkpoint_zero_disk: RAND_bytes failed");
     }
@@ -389,16 +368,21 @@ void export_encrypted_checkpoint_zero_disk(
         aes256_gcm_encrypt(dek, nonce, aad, sizeof(aad), plain.data(), plain.size(), cipher, tag);
     } catch (...) {
         secure_zero(plain.data(), plain.size());
+        if (locked) ::munlock(plain.data(), plain.size());
         secure_zero(dek, sizeof(dek));
         throw;
     }
     secure_zero(plain.data(), plain.size());
+    if (locked) ::munlock(plain.data(), plain.size());
     secure_zero(dek, sizeof(dek));
 
+    const mode_t out_umask = ::umask(0077);
     std::ofstream ofs(out_enc_path, std::ios::binary | std::ios::trunc);
+    ::umask(out_umask);
     if (!ofs) {
         throw std::runtime_error("export_encrypted_checkpoint_zero_disk: cannot open " + out_enc_path);
     }
+    ::chmod(out_enc_path.c_str(), 0600);
     const uint32_t version = 1;
     const uint32_t wrapped_len = static_cast<uint32_t>(wrapped.size());
     const uint32_t reserved = 0;
@@ -483,38 +467,27 @@ void load_checkpoint_maybe_encrypted_zero_disk(
     cipher.clear();
     cipher.shrink_to_fit();
 
-    const std::string shm_dir = "/dev/shm/.dpx_ld_" + std::to_string(::getpid()) + "_" + random_hex_16();
-    if (::mkdir(shm_dir.c_str(), 0700) != 0) {
+    const int mfd = ::memfd_create("rwkv_ckpt_ld", MFD_CLOEXEC);
+    if (mfd < 0) {
         secure_zero(plain.data(), plain.size());
-        throw std::runtime_error("load_checkpoint_maybe_encrypted_zero_disk: mkdir on /dev/shm failed");
+        throw std::runtime_error("load_checkpoint_maybe_encrypted_zero_disk: memfd_create failed");
     }
-    const std::string stage_path = shm_dir + "/ckpt.pth";
-    struct ShmGuard {
-        std::string dir;
-        std::string file;
-        ~ShmGuard() {
-            wipe_and_unlink(file);
-            ::rmdir(dir.c_str());
-        }
-    } guard{shm_dir, stage_path};
+    struct MemfdGuard {
+        int fd;
+        ~MemfdGuard() { wipe_and_close_memfd(fd); }
+    } guard{mfd};
+    const std::string stage_path = "/proc/self/fd/" + std::to_string(mfd);
 
-    const mode_t old_umask = ::umask(0077);
-    {
-        std::ofstream ofs(stage_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            ::umask(old_umask);
+    size_t written = 0;
+    while (written < plain.size()) {
+        const ssize_t w = ::write(mfd, plain.data() + written, plain.size() - written);
+        if (w <= 0) {
             secure_zero(plain.data(), plain.size());
-            throw std::runtime_error("load_checkpoint_maybe_encrypted_zero_disk: cannot stage in /dev/shm");
+            throw std::runtime_error("load_checkpoint_maybe_encrypted_zero_disk: memfd write failed");
         }
-        ofs.write(reinterpret_cast<const char*>(plain.data()), static_cast<std::streamsize>(plain.size()));
-        ofs.flush();
-        if (!ofs) {
-            ::umask(old_umask);
-            secure_zero(plain.data(), plain.size());
-            throw std::runtime_error("load_checkpoint_maybe_encrypted_zero_disk: write failed in /dev/shm");
-        }
+        written += static_cast<size_t>(w);
     }
-    ::umask(old_umask);
+    (void)::lseek(mfd, 0, SEEK_SET);
     secure_zero(plain.data(), plain.size());
     plain.clear();
     plain.shrink_to_fit();

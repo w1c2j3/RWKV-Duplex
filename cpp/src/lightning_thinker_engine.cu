@@ -1429,6 +1429,65 @@ void LightningThinkerEngine::cache_system_prompt(
     impl_->core.prompt_cache[cache_key] = std::move(state);
 }
 
+void LightningThinkerEngine::snapshot_session(
+    SessionHandle session,
+    const std::string& cache_key
+) {
+    std::lock_guard<std::mutex> lk(impl_->core.mu);
+    auto s_it = impl_->core.sessions.find(session);
+    if (s_it == impl_->core.sessions.end()) {
+        throw std::runtime_error("snapshot_session: invalid session handle");
+    }
+    rwkv7_server::GenerationState dst;
+    rwkv7_server::duplex_detail::copy_state_from_cache(s_it->second.state, dst, nullptr);
+    impl_->core.prompt_cache[cache_key] = std::move(dst);
+}
+
+void LightningThinkerEngine::forward_tokens_prefill(
+    SessionHandle session,
+    const std::vector<int64_t>& token_ids,
+    std::vector<float>& host_logits_out
+) {
+    if (token_ids.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(impl_->core.mu);
+    auto it = impl_->core.sessions.find(session);
+    if (it == impl_->core.sessions.end()) {
+        throw std::runtime_error("forward_tokens_prefill: invalid session handle");
+    }
+    auto& slot = it->second;
+    constexpr std::size_t kChunk = 128;
+    for (std::size_t off = 0; off < token_ids.size(); off += kChunk) {
+        const std::size_t n = std::min(kChunk, token_ids.size() - off);
+        std::vector<int64_t> chunk(
+            token_ids.begin() + static_cast<std::ptrdiff_t>(off),
+            token_ids.begin() + static_cast<std::ptrdiff_t>(off + n)
+        );
+        rwkv7_server::run_backend_forward(
+            impl_->core.weights,
+            {std::move(chunk)},
+            impl_->core.use_wkv32,
+            impl_->core.cmix_sparse,
+            slot.state,
+            slot.logits
+        );
+    }
+    slot.state.advanced = true;
+    host_logits_out.resize(slot.logits.values.n);
+    if (slot.logits.values.n > 0) {
+        rwkv7_fast_v4::check_cuda(
+            cudaMemcpy(
+                host_logits_out.data(),
+                slot.logits.values.p,
+                slot.logits.values.n * sizeof(float),
+                cudaMemcpyDeviceToHost
+            ),
+            "copy prefill logits D2H"
+        );
+    }
+}
+
 void LightningThinkerEngine::set_fusion_weights(
     float alpha_audio,
     float beta_text,

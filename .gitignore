@@ -24,4 +24,13 @@ models/
 .cache/
 .vscode/
 .venv/
+.venv-export/
+dist/
+vault_poc_v2.zip
 third_party/seed-vc/
+third_party/rwkv_lightning/
+pure_rwkv_v2/data_raw/
+*.tar.gz
+*.tgz
+*.wav
+*.npz

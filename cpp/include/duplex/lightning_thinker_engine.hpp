@@ -64,6 +64,12 @@ public:
         const std::string& cache_key,
         const std::vector<int64_t>& token_ids
     );
+    void snapshot_session(SessionHandle session, const std::string& cache_key);
+    void forward_tokens_prefill(
+        SessionHandle session,
+        const std::vector<int64_t>& token_ids,
+        std::vector<float>& host_logits_out
+    );
     void set_fusion_weights(float alpha_audio, float beta_text, float gamma_tool);
     void set_cmix_sparse(const std::string& mode);
 

@@ -427,12 +427,7 @@ def run_stage2_nahida_smoothconv_4gpu(
             check=True,
         )
         encrypt_and_remove(tmp_plain, out_enc, pubkey)
-        # Keep 2 sample converted WAVs in vault_dir/nahida_vc_samples for optional auditioning, delete rest
-        if tag.endswith("_val"):
-            sdir = vault_dir / "nahida_vc_samples"
-            sdir.mkdir(parents=True, exist_ok=True)
-            for sw in sorted(vc_sub.glob("*.wav"))[:2]:
-                shutil.copy2(sw, sdir / f"{tag}_{sw.name}")
+        # Strict zero-plaintext policy: NEVER leave unencrypted converted .wav samples inside vault_dir!
         shutil.rmtree(vc_sub, ignore_errors=True)
         print(f"[VC+Pack GPU{gid}] {tag} DONE -> {out_enc.name} ({out_enc.stat().st_size/(1024*1024):.1f} MiB)", flush=True)
 
