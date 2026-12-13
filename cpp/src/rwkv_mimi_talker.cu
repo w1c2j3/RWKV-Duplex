@@ -342,6 +342,12 @@ struct LightningRwkvMimiTalker::Impl {
                 }
                 dst.upload(it->second, label);
             } else {
+                if (!opts.allow_random_depth_init) {
+                    throw std::runtime_error(
+                        "Missing required Talker/Depth tensor '" + name +
+                        "' (supply --talker-ckpt or pass --allow-synthetic-fallback for demo/test only)"
+                    );
+                }
                 dst.upload(make_det_f16(n, scale, bias, seed++), label);
             }
         };
@@ -925,6 +931,14 @@ int LightningRwkvMimiTalker::talker_num_layers() const noexcept {
 
 int LightningRwkvMimiTalker::depth_layers() const noexcept {
     return impl_->L_depth;
+}
+
+bool LightningRwkvMimiTalker::uses_continuous_queue() const noexcept {
+    return impl_->continuous_stream;
+}
+
+bool LightningRwkvMimiTalker::has_pending_audio() const noexcept {
+    return impl_->was_speaking || !impl_->incoming_queue.empty() || !impl_->active_clause.empty();
 }
 
 } // namespace duplex

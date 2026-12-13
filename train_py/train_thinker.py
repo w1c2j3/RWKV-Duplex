@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -60,27 +61,55 @@ def all_reduce_mean(val: float, device: torch.device, world_size: int) -> float:
     return float((t / float(world_size)).item())
 
 
+def all_reduce_sum(val: float, device: torch.device, world_size: int) -> float:
+    if world_size <= 1:
+        return val
+    t = torch.tensor([val], dtype=torch.float64, device=device)
+    dist.all_reduce(t, op=dist.ReduceOp.SUM)
+    return float(t.item())
+
+
 def check_stage_gate(stage: str, metrics: Dict[str, float]) -> tuple[bool, str]:
     delta_zero = metrics.get("delta_loss_zero_nats", 0.0)
     delta_shuf = metrics.get("delta_loss_shuffle_nats", 0.0)
     sp_loss = metrics.get("speech_loss_real", 99.0)
-    bos_rec = metrics.get("bos_recall_pm160ms", 0.0)
-    eos_rec = metrics.get("eos_recall_pm160ms", 0.0)
-    false_sp = metrics.get("false_speak_on_sil_rate", 1.0)
+    bos_rec = metrics.get("bos_recall_pm160ms", float("nan"))
+    eos_rec = metrics.get("eos_recall_pm160ms", float("nan"))
+    false_sp = metrics.get("false_speak_on_sil_rate", float("nan"))
+    bos_gt = metrics.get("bos_gt", None)
+    eos_gt = metrics.get("eos_gt", None)
+    sil_total = metrics.get("sil_total", None)
 
     if stage == "s1":
-        ok = (sp_loss <= 0.90) and (delta_zero >= 1.20)
+        ok = math.isfinite(sp_loss) and math.isfinite(delta_zero) and (sp_loss <= 0.90) and (delta_zero >= 1.20)
         reason = f"Stage-1 ASR Gate: speech_loss={sp_loss:.3f} (<=0.90), delta_zero={delta_zero:.3f} (>=1.20)"
         return ok, reason
     if stage == "s1_5":
-        ok = (delta_zero >= 1.50) and (delta_shuf >= 1.20) and (sp_loss <= 1.80)
+        ok = (
+            math.isfinite(delta_zero)
+            and math.isfinite(delta_shuf)
+            and math.isfinite(sp_loss)
+            and (delta_zero >= 1.50)
+            and (delta_shuf >= 1.20)
+            and (sp_loss <= 1.80)
+        )
         reason = (
             f"Stage-1.5 SpeechQA Anti-Deafening Gate: delta_zero={delta_zero:.3f} (>=1.50), "
             f"delta_shuffle={delta_shuf:.3f} (>=1.20), speech_loss={sp_loss:.3f} (<=1.80)"
         )
         return ok, reason
+    has_samples = (
+        math.isfinite(bos_rec)
+        and math.isfinite(eos_rec)
+        and math.isfinite(false_sp)
+        and (bos_gt is None or bos_gt > 0)
+        and (eos_gt is None or eos_gt > 0)
+        and (sil_total is None or sil_total > 0)
+    )
     ok = (
-        (delta_zero >= 1.50)
+        has_samples
+        and math.isfinite(delta_zero)
+        and (delta_zero >= 1.50)
         and (bos_rec >= 0.88)
         and (eos_rec >= 0.88)
         and (false_sp <= 0.025)
@@ -169,6 +198,11 @@ def main() -> None:
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--grad-ckpt", action="store_true", default=True)
     parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument(
+        "--require-gate-pass",
+        action="store_true",
+        help="Exit non-zero if no epoch passes the stage gate (prevents promoting HOLD checkpoints)",
+    )
     args = parser.parse_args()
 
     harden_process_memory()
@@ -299,7 +333,9 @@ def main() -> None:
         )
 
     global_step = 0
-    best_score = -1e9
+    best_resumable_score = -1e9
+    best_promoted_score = -1e9
+    any_gate_passed = False
     pubkey_path = Path(args.pubkey)
 
     for epoch in range(1, args.epochs + 1):
@@ -402,10 +438,48 @@ def main() -> None:
                 agg[k] = agg.get(k, 0.0) + v
             n_val += 1
 
-        final_metrics = {
-            k: all_reduce_mean(v / max(1, n_val), device=device, world_size=world_size) for k, v in agg.items()
+        count_keys = {
+            "bos_tp",
+            "bos_gt",
+            "bos_pred",
+            "eos_tp",
+            "eos_gt",
+            "eos_pred",
+            "sil_false_speak",
+            "sil_total",
         }
+        rate_keys_from_counts = {
+            "bos_recall_pm160ms",
+            "bos_precision_pm160ms",
+            "eos_recall_pm160ms",
+            "eos_precision_pm160ms",
+            "false_speak_on_sil_rate",
+        }
+        final_metrics: Dict[str, float] = {}
+        for k, v in agg.items():
+            if k in count_keys:
+                final_metrics[k] = all_reduce_sum(v, device=device, world_size=world_size)
+            elif k not in rate_keys_from_counts:
+                final_metrics[k] = all_reduce_mean(v / max(1, n_val), device=device, world_size=world_size)
+
+        bos_gt = final_metrics.get("bos_gt", 0.0)
+        bos_tp = final_metrics.get("bos_tp", 0.0)
+        bos_pred = final_metrics.get("bos_pred", 0.0)
+        eos_gt = final_metrics.get("eos_gt", 0.0)
+        eos_tp = final_metrics.get("eos_tp", 0.0)
+        eos_pred = final_metrics.get("eos_pred", 0.0)
+        sil_total = final_metrics.get("sil_total", 0.0)
+        sil_false = final_metrics.get("sil_false_speak", 0.0)
+
+        final_metrics["bos_recall_pm160ms"] = (bos_tp / bos_gt) if bos_gt > 0 else float("nan")
+        final_metrics["bos_precision_pm160ms"] = (bos_tp / bos_pred) if bos_pred > 0 else 0.0
+        final_metrics["eos_recall_pm160ms"] = (eos_tp / eos_gt) if eos_gt > 0 else float("nan")
+        final_metrics["eos_precision_pm160ms"] = (eos_tp / eos_pred) if eos_pred > 0 else 0.0
+        final_metrics["false_speak_on_sil_rate"] = (sil_false / sil_total) if sil_total > 0 else float("nan")
+
         gate_ok, gate_msg = check_stage_gate(args.stage, final_metrics)
+        if gate_ok:
+            any_gate_passed = True
 
         if rank == 0:
             print(f"[VAL Ep {epoch}] {'PASS' if gate_ok else 'HOLD'} | {gate_msg}", flush=True)
@@ -424,9 +498,9 @@ def main() -> None:
                 oracle_client=oracle_client,
             )
             score = final_metrics.get("delta_loss_zero_nats", 0.0) - final_metrics.get("speech_loss_real", 0.0)
-            if score > best_score:
-                best_score = score
-                best_ckpt = out_dir / f"thinker_{args.stage}_best.pth.enc"
+            if score > best_resumable_score:
+                best_resumable_score = score
+                resumable_ckpt = out_dir / f"thinker_{args.stage}_best_resumable.pth.enc"
                 save_encrypted_thinker_ckpt(
                     raw_model=raw_model,
                     epoch=epoch,
@@ -434,16 +508,55 @@ def main() -> None:
                     stage=args.stage,
                     metrics=final_metrics,
                     gate_passed=gate_ok,
+                    out_path=resumable_ckpt,
+                    pubkey_pem=pubkey_path,
+                    oracle_client=oracle_client,
+                )
+            # Only gate-passing checkpoints may be promoted to `thinker_{stage}_best.pth.enc`!
+            if gate_ok and score > best_promoted_score:
+                best_promoted_score = score
+                best_ckpt = out_dir / f"thinker_{args.stage}_best.pth.enc"
+                save_encrypted_thinker_ckpt(
+                    raw_model=raw_model,
+                    epoch=epoch,
+                    step=global_step,
+                    stage=args.stage,
+                    metrics=final_metrics,
+                    gate_passed=True,
                     out_path=best_ckpt,
                     pubkey_pem=pubkey_path,
                     oracle_client=oracle_client,
                 )
+            gate_file = out_dir / f"thinker_{args.stage}_gate.json"
+            gate_file.write_text(
+                json.dumps(
+                    {
+                        "stage": args.stage,
+                        "last_epoch": epoch,
+                        "any_gate_passed": any_gate_passed,
+                        "last_gate_passed": gate_ok,
+                        "last_gate_msg": gate_msg,
+                        "promoted_ckpt": str(out_dir / f"thinker_{args.stage}_best.pth.enc") if any_gate_passed else "",
+                        "metrics": {k: (v if math.isfinite(v) else None) for k, v in final_metrics.items()},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
 
     train_pool.close()
     val_pool.close()
     oracle_client.close()
     if world_size > 1:
         dist.destroy_process_group()
+    if args.require_gate_pass and not any_gate_passed:
+        if rank == 0:
+            print(
+                f"[train_thinker] Stage={args.stage} finished with NO gate-passing epoch; "
+                "refusing promotion (--require-gate-pass).",
+                flush=True,
+            )
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

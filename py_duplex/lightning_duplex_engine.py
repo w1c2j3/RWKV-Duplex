@@ -170,6 +170,9 @@ class PyTorchLightningDuplexEngine:
         self._remote_api_key = rwkv_api_key
         self._remote_model_name = rwkv_model_name
         self._remote_http: Optional[Any] = None
+        self._pending_error: str = ""
+        self._pending_turns: Dict[int, Dict[str, Any]] = {}
+        self._pending_play_segments: Deque[Dict[str, Any]] = deque()
         self.last_turn_metrics: Dict[str, Any] = {}
         if self.rwkv_base_url:
             import requests as _req
@@ -185,6 +188,8 @@ class PyTorchLightningDuplexEngine:
                 date_line=current_date_line(),
                 thinking=True,
             )
+            if not self.enable_search:
+                sys_prompt += "\n当前联网搜索已关闭，禁止输出 <tool_call>，请直接用已有知识简短自然地回答用户。"
             self._remote_sys_entry = {"role": "system", "text": sys_prompt}
             # Auto-resolve active server model ID and prime exact `System: ...\n\nUser: ` prefix
             # into MI250 HBM2e PrefixCache (cuts every turn's TTFT from ~137ms down to ~9-16ms!).
@@ -230,6 +235,8 @@ class PyTorchLightningDuplexEngine:
                     date_line=current_date_line(),
                     thinking=True,
                 )
+                if not self.enable_search:
+                    sys_prompt += "\n当前联网搜索已关闭，禁止输出 <tool_call>，请直接用已有知识简短自然地回答用户。"
                 primer_txt = f"System: {clean_chat_text(sys_prompt)}\n\nUser: "
             else:
                 primer_txt = MARCH7TH_PRIMER if persona == "march7th" else DEFAULT_PRIMER
@@ -443,16 +450,92 @@ class PyTorchLightningDuplexEngine:
         probs = probs / p_sum
         sorted_p, sorted_i = torch.sort(probs, descending=True)
         cum_p = torch.cumsum(sorted_p, dim=-1)
-        cutoff = cum_p > self.top_p
+        cum_prev = cum_p - sorted_p
+        cutoff = cum_prev >= self.top_p
         cutoff[0] = False
         sorted_p[cutoff] = 0.0
         sorted_p = sorted_p / sorted_p.sum().clamp(min=1e-8)
         pick = int(torch.multinomial(sorted_p, 1).item())
         return int(sorted_i[pick].item())
 
+    def _is_remote_backend(self) -> bool:
+        return self._remote_http is not None
+
+    def _stage_turn_segment_locked(
+        self,
+        epoch: int,
+        user_payload: str,
+        seg_text: str,
+        seg_emotion: str,
+    ) -> int:
+        """Stages a generated spoken segment pending client playback confirmation (never commits unplayed text!)."""
+        turn = self._pending_turns.get(epoch)
+        if turn is None:
+            turn = {
+                "user_payload": user_payload,
+                "segments": [],
+                "played_indices": set(),
+                "emotion": seg_emotion,
+                "aborted": False,
+                "committed_user": False,
+                "assistant_entry": None,
+            }
+            self._pending_turns[epoch] = turn
+            # Bound staged turn metadata
+            if len(self._pending_turns) > 16:
+                oldest = sorted(self._pending_turns.keys())[:-16]
+                for k in oldest:
+                    self._pending_turns.pop(k, None)
+        seg_idx = len(turn["segments"])
+        turn["segments"].append(seg_text)
+        turn["emotion"] = seg_emotion
+        self._pending_play_segments.append(
+            {
+                "turn_id": epoch,
+                "seg_idx": seg_idx,
+                "text": seg_text,
+                "emotion": seg_emotion,
+            }
+        )
+        return seg_idx
+
+    def _abort_unplayed_turns_locked(self) -> None:
+        for turn in self._pending_turns.values():
+            turn["aborted"] = True
+        self._pending_play_segments.clear()
+
+    def confirm_played(self, turn_id: int, seg_idx: int) -> bool:
+        """Commits a spoken segment to conversation history ONLY after playback is confirmed."""
+        with self._state_lock:
+            turn = self._pending_turns.get(int(turn_id))
+            if turn is None or turn.get("aborted"):
+                return False
+            segs = turn["segments"]
+            if seg_idx < 0 or seg_idx >= len(segs):
+                return False
+            turn["played_indices"].add(int(seg_idx))
+            confirmed_body = "".join(segs[i] for i in sorted(turn["played_indices"]))
+            tag_zh = {"neutral": "自然", "happy": "轻松", "warm": "关切", "serious": "认真"}.get(
+                turn.get("emotion", "neutral"), "自然"
+            )
+            if not turn["committed_user"]:
+                self._remote_history.append({"role": "user", "text": turn["user_payload"]})
+                asst_entry = {"role": "assistant", "text": f"[{tag_zh}]{confirmed_body}"}
+                self._remote_history.append(asst_entry)
+                if len(self._remote_history) > 16:
+                    del self._remote_history[:-16]
+                turn["committed_user"] = True
+                turn["assistant_entry"] = asst_entry
+            else:
+                turn["assistant_entry"]["text"] = f"[{tag_zh}]{confirmed_body}"
+            return True
+
     def reset(self) -> None:
         with self._state_lock:
             self._turn_epoch += 1
+            self._pending_error = ""
+            self._pending_turns.clear()
+            self._pending_play_segments.clear()
         if self._gen_thread is not None and self._gen_thread.is_alive():
             self._gen_thread.join(timeout=1.5)
         if self._primer_state:
@@ -461,11 +544,12 @@ class PyTorchLightningDuplexEngine:
                     dst.copy_(src)
                 for dst, src in zip(self._last_clean_state, self._primer_state):
                     dst.copy_(src)
-                torch.cuda.synchronize()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
         self._remote_history.clear()
         self._remote_session_id = f"voice2p9b-{int(time.time() * 1000)}"
-        if self._remote_client is not None:
-            self._remote_client.extra_headers["x-rwkv-session-id"] = self._remote_session_id
+        if self._remote_http is not None:
+            self._remote_http.headers["x-rwkv-session-id"] = self._remote_session_id
         self.perception.reset()
         self.tts.reset()
         with self._state_lock:
@@ -763,6 +847,7 @@ class PyTorchLightningDuplexEngine:
                 with self._state_lock:
                     if epoch != self._turn_epoch:
                         return
+                    self._stage_turn_segment_locked(epoch, user_payload, clause_txt, clause_emo)
                 streamed_any_clause = True
                 if first_clause_turn_ms is None:
                     first_clause_turn_ms = round((time.perf_counter() - t_turn0) * 1000.0, 1)
@@ -836,6 +921,10 @@ class PyTorchLightningDuplexEngine:
                     entries.append({"role": "user", "text": POST_TOOL_REMINDER_VOICE})
                     continue
 
+                if parsed["kind"] == "tool" and not self.enable_search:
+                    final_reply_text = "[自然]当前联网搜索已关闭，我暂时无法查询实时信息，你可以直接告诉我相关内容或开启联网后再试。"
+                    break
+
                 if parsed["kind"] == "final":
                     final_reply_text = parsed["text"]
                     break
@@ -847,8 +936,11 @@ class PyTorchLightningDuplexEngine:
                     final_reply_text = tail.strip()
                 break
 
+            with self._state_lock:
+                if epoch != self._turn_epoch:
+                    return
             if not final_reply_text.strip():
-                return
+                final_reply_text = "[自然]抱歉，刚才没能整理出有效回复，你可以再说一遍吗？"
 
             final_emotion, clean_body = parse_emotion_and_clean(final_reply_text, default_emotion="neutral")
             sentences = self._split_spoken_sentences(clean_body, final_emotion)
@@ -867,15 +959,20 @@ class PyTorchLightningDuplexEngine:
                     "streamed_tts": streamed_any_clause,
                     "hops": hop_metrics,
                 }
-                self._remote_history.append({"role": "user", "text": user_payload})
-                tag_zh = {"neutral": "自然", "happy": "轻松", "warm": "关切", "serious": "认真"}.get(final_emotion, "自然")
-                self._remote_history.append({"role": "assistant", "text": f"[{tag_zh}]{clean_body}"})
+                if not streamed_any_clause:
+                    for sent_txt, sent_emo in sentences:
+                        self._stage_turn_segment_locked(epoch, user_payload, sent_txt, sent_emo)
                 self._out_text_queue.append(clean_body)
 
             # Only enqueue sentences here if they were NOT already streamed incrementally during SSE!
             if not streamed_any_clause:
                 for sent_txt, sent_emo in sentences:
                     self.tts.enqueue_sentence(sent_txt, emotion=sent_emo)
+        except Exception as exc:
+            print(f"[v3-remote-dsh] generation error: {exc!r}", file=sys.stderr, flush=True)
+            with self._state_lock:
+                if epoch == self._turn_epoch:
+                    self._pending_error = f"远端生成失败: {exc}"
         finally:
             with self._state_lock:
                 if epoch == self._turn_epoch:
@@ -983,6 +1080,10 @@ class PyTorchLightningDuplexEngine:
                         logits = self._prefill_tokens_locked(self.tok.encode(tool_turn_str))
                     continue
 
+                if parsed["kind"] == "tool" and not self.enable_search:
+                    final_reply_text = "[自然]当前联网搜索已关闭，我暂时无法查询实时信息，你可以直接告诉我相关内容或开启联网后再试。"
+                    break
+
                 if parsed["kind"] == "final":
                     final_reply_text = parsed["text"]
                     break
@@ -995,8 +1096,11 @@ class PyTorchLightningDuplexEngine:
                     final_reply_text = tail.strip()
                 break
 
+            with self._state_lock:
+                if epoch != self._turn_epoch:
+                    return
             if not final_reply_text.strip():
-                return
+                final_reply_text = "[自然]抱歉，刚才没能整理出有效回复，你可以再说一遍吗？"
 
             final_emotion, clean_body = parse_emotion_and_clean(final_reply_text, default_emotion="neutral")
             sentences = self._split_spoken_sentences(clean_body, final_emotion)
@@ -1204,33 +1308,50 @@ class PyTorchLightningDuplexEngine:
         # 1. Always run GPU SenseVoice streaming perception (keeps 240ms sliding window continuous!)
         soft_embs, heard_delta, user_emo = self.perception.step(arr, in_rms, self.emb_table)
 
-        # 2. Full-duplex VAD, 160ms backchannel tolerance, and <= 320ms capped barge-in!
+        # 2. Full-duplex VAD, short-command support, and <= 320ms capped barge-in!
+        _SHORT_COMMANDS = {
+            "好", "好的", "嗯", "对", "是的", "行", "可以", "停", "停止", "算了",
+            "别说了", "打住", "继续", "接着说", "不", "不对", "不是", "换", "取消",
+            "谢谢", "再见", "ok", "yes", "no", "stop",
+        }
+        _IMMEDIATE_STOP_CUES = ("停", "停止", "别说了", "打住", "不对", "等等", "等一下", "换成")
         barged_in = False
         with self._state_lock:
             if in_rms >= 0.010:
                 self._user_speech_frames += 1
                 self._post_user_sil_frames = 0
-            elif not self._agent_generating and (self._turn_sem_spikes >= 2 or self._user_speech_frames >= 4):
+            elif not self._agent_generating and (self._turn_sem_spikes >= 1 or self._user_speech_frames >= 2):
                 self._post_user_sil_frames += 1
 
+            # Explicit stop cue while speaking triggers immediate barge-in
+            stop_cue_hit = bool(
+                (self._agent_generating or self.tts.is_active())
+                and heard_delta
+                and any(cue in heard_delta for cue in _IMMEDIATE_STOP_CUES)
+            )
             if self.barge_in_frames > 0:
                 if in_rms >= self.barge_in_rms:
                     self._user_voice_streak = min(self.barge_in_frames, self._user_voice_streak + 1)
                 else:
                     self._user_voice_streak = max(0, self._user_voice_streak - 1)
-                if self._user_voice_streak >= self.barge_in_frames:
+                if self._user_voice_streak >= self.barge_in_frames or stop_cue_hit:
                     barged_in = True
                     if self._agent_generating or self.tts.is_active():
                         self._turn_epoch += 1
                         self._agent_generating = False
                         self._out_text_queue.clear()
+                        self._abort_unplayed_turns_locked()
                         self.tts.request_barge_in()
 
-            # Buffer incoming continuous soft-semantic user embeddings
+            # Buffer incoming continuous soft-semantic user embeddings (legacy soft-embed mode only;
+            # native DSH / remote modes only need the semantic spike count).
             if not self._agent_generating:
-                for e in soft_embs:
-                    self._pending_soft_embeds.append(e)
-                    self._turn_sem_spikes += 1
+                if self.native_dsh_tools or self._is_remote_backend():
+                    self._turn_sem_spikes += len(soft_embs)
+                else:
+                    for e in soft_embs:
+                        self._pending_soft_embeds.append(e)
+                        self._turn_sem_spikes += 1
                 if heard_delta:
                     self._turn_heard_parts.append(heard_delta)
 
@@ -1252,43 +1373,51 @@ class PyTorchLightningDuplexEngine:
             finally:
                 self._gpu_lock.release()
 
-        # 4. Trigger non-blocking reply (native 2.9B DSH tool-calling OR legacy regex async search)
+        # 4. Trigger non-blocking reply (supports 1-2 char short commands like "好"/"停"/"继续" + stale cleanup)
         launch_args = None
         launch_native = None
         with self._state_lock:
-            if (
+            ready_to_decode = (
                 not self._agent_generating
                 and not barged_in
-                and self._turn_sem_spikes >= 3
+                and (self._turn_sem_spikes >= 1 or self._user_speech_frames >= 2)
                 and self._post_user_sil_frames >= self.end_of_turn_frames
-            ):
-                stream_heard = "".join(self._turn_heard_parts)
-                full_heard = self.perception.decode_utterance_text(clear=True)
-                heard_full = full_heard if len(full_heard) >= 3 else stream_heard
+            )
+            if ready_to_decode:
+                stream_heard = "".join(self._turn_heard_parts).strip()
+                full_heard = self.perception.decode_utterance_text(clear=True).strip()
+                heard_full = full_heard if full_heard else stream_heard
+                norm_heard = re.sub(r"[\s，。！？,.!?、；;]+", "", heard_full).casefold()
+                is_valid_utterance = (
+                    len(norm_heard) >= 2
+                    or norm_heard in _SHORT_COMMANDS
+                    or (len(norm_heard) == 1 and self._turn_sem_spikes >= 1)
+                )
                 self._turn_heard_parts.clear()
                 self._turn_sem_spikes = 0
                 self._user_speech_frames = 0
                 self._post_user_sil_frames = 0
-                self._agent_generating = True
-                self._turn_epoch += 1
-                ep = self._turn_epoch
-                self.perception.last_emotion = "NEUTRAL"
+                if is_valid_utterance and heard_full:
+                    self._agent_generating = True
+                    self._turn_epoch += 1
+                    ep = self._turn_epoch
+                    self.perception.last_emotion = "NEUTRAL"
 
-                if self.native_dsh_tools:
-                    launch_native = (ep, heard_full, user_emo)
-                else:
-                    intent = detect_search_intent(heard_full) if self.enable_search else None
-                    search_fut: Optional[Future[str]] = None
-                    if intent is not None:
-                        search_fut = self.search.submit(intent)
-                        if intent.bridge_phrase:
-                            # Speak natural bridge phrase IMMEDIATELY while async search runs in parallel!
-                            self._out_text_queue.append(intent.bridge_phrase)
-                            self.tts.enqueue_sentence(intent.bridge_phrase, emotion=intent.bridge_emotion)
-                    launch_args = (ep, heard_full, user_emo, intent, search_fut)
+                    if self.native_dsh_tools:
+                        launch_native = (ep, heard_full, user_emo)
+                    else:
+                        intent = detect_search_intent(heard_full) if self.enable_search else None
+                        search_fut: Optional[Future[str]] = None
+                        if intent is not None:
+                            search_fut = self.search.submit(intent)
+                            if intent.bridge_phrase:
+                                # Speak natural bridge phrase IMMEDIATELY while async search runs in parallel!
+                                self._out_text_queue.append(intent.bridge_phrase)
+                                self.tts.enqueue_sentence(intent.bridge_phrase, emotion=intent.bridge_emotion)
+                        launch_args = (ep, heard_full, user_emo, intent, search_fut)
 
         if launch_native is not None:
-            worker_fn = self._generate_remote_dsh_worker if self._remote_client is not None else self._generate_native_dsh_worker
+            worker_fn = self._generate_remote_dsh_worker if self._is_remote_backend() else self._generate_native_dsh_worker
             self._gen_thread = threading.Thread(
                 target=worker_fn,
                 args=launch_native,
@@ -1308,12 +1437,20 @@ class PyTorchLightningDuplexEngine:
         # 5. Pull exact 80ms 24kHz PCM frame from ExpressiveZipVoiceTTS + any newly generated text
         pcm_24k, is_silent, fade_out = self.tts.pull_frame_24k()
         text_delta = ""
+        err_msg = ""
+        play_segments: List[Dict[str, Any]] = []
         with self._state_lock:
             if self._out_text_queue:
                 parts = []
                 while self._out_text_queue:
                     parts.append(self._out_text_queue.popleft())
                 text_delta = "".join(parts)
+            if self._pending_error:
+                err_msg = self._pending_error
+                self._pending_error = ""
+            while self._pending_play_segments:
+                play_segments.append(self._pending_play_segments.popleft())
+            cur_turn_id = self._turn_epoch
 
         lat_ms = (time.perf_counter() - t0) * 1000.0
         return (
@@ -1322,6 +1459,9 @@ class PyTorchLightningDuplexEngine:
                 "fade_out": fade_out,
                 "lat_ms": lat_ms,
                 "text": text_delta,
+                "error": err_msg,
+                "turn_id": cur_turn_id,
+                "play_segments": play_segments,
                 "emotion": self._last_emotion,
                 "user_emotion": user_emo,
             },
@@ -1331,6 +1471,12 @@ class PyTorchLightningDuplexEngine:
     def close(self) -> None:
         with self._state_lock:
             self._turn_epoch += 1
+        if self._remote_http is not None:
+            try:
+                self._remote_http.close()
+            except Exception:
+                pass
+            self._remote_http = None
         self.tts.close()
         self.search.close()
         if self.dsh_tools is not None:

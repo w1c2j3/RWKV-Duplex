@@ -14,9 +14,10 @@ Upgrades over legacy `train_py/models/talker_depth.py`:
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -46,6 +47,7 @@ def apply_dual_delay_targets(
     raw_codes: torch.Tensor,  # [B, T, Q] (-1 on silent frames)
     acoustic_delay_frames: int = 2,
     semantic_lead_frames: int = 1,
+    carry_raw_codes: Optional[torch.Tensor] = None,  # [B, K, Q] trailing raw frames from previous TBPTT chunk
 ) -> torch.Tensor:
     """Applies Moshi/Qwen3-style Dual-Delay shift to target RVQ matrix `[B, T, Q]`.
 
@@ -53,17 +55,72 @@ def apply_dual_delay_targets(
       - Codebook `q = 0` predicts raw audio frame `t - acoustic_delay_frames`
       - Codebooks `q = 1..Q-1` predict raw audio frame `t - acoustic_delay_frames - semantic_lead_frames`
     Positions before frame 0 are masked with `-1` (ignored in CE loss).
+    When `carry_raw_codes` is provided across TBPTT windows, boundary targets are preserved
+    bit-identically to shifting the full unchunked session!
     """
     B, T, Q = raw_codes.shape
-    shifted = torch.full_like(raw_codes, -1)
     d0 = max(0, int(acoustic_delay_frames))
+    d1 = max(0, d0 + int(semantic_lead_frames))
+    if carry_raw_codes is not None and carry_raw_codes.shape[1] > 0:
+        K = carry_raw_codes.shape[1]
+        full = torch.cat([carry_raw_codes.to(device=raw_codes.device, dtype=raw_codes.dtype), raw_codes], dim=1)
+        full_shifted = apply_dual_delay_targets(
+            full,
+            acoustic_delay_frames=d0,
+            semantic_lead_frames=semantic_lead_frames,
+            carry_raw_codes=None,
+        )
+        return full_shifted[:, K:, :]
+
+    shifted = torch.full_like(raw_codes, -1)
     if d0 < T:
         shifted[:, d0:, 0] = raw_codes[:, : T - d0, 0]
     if Q > 1:
-        d1 = max(0, d0 + int(semantic_lead_frames))
         if d1 < T:
             shifted[:, d1:, 1:] = raw_codes[:, : T - d1, 1:]
     return shifted
+
+
+class DualDelayCodebookAligner:
+    """Streaming de-interleaver aligning Dual-Delay Talker outputs back to codec frame order.
+
+    Generation order at step `t`:
+      - `q0` is from raw acoustic frame `t - d0`
+      - `q1..Q-1` are from raw acoustic frame `t - (d0 + lead)`
+    `push(gen_codes)` buffers `q0` for `lead` steps and emits complete aligned `[..., Q]`
+    frames starting at step `t = d0 + lead`. Call `reset()` on barge-in or turn reset.
+    """
+
+    def __init__(self, acoustic_delay_frames: int = 2, semantic_lead_frames: int = 1) -> None:
+        self.d0 = max(0, int(acoustic_delay_frames))
+        self.lead = max(0, int(semantic_lead_frames))
+        self.d1 = self.d0 + self.lead
+        self._step = 0
+        self._q0_fifo: Deque[torch.Tensor] = deque()
+
+    @property
+    def num_tail_flush_steps(self) -> int:
+        return self.d1
+
+    def reset(self) -> None:
+        self._step = 0
+        self._q0_fifo.clear()
+
+    def push(self, gen_codes: torch.Tensor) -> Optional[torch.Tensor]:
+        """Consumes one generation-order `[..., Q]` tensor; returns aligned acoustic frame or `None`."""
+        t = self._step
+        self._step += 1
+        if t < self.d0:
+            return None
+        if self.lead == 0:
+            return gen_codes.clone()
+        self._q0_fifo.append(gen_codes[..., 0].clone())
+        if t < self.d1:
+            return None
+        q0_aligned = self._q0_fifo.popleft()
+        aligned = gen_codes.clone()
+        aligned[..., 0] = q0_aligned
+        return aligned
 
 
 class RWKV7DepthHead(nn.Module):
@@ -308,18 +365,24 @@ class DualDelayRWKV7Talker(nn.Module):
         thinker_hidden: Optional[torch.Tensor] = None,  # [B, T, D_thinker]
         state: Optional[RWKV7State] = None,
         initial_prev_codes: Optional[torch.Tensor] = None,
+        carry_raw_codes: Optional[torch.Tensor] = None,
+        targets_pre_shifted: bool = False,
         force_recurrent_ref: bool = False,
     ) -> Tuple[torch.Tensor, Dict[str, float], RWKV7State]:
-        """Stage 3A/3B training pass with automatic Dual-Delay shifting + 15% scheduled sampling."""
+        """Stage 3A/3B training pass with Dual-Delay shifting (supports cross-window carry) + 15% scheduled sampling."""
         B, T, Q = raw_target_codes.shape
         dt = self.backbone.emb.weight.dtype
         dev = raw_target_codes.device
 
-        targets = apply_dual_delay_targets(
-            raw_target_codes,
-            acoustic_delay_frames=self.cfg.acoustic_delay_frames,
-            semantic_lead_frames=self.cfg.semantic_lead_frames,
-        )
+        if targets_pre_shifted:
+            targets = raw_target_codes
+        else:
+            targets = apply_dual_delay_targets(
+                raw_target_codes,
+                acoustic_delay_frames=self.cfg.acoustic_delay_frames,
+                semantic_lead_frames=self.cfg.semantic_lead_frames,
+                carry_raw_codes=carry_raw_codes,
+            )
         clean_t = torch.where(targets >= 0, targets, torch.zeros_like(targets))
         init_prev = (
             torch.zeros(B, 1, Q, dtype=torch.long, device=dev)

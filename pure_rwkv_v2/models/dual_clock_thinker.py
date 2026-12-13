@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from train_py.models.rwkv7_fla import (
+    CONTROL_TOKEN_START,
     TOKEN_AGENT_BOS,
     TOKEN_AGENT_EOS,
     TOKEN_DUPLEX_SIL,
@@ -138,6 +139,15 @@ class DualClockRWKV7Thinker(nn.Module):
             clock_mode="clock_a_12p5hz",
         )
 
+    @staticmethod
+    def clone_state(state: RWKV7State) -> RWKV7State:
+        """Creates an independent O(1) snapshot of `RWKV7State` for speculative branches / rollback."""
+        return RWKV7State(
+            att_shift=state.att_shift.clone(),
+            ffn_shift=state.ffn_shift.clone(),
+            wkv_state=state.wkv_state.clone(),
+        )
+
     @torch.no_grad()
     def burst_decode_clock_b(
         self,
@@ -149,36 +159,58 @@ class DualClockRWKV7Thinker(nn.Module):
         temperature: float = 0.3,
         top_p: float = 0.9,
         abort_check: Optional[Callable[[], bool]] = None,
+        rollback_on_abort: bool = True,
+        mask_control_tokens: bool = True,
     ) -> Tuple[List[int], List[torch.Tensor], RWKV7State, bool]:
-        """Clock B burst decoding inside the SAME RWKV7State (interruptible on every token!)."""
+        """Clock B burst decoding inside the SAME RWKV7State (interruptible with clean state rollback!).
+
+        Aligns `(out_tokens[i], out_hiddens[i])` to match Clock A: `out_hiddens[i]` is the `[1, 1, D]`
+        `post_ln_hidden` that predicted `out_tokens[i]`. When `abort_check()` triggers and
+        `rollback_on_abort=True`, returns the unmodified pre-burst snapshot so cancelled `seed_tokens`
+        or draft tokens never contaminate the committed conversation state.
+        """
+        if abort_check is not None and abort_check():
+            return [], [], (self.clone_state(state) if rollback_on_abort else state), True
+
         dev = self.backbone.emb.weight.device
-        cur_state = state
+        snapshot_state = self.clone_state(state) if rollback_on_abort else state
+        cur_state = self.clone_state(state)
+
         if seed_tokens:
             inp = torch.tensor([seed_tokens], dtype=torch.long, device=dev)
-            logits, last_h, cur_state = self.forward_clock_b_text_replay(inp, state=cur_state, force_recurrent_ref=True)
-            next_logits = logits[0, -1]
         else:
             inp = torch.tensor([[TOKEN_DUPLEX_SIL]], dtype=torch.long, device=dev)
-            logits, last_h, cur_state = self.forward_clock_b_text_replay(inp, state=cur_state, force_recurrent_ref=True)
-            next_logits = logits[0, -1]
+        logits, last_h, cur_state = self.forward_clock_b_text_replay(inp, state=cur_state, force_recurrent_ref=True)
+        next_logits = logits[0, -1]
+        pred_h = last_h[:, -1:, :]
 
         out_tokens: List[int] = []
         out_hiddens: List[torch.Tensor] = []
         aborted = False
+        allowed_ctrl = set(stop_token_ids)
 
         for _ in range(max_tokens):
             if abort_check is not None and abort_check():
                 aborted = True
                 break
-            tok = self._sample_token(next_logits, temperature=temperature, top_p=top_p)
+            sample_logits = next_logits
+            if mask_control_tokens and sample_logits.numel() > CONTROL_TOKEN_START:
+                sample_logits = sample_logits.clone()
+                for cid in range(CONTROL_TOKEN_START, sample_logits.numel()):
+                    if cid not in allowed_ctrl:
+                        sample_logits[cid] = -1.0e9
+            tok = self._sample_token(sample_logits, temperature=temperature, top_p=top_p)
             out_tokens.append(tok)
+            out_hiddens.append(pred_h)
             if tok in stop_token_ids:
                 break
             step_inp = torch.tensor([[tok]], dtype=torch.long, device=dev)
             logits, h, cur_state = self.forward_clock_b_text_replay(step_inp, state=cur_state, force_recurrent_ref=True)
-            out_hiddens.append(h)
             next_logits = logits[0, 0]
+            pred_h = h
 
+        if aborted and rollback_on_abort:
+            return out_tokens, out_hiddens, snapshot_state, True
         return out_tokens, out_hiddens, cur_state, aborted
 
     @staticmethod
@@ -193,7 +225,8 @@ class DualClockRWKV7Thinker(nn.Module):
             return int(torch.argmax(lg).item())
         sorted_p, sorted_i = torch.sort(probs, descending=True)
         cum_p = torch.cumsum(sorted_p, dim=-1)
-        mask = cum_p > float(top_p)
+        cum_prev = cum_p - sorted_p
+        mask = cum_prev >= float(top_p)
         mask[0] = False
         sorted_p[mask] = 0.0
         sorted_p = sorted_p / sorted_p.sum().clamp(min=1e-8)

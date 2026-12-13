@@ -290,6 +290,7 @@ int main() {
     tk_opts.depth_ffn_dim = 256;
     tk_opts.depth_layers = 4;
     tk_opts.cmix_sparse = "off";
+    tk_opts.allow_random_depth_init = true;
     tk_opts.duplex_cfg = d_cfg;
 
     auto talker_direct = std::make_unique<duplex::LightningRwkvMimiTalker>(tk_opts);

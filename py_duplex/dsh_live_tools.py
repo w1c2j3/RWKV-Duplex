@@ -253,15 +253,29 @@ class DshLiveToolExecutor:
 
     def _get_weather_cached(self, city: str) -> str:
         now = time.monotonic()
+        day_key = f"{city.casefold()}|{time.strftime('%Y-%m-%d')}"
         with self._lock:
-            entry = self._weather_cache.get(city)
+            entry = self._weather_cache.get(day_key)
             if entry and (now - entry[0]) < self._ttl_seconds:
                 return entry[1]
         txt = _fetch_weather(city)
         if txt:
             with self._lock:
-                self._weather_cache[city] = (now, txt)
+                self._weather_cache[day_key] = (now, txt)
         return txt
+
+    @staticmethod
+    def _build_search_cache_key(q_list: list[str], wx_city: str, ori_question: str) -> str:
+        norm_queries = "|".join(" ".join(q.split()).casefold() for q in q_list)
+        if wx_city:
+            date_tags = [
+                tok
+                for tok in ("今天", "明天", "后天", "大后天", "本周", "下周", "周末", "today", "tomorrow")
+                if tok in (ori_question or "").casefold() or tok in norm_queries
+            ]
+            day_tag = ",".join(date_tags) or time.strftime("%Y-%m-%d")
+            return f"wx:{wx_city.casefold()}|day:{day_tag}|q:{norm_queries}"
+        return f"q:{norm_queries}"
 
     def execute(
         self,
@@ -281,8 +295,8 @@ class DshLiveToolExecutor:
             if not q_list:
                 return "queries must contain at least one query", False, {"ms": 0.0}
 
-            cache_key = "|".join(q_list[:2]).casefold()
             wx_city = self._detect_weather_city(q_list, ori_question)
+            cache_key = self._build_search_cache_key(q_list, wx_city, ori_question)
             with self._lock:
                 c_entry = self._search_cache.get(cache_key)
                 if c_entry and (now - c_entry[0]) < self._ttl_seconds:

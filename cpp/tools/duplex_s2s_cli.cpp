@@ -151,6 +151,8 @@ int main(int argc, char** argv) {
     int talker_top_k = 250;
     bool talker_ignore_thinker_hidden = false;
     bool talker_continuous = false;
+    bool allow_synthetic_fallback = false;
+    int trailing_silence_frames = 0;
     std::string talker_only_text;
     uint32_t seed = 42;
     int force_speak_after = -1;
@@ -213,6 +215,12 @@ int main(int argc, char** argv) {
             talker_ignore_thinker_hidden = true;
         } else if (arg == "--talker-continuous") {
             talker_continuous = true;
+        } else if (arg == "--allow-synthetic-fallback") {
+            allow_synthetic_fallback = true;
+        } else if (arg == "--trailing-silence-frames" && i + 1 < argc) {
+            trailing_silence_frames = std::max(0, std::stoi(argv[++i]));
+        } else if (arg == "--wav-qa") {
+            if (trailing_silence_frames <= 0) trailing_silence_frames = 125;
         } else if (arg == "--talker-only-text" && i + 1 < argc) {
             talker_only_text = argv[++i];
         } else if (arg == "--seed" && i + 1 < argc) {
@@ -445,6 +453,7 @@ int main(int argc, char** argv) {
             tk_opts.cmix_sparse = cmix_sparse;
             tk_opts.ignore_thinker_hidden = true;
             tk_opts.continuous_stream = talker_continuous;
+            tk_opts.allow_random_depth_init = allow_synthetic_fallback;
             tk_opts.code_temperature = talker_temp;
             tk_opts.code_top_k = talker_top_k;
             tk_opts.sample_seed = seed;
@@ -565,12 +574,18 @@ int main(int argc, char** argv) {
             tk_opts.cmix_sparse = cmix_sparse;
             tk_opts.ignore_thinker_hidden = talker_ignore_thinker_hidden;
             tk_opts.continuous_stream = talker_continuous;
+            tk_opts.allow_random_depth_init = allow_synthetic_fallback;
             tk_opts.code_temperature = talker_temp;
             tk_opts.code_top_k = talker_top_k;
             tk_opts.sample_seed = seed;
             tk_opts.duplex_cfg.keep_ln0_unfolded = true;
             talker = std::make_unique<duplex::LightningRwkvMimiTalker>(
                 tk_opts, std::make_unique<duplex::MimiAcousticDecoder>(mimi, stream)
+            );
+        } else if (!allow_synthetic_fallback) {
+            throw std::runtime_error(
+                "No Talker weights supplied (--talker or --talker-kokoro is required; "
+                "pass --allow-synthetic-fallback only for demo/testing)"
             );
         }
 
@@ -961,25 +976,29 @@ int main(int argc, char** argv) {
                             ? duplex::to_id(duplex::ControlToken::kAgentEos)
                             : sampled_tok;
                         if (tok_ready && duplex::is_speech_text_token(sampled_tok) && !delta_text.empty()) {
-                            talker->enqueue_utf8_text(delta_text);
-                            // Decompose multi-char RWKV World tokens into single UTF-8 characters matching
-                            // CTC character-level Talker training (vp_01_model_100205 studio format).
-                            std::vector<int32_t> char_ids;
-                            for (size_t bi = 0; bi < delta_text.size(); ) {
-                                const unsigned char b = static_cast<unsigned char>(delta_text[bi]);
-                                size_t clen = 1;
-                                if ((b & 0xE0) == 0xC0) clen = 2;
-                                else if ((b & 0xF0) == 0xE0) clen = 3;
-                                else if ((b & 0xF8) == 0xF0) clen = 4;
-                                const std::string ch = delta_text.substr(bi, std::min(clen, delta_text.size() - bi));
-                                bi += ch.size();
-                                if (ch == " " || ch == "\t" || ch == "\n") continue;
-                                for (int cid : tok.encode(ch)) char_ids.push_back(static_cast<int32_t>(cid));
+                            if (!talker_kokoro_dir.empty()) {
+                                talker->enqueue_utf8_text(delta_text);
                             }
-                            if (!char_ids.empty()) {
-                                talker->enqueue_speech_tokens(char_ids.data(), char_ids.size());
-                                if (talker_kokoro_dir.empty()) {
-                                    talk_step_tok = duplex::to_id(duplex::ControlToken::kDuplexSil);
+                            if (talker->uses_continuous_queue()) {
+                                // Decompose multi-char RWKV World tokens into single UTF-8 characters
+                                // only when Talker is running in continuous char-queue mode.
+                                std::vector<int32_t> char_ids;
+                                for (size_t bi = 0; bi < delta_text.size(); ) {
+                                    const unsigned char b = static_cast<unsigned char>(delta_text[bi]);
+                                    size_t clen = 1;
+                                    if ((b & 0xE0) == 0xC0) clen = 2;
+                                    else if ((b & 0xF0) == 0xE0) clen = 3;
+                                    else if ((b & 0xF8) == 0xF0) clen = 4;
+                                    const std::string ch = delta_text.substr(bi, std::min(clen, delta_text.size() - bi));
+                                    bi += ch.size();
+                                    if (ch == " " || ch == "\t" || ch == "\n") continue;
+                                    for (int cid : tok.encode(ch)) char_ids.push_back(static_cast<int32_t>(cid));
+                                }
+                                if (!char_ids.empty()) {
+                                    talker->enqueue_speech_tokens(char_ids.data(), char_ids.size());
+                                    if (talker_kokoro_dir.empty()) {
+                                        talk_step_tok = duplex::to_id(duplex::ControlToken::kDuplexSil);
+                                    }
                                 }
                             }
                         }
@@ -1036,14 +1055,28 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        std::vector<float> out_pcm_24k(num_frames * duplex::kOutputFrameSamples, 0.0f);
+        const size_t total_max_frames = num_frames + static_cast<size_t>(std::max(0, trailing_silence_frames));
+        std::vector<float> out_pcm_24k;
+        out_pcm_24k.reserve(total_max_frames * duplex::kOutputFrameSamples);
+        std::vector<float> silence_in_frame(duplex::kInputFrameSamples, 0.0f);
+        std::vector<float> out_frame_buf(duplex::kOutputFrameSamples, 0.0f);
         std::vector<int> emitted_text_ids;
         std::vector<double> lat_ms;
-        lat_ms.reserve(num_frames);
+        lat_ms.reserve(total_max_frames);
 
-        for (size_t f = 0; f < num_frames; ++f) {
-            const float* in_frame = pcm_16k.data() + f * duplex::kInputFrameSamples;
-            float* out_frame = out_pcm_24k.data() + f * duplex::kOutputFrameSamples;
+        rwkv7_server::TrieTokenizer wav_tok;
+        const bool wav_tok_ready =
+            (!vocab_path.empty() && std::filesystem::exists(vocab_path) &&
+             wav_tok.load(vocab_path) == rwkv7_server::kTokenizerSuccess);
+        bool wav_agent_active = false;
+        bool wav_saw_agent_speech_after_eof = false;
+        int wav_post_eos_sil = 0;
+
+        for (size_t f = 0; f < total_max_frames; ++f) {
+            const float* in_frame = (f < num_frames)
+                ? (pcm_16k.data() + f * duplex::kInputFrameSamples)
+                : silence_in_frame.data();
+            float* out_frame = out_frame_buf.data();
 
             const auto t0 = std::chrono::steady_clock::now();
             double off_sq = 0.0;
@@ -1068,9 +1101,15 @@ int main(int argc, char** argv) {
                     host_logits, recent_counts, temperature, top_p, rep_penalty, rng
                 );
             }
-            if (duplex::is_speech_text_token(sampled_tok)) {
-                recent_counts[sampled_tok] += 1;
+            if (sampled_tok == duplex::to_id(duplex::ControlToken::kAgentBos) ||
+                duplex::is_speech_text_token(sampled_tok)) {
+                wav_agent_active = true;
+                if (f >= num_frames) wav_saw_agent_speech_after_eof = true;
+                if (duplex::is_speech_text_token(sampled_tok)) {
+                    recent_counts[sampled_tok] += 1;
+                }
             } else if (sampled_tok == duplex::to_id(duplex::ControlToken::kAgentEos)) {
+                wav_agent_active = false;
                 recent_counts.clear();
             }
 
@@ -1082,25 +1121,67 @@ int main(int argc, char** argv) {
                     : 42;
             }
 
+            bool frame_is_silent = true;
             if (talker) {
+                if (wav_tok_ready && duplex::is_speech_text_token(talk_tok)) {
+                    const std::string delta_text = wav_tok.decode(std::vector<int>{static_cast<int>(talk_tok)});
+                    if (!delta_text.empty()) {
+                        if (!talker_kokoro_dir.empty()) {
+                            talker->enqueue_utf8_text(delta_text);
+                        }
+                        if (talker->uses_continuous_queue()) {
+                            std::vector<int32_t> char_ids;
+                            for (size_t bi = 0; bi < delta_text.size(); ) {
+                                const unsigned char b = static_cast<unsigned char>(delta_text[bi]);
+                                size_t clen = 1;
+                                if ((b & 0xE0) == 0xC0) clen = 2;
+                                else if ((b & 0xF0) == 0xE0) clen = 3;
+                                else if ((b & 0xF8) == 0xF0) clen = 4;
+                                const std::string ch = delta_text.substr(bi, std::min(clen, delta_text.size() - bi));
+                                bi += ch.size();
+                                if (ch == " " || ch == "\t" || ch == "\n") continue;
+                                for (int cid : wav_tok.encode(ch)) char_ids.push_back(static_cast<int32_t>(cid));
+                            }
+                            if (!char_ids.empty()) {
+                                talker->enqueue_speech_tokens(char_ids.data(), char_ids.size());
+                                if (talker_kokoro_dir.empty()) {
+                                    talk_tok = duplex::to_id(duplex::ControlToken::kDuplexSil);
+                                }
+                            }
+                        }
+                    }
+                }
                 duplex::TalkerFrameOutput tk_out;
                 talker->step(th_out.d_hidden_out, talk_tok, tk_out, out_frame, stream);
+                frame_is_silent = tk_out.is_silent;
             } else {
-                // Direct Mimi acoustic decode fallback when no separate Talker weights are supplied
+                // Explicit --allow-synthetic-fallback demo mode only
                 std::array<int32_t, duplex::kMimiNumCodebooks> codes{};
                 for (int q = 0; q < duplex::kMimiNumCodebooks; ++q) {
                     codes[static_cast<size_t>(q)] =
                         std::abs(talk_tok * (q + 1) + static_cast<int>(f) * 17) % duplex::kMimiCodebookSize;
                 }
                 mimi->decode_frame_24k(codes, out_frame, stream);
+                frame_is_silent = !duplex::is_speech_text_token(talk_tok);
             }
             const auto t1 = std::chrono::steady_clock::now();
             lat_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            out_pcm_24k.insert(out_pcm_24k.end(), out_frame_buf.begin(), out_frame_buf.end());
 
             if (duplex::is_speech_text_token(sampled_tok)) {
                 emitted_text_ids.push_back(static_cast<int>(sampled_tok));
             }
             prev_text = sampled_tok;
+
+            if (f >= num_frames) {
+                const bool talker_busy = talker ? talker->has_pending_audio() : false;
+                if (wav_saw_agent_speech_after_eof && !wav_agent_active && !talker_busy && frame_is_silent) {
+                    ++wav_post_eos_sil;
+                    if (wav_post_eos_sil >= 4) break;
+                } else {
+                    wav_post_eos_sil = 0;
+                }
+            }
         }
 
         duplex::write_wav_pcm16(out_wav_path, out_pcm_24k.data(), out_pcm_24k.size(), duplex::kOutputSampleRate);
@@ -1121,10 +1202,10 @@ int main(int argc, char** argv) {
         const double max_ms = lat_ms.back();
 
         std::printf(
-            "[duplex_s2s_cli] frames=%zu avg=%.2f ms p95=%.2f ms max=%.2f ms (12.5Hz budget=80.00 ms)\n"
+            "[duplex_s2s_cli] frames=%zu (input=%zu) avg=%.2f ms p95=%.2f ms max=%.2f ms (12.5Hz budget=80.00 ms)\n"
             "[duplex_s2s_cli] wrote 24kHz WAV -> %s (%zu samples)\n"
             "[duplex_s2s_cli] emitted_text_tokens=%zu decoded=\"%s\"\n",
-            num_frames, avg_ms, p95_ms, max_ms,
+            lat_ms.size(), num_frames, avg_ms, p95_ms, max_ms,
             out_wav_path.c_str(), out_pcm_24k.size(),
             emitted_text_ids.size(), decoded_text.c_str()
         );

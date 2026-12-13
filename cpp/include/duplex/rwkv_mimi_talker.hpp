@@ -69,6 +69,8 @@ struct LightningTalkerOptions {
     int acoustic_delay = 0;
     // Continuous Mimi decoding without resetting on <|duplex_sil|> (for silence-supervised Talkers).
     bool continuous_stream = false;
+    // Only allow deterministic/random fallback init for missing Depth tensors in explicit demo/test mode.
+    bool allow_random_depth_init = false;
     // Conditioning stream scales (auto-overridden from talker.meta[4..5] when present).
     float text_scale = 1.0f;
     float acoustic_scale = 1.0f;
@@ -99,6 +101,9 @@ public:
 
     // Enqueue decomposed single-character speech tokens for seamless studio pacing.
     void enqueue_speech_tokens(const int32_t* ids, size_t count) override;
+
+    bool uses_continuous_queue() const noexcept override;
+    bool has_pending_audio() const noexcept override;
 
     void step(
         const __half* d_thinker_hidden,

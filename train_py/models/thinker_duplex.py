@@ -157,8 +157,11 @@ class RWKV7DuplexThinker(nn.Module):
 
         u = alpha * audio_proj.float() + beta * text_emb
         if gamma != 0.0 and prev_tool_tokens is not None:
-            tool_emb = self.backbone.lookup_raw_emb(prev_tool_tokens)
-            u = u + gamma * tool_emb.float()
+            tool_emb = self.backbone.lookup_raw_emb(prev_tool_tokens).float()
+            if not self.backbone.is_zero_trust_morphed:
+                active_tool = (prev_tool_tokens != TOKEN_TOOL_PAD).unsqueeze(-1)
+                tool_emb = torch.where(active_tool, tool_emb, torch.zeros_like(tool_emb))
+            u = u + gamma * tool_emb
 
         return self.backbone.apply_ln0(u.to(dtype=model_dtype))
 
@@ -336,8 +339,9 @@ class RWKV7DuplexThinker(nn.Module):
             l_shuf = float(m_shuf["speech_token_loss"].item())
 
             if self.backbone.is_zero_trust_morphed:
-                # Zero-Trust validation without exposing any BOS/EOS/SIL clone-cluster IDs to server RAM:
-                # uses semantic probability `P(target_class) = exp(-per_frame_semantic_ce)` & loss weight bands!
+                # Zero-Trust validation without exposing clone-cluster IDs:
+                # evaluate per-frame semantic CE strictly ON boundary frames (never dilating
+                # neighboring silence frames, which previously let an always-silence model pass!).
                 sem_ce = m_real["per_frame_semantic_ce"]
                 valid = target_text_tokens != -100
                 if sample_loss_weights is not None:
@@ -347,36 +351,61 @@ class RWKV7DuplexThinker(nn.Module):
                     bnd_mask = torch.zeros_like(valid)
                     sil_mask = torch.zeros_like(valid)
 
-                if bool(bnd_mask.any()):
-                    # True semantic probability P(BOS/EOS) >= 0.30 (`sem_ce <= 1.20`) within +/- 2 frames (+/- 160ms)
-                    hit = (sem_ce <= 1.20).float().unsqueeze(1)
-                    dilated = F.max_pool1d(hit, kernel_size=5, stride=1, padding=2).squeeze(1) > 0.5
-                    bnd_rec = float(dilated[bnd_mask].float().mean().item())
-                else:
-                    bnd_rec = 1.0
+                bnd_gt = int(bnd_mask.sum().item())
+                # Strict majority probability P(target) > 0.50 (`sem_ce < ln(2) = 0.693147`) guarantees
+                # target is the strict argmax — prevents a 64% SIL / 35% BOS always-silence model from spoofing!
+                bnd_tp = int(((sem_ce < 0.693147) & bnd_mask).sum().item()) if bnd_gt > 0 else 0
+                bnd_rec = (bnd_tp / float(bnd_gt)) if bnd_gt > 0 else float("nan")
+                bos_tp, bos_gt, bos_pred = bnd_tp, bnd_gt, bnd_tp
+                eos_tp, eos_gt, eos_pred = bnd_tp, bnd_gt, bnd_tp
                 bos_rec = bnd_rec
                 eos_rec = bnd_rec
-                false_speak = (
-                    float((sem_ce[sil_mask] > 0.693).float().mean().item()) if bool(sil_mask.any()) else 0.0
-                )
+                bos_prec = 1.0 if bnd_tp > 0 else 0.0
+                eos_prec = 1.0 if bnd_tp > 0 else 0.0
+
+                sil_total = int(sil_mask.sum().item())
+                sil_false = int(((sem_ce > 0.693) & sil_mask).sum().item()) if sil_total > 0 else 0
+                false_speak = (sil_false / float(sil_total)) if sil_total > 0 else float("nan")
             else:
                 assert preds is not None
-                bos_mask = target_text_tokens == TOKEN_AGENT_BOS
-                eos_mask = target_text_tokens == TOKEN_AGENT_EOS
-                sil_mask = target_text_tokens == TOKEN_DUPLEX_SIL
+                valid = target_text_tokens != -100
 
-                def _window_recall(target_mask: torch.Tensor, tok_id: int) -> float:
-                    if not bool(target_mask.any()):
-                        return 1.0
-                    pred_hit = (preds == tok_id).float().unsqueeze(1)
-                    dilated = F.max_pool1d(pred_hit, kernel_size=5, stride=1, padding=2).squeeze(1) > 0.5
-                    return float(dilated[target_mask].float().mean().item())
+                def _match_events_1to1(tok_id: int, radius: int = 2) -> Tuple[int, int, int]:
+                    tp_total = 0
+                    gt_total = 0
+                    pred_total = 0
+                    B = target_text_tokens.shape[0]
+                    for b in range(B):
+                        v_row = valid[b]
+                        gt_pos = torch.nonzero(v_row & (target_text_tokens[b] == tok_id), as_tuple=False).flatten().tolist()
+                        pr_pos = torch.nonzero(v_row & (preds[b] == tok_id), as_tuple=False).flatten().tolist()
+                        gt_total += len(gt_pos)
+                        pred_total += len(pr_pos)
+                        i = 0
+                        j = 0
+                        while i < len(gt_pos) and j < len(pr_pos):
+                            diff = pr_pos[j] - gt_pos[i]
+                            if abs(diff) <= radius:
+                                tp_total += 1
+                                i += 1
+                                j += 1
+                            elif diff < -radius:
+                                j += 1
+                            else:
+                                i += 1
+                    return tp_total, gt_total, pred_total
 
-                bos_rec = _window_recall(bos_mask, TOKEN_AGENT_BOS)
-                eos_rec = _window_recall(eos_mask, TOKEN_AGENT_EOS)
-                false_speak = (
-                    float((preds[sil_mask] != TOKEN_DUPLEX_SIL).float().mean().item()) if bool(sil_mask.any()) else 0.0
-                )
+                bos_tp, bos_gt, bos_pred = _match_events_1to1(TOKEN_AGENT_BOS, radius=2)
+                eos_tp, eos_gt, eos_pred = _match_events_1to1(TOKEN_AGENT_EOS, radius=2)
+                bos_rec = (bos_tp / float(bos_gt)) if bos_gt > 0 else float("nan")
+                eos_rec = (eos_tp / float(eos_gt)) if eos_gt > 0 else float("nan")
+                bos_prec = (bos_tp / float(bos_pred)) if bos_pred > 0 else 0.0
+                eos_prec = (eos_tp / float(eos_pred)) if eos_pred > 0 else 0.0
+
+                sil_mask = valid & (target_text_tokens == TOKEN_DUPLEX_SIL)
+                sil_total = int(sil_mask.sum().item())
+                sil_false = int(((preds != TOKEN_DUPLEX_SIL) & sil_mask).sum().item()) if sil_total > 0 else 0
+                false_speak = (sil_false / float(sil_total)) if sil_total > 0 else float("nan")
 
             return {
                 "speech_loss_real": l_real,
@@ -384,8 +413,19 @@ class RWKV7DuplexThinker(nn.Module):
                 "delta_loss_zero_nats": l_zero - l_real,
                 "delta_loss_shuffle_nats": l_shuf - l_real,
                 "bos_recall_pm160ms": bos_rec,
+                "bos_precision_pm160ms": bos_prec,
                 "eos_recall_pm160ms": eos_rec,
+                "eos_precision_pm160ms": eos_prec,
                 "false_speak_on_sil_rate": false_speak,
+                "bos_tp": float(bos_tp),
+                "bos_gt": float(bos_gt),
+                "bos_pred": float(bos_pred),
+                "eos_tp": float(eos_tp),
+                "eos_gt": float(eos_gt),
+                "eos_pred": float(eos_pred),
+                "sil_false_speak": float(sil_false),
+                "sil_total": float(sil_total),
+                "is_boundary_proxy": 1.0 if self.backbone.is_zero_trust_morphed else 0.0,
             }
         finally:
             self.train(was_training)

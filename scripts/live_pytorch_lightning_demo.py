@@ -17,7 +17,9 @@ import asyncio
 import json
 import struct
 import sys
+import threading
 from pathlib import Path
+from typing import Any, Callable, Union
 
 import numpy as np
 import uvicorn
@@ -30,7 +32,7 @@ if str(ROOT) not in sys.path:
 
 from py_duplex.lightning_duplex_engine import PyTorchLightningDuplexEngine
 
-HTML_PAGE = """<!doctype html>
+HTML_PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
@@ -54,8 +56,10 @@ HTML_PAGE = """<!doctype html>
   <div class="bar">
     <button id="btnStart">开始麦克风对话</button>
     <button id="btnStop" disabled>停止</button>
-    <button id="btnReset">重置记忆</button>
-    <span class="pill" id="status">未连接</span>
+    <button id="btnReset" disabled>重置记忆</button>
+    <span class="pill" id="stWs">连接: 未连接</span>
+    <span class="pill" id="stEng">引擎: 未就绪</span>
+    <span class="pill" id="stMic">麦克风: 关闭</span>
     <span class="pill" id="emoPill">语气: neutral</span>
     <span class="pill" id="latPill">延迟: - ms</span>
   </div>
@@ -63,12 +67,37 @@ HTML_PAGE = """<!doctype html>
 </div>
 <script>
 let ws = null, ctx = null, micNode = null, stream = null, nextPlay = 0;
+let activeSources = [];
+let pendingSegments = [];
+let activeTurnId = 0;
 const logEl = document.getElementById('log');
-const stEl = document.getElementById('status');
+const stWs = document.getElementById('stWs');
+const stEng = document.getElementById('stEng');
+const stMic = document.getElementById('stMic');
 const emoEl = document.getElementById('emoPill');
 const latEl = document.getElementById('latPill');
+const btnStart = document.getElementById('btnStart');
+const btnStop = document.getElementById('btnStop');
+const btnReset = document.getElementById('btnReset');
 
 function appendLog(s) { logEl.textContent += s; logEl.scrollTop = logEl.scrollHeight; }
+
+function stopScheduledAudio() {
+  for (const s of activeSources) {
+    try { s.onended = null; s.stop(); s.disconnect(); } catch (e) {}
+  }
+  activeSources = [];
+  pendingSegments = [];
+  if (ctx) nextPlay = ctx.currentTime;
+}
+
+async function cleanupAudio() {
+  stopScheduledAudio();
+  if (micNode) { try { micNode.disconnect(); } catch (e) {} micNode = null; }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  if (ctx) { try { await ctx.close(); } catch (e) {} ctx = null; }
+  stMic.textContent = '麦克风: 关闭';
+}
 
 function resampleTo16k(inBuf, inSr) {
   if (inSr === 16000) return inBuf;
@@ -82,14 +111,8 @@ function resampleTo16k(inBuf, inSr) {
   return out;
 }
 
-document.getElementById('btnStart').onclick = async () => {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws/audio`);
-  ws.binaryType = 'arraybuffer';
-  ws.onopen = async () => {
-    stEl.textContent = '已连接 · 全双工监听中';
-    document.getElementById('btnStart').disabled = true;
-    document.getElementById('btnStop').disabled = false;
+async function startMic() {
+  try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     ctx = new (window.AudioContext || window.webkitAudioContext)();
     nextPlay = ctx.currentTime;
@@ -111,42 +134,96 @@ document.getElementById('btnStart').onclick = async () => {
     };
     src.connect(proc); proc.connect(ctx.destination);
     micNode = proc;
+    stMic.textContent = '麦克风: 运行中';
+  } catch (err) {
+    stMic.textContent = '麦克风: 不可用';
+    appendLog(`\n[错误] 无法开启麦克风: ${err}\n`);
+    if (ws) ws.close();
+  }
+}
+
+btnStart.onclick = async () => {
+  btnStart.disabled = true; btnStop.disabled = false; btnReset.disabled = true;
+  stWs.textContent = '连接: 连接中...';
+  stEng.textContent = '引擎: 等待就绪...';
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/audio`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    stWs.textContent = '连接: 已连接';
   };
-  ws.onmessage = (ev) => {
+  ws.onmessage = async (ev) => {
     if (typeof ev.data === 'string') {
       const msg = JSON.parse(ev.data);
+      if (msg.type === 'ready') {
+        stEng.textContent = '引擎: 就绪';
+        btnReset.disabled = false;
+        await startMic();
+        return;
+      }
+      if (msg.type === 'busy') {
+        stEng.textContent = '引擎: 已被占用';
+        appendLog(`\n[提示] ${msg.message}\n`);
+        return;
+      }
+      if (msg.type === 'reset_ok') {
+        stopScheduledAudio();
+        appendLog('\n--- 已重置对话记忆（服务端已确认）---\n');
+        return;
+      }
+      if (msg.turn_id !== undefined) activeTurnId = msg.turn_id;
+      if (Array.isArray(msg.play_segments) && msg.play_segments.length > 0) {
+        for (const seg of msg.play_segments) pendingSegments.push(seg);
+      }
       if (msg.text) appendLog(msg.text);
+      if (msg.error) appendLog(`\n[错误] ${msg.error}（可直接重试）\n`);
       if (msg.emotion) emoEl.textContent = `语气: ${msg.emotion}`;
       if (msg.lat_ms !== undefined) latEl.textContent = `延迟: ${msg.lat_ms.toFixed(1)} ms`;
-      if (msg.fade_out) nextPlay = ctx.currentTime;
+      if (msg.fade_out) stopScheduledAudio();
     } else if (ctx) {
       const f32 = new Float32Array(ev.data);
       let peak = 0;
       for (let i = 0; i < f32.length; i++) if (Math.abs(f32[i]) > peak) peak = Math.abs(f32[i]);
-      if (peak < 1e-4) return;
+      if (peak < 1e-4) {
+        // Silence frame: only confirm a segment if real audio frames were actually scheduled and finished!
+        return;
+      }
       const ab = ctx.createBuffer(1, f32.length, 24000);
       ab.copyToChannel(f32, 0);
       const bs = ctx.createBufferSource();
       bs.buffer = ab; bs.connect(ctx.destination);
       const now = ctx.currentTime;
       if (nextPlay < now) nextPlay = now + 0.02;
+      activeSources.push(bs);
+      // Confirm played ONLY when the final audio source in the queue finishes playing (never on silence or first 80ms frame!)
+      bs.onended = () => {
+        activeSources = activeSources.filter(x => x !== bs);
+        if (activeSources.length === 0 && pendingSegments.length > 0 && ws && ws.readyState === 1) {
+          const seg = pendingSegments.shift();
+          ws.send(JSON.stringify({ cmd: 'played', turn_id: seg.turn_id, seg_idx: seg.seg_idx }));
+        }
+      };
       bs.start(nextPlay);
       nextPlay += ab.duration;
     }
   };
-  ws.onclose = () => { stEl.textContent = '已断开'; };
+  ws.onclose = async () => {
+    stWs.textContent = '连接: 已断开';
+    stEng.textContent = '引擎: 未就绪';
+    btnStart.disabled = false; btnStop.disabled = true; btnReset.disabled = true;
+    await cleanupAudio();
+  };
 };
 
-document.getElementById('btnStop').onclick = () => {
-  if (micNode) micNode.disconnect();
-  if (stream) stream.getTracks().forEach(t => t.stop());
+btnStop.onclick = async () => {
   if (ws) ws.close();
-  document.getElementById('btnStart').disabled = false;
-  document.getElementById('btnStop').disabled = true;
+  await cleanupAudio();
 };
-document.getElementById('btnReset').onclick = () => {
-  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ cmd: 'reset' }));
-  appendLog('\\n--- 已重置对话记忆 ---\\n');
+btnReset.onclick = () => {
+  if (ws && ws.readyState === 1) {
+    stopScheduledAudio();
+    ws.send(JSON.stringify({ cmd: 'reset' }));
+  }
 };
 </script>
 </body>
@@ -154,8 +231,13 @@ document.getElementById('btnReset').onclick = () => {
 """
 
 
-def build_app(engine: PyTorchLightningDuplexEngine) -> FastAPI:
+def build_app(
+    engine_or_factory: Union[PyTorchLightningDuplexEngine, Callable[[], Any]],
+) -> FastAPI:
     app = FastAPI()
+    is_factory = callable(engine_or_factory)
+    single_owner_lock = threading.Lock()
+    single_owner_busy = {"active": False}
 
     @app.get("/")
     async def index():
@@ -164,26 +246,65 @@ def build_app(engine: PyTorchLightningDuplexEngine) -> FastAPI:
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket):
         await ws.accept()
-        engine.reset()
         loop = asyncio.get_running_loop()
+
+        if is_factory:
+            eng = await loop.run_in_executor(None, engine_or_factory)
+        else:
+            with single_owner_lock:
+                if single_owner_busy["active"]:
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "busy",
+                                "message": "当前已有活跃语音会话，请关闭另一标签页后再试",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    await ws.close(code=1013)
+                    return
+                single_owner_busy["active"] = True
+            eng = engine_or_factory
+
         try:
+            await loop.run_in_executor(None, eng.reset)
+            await ws.send_text(json.dumps({"type": "ready"}, ensure_ascii=False))
             while True:
                 msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
                 if "text" in msg and msg["text"]:
                     data = json.loads(msg["text"])
-                    if data.get("cmd") == "reset":
-                        await loop.run_in_executor(None, engine.reset)
+                    cmd = data.get("cmd")
+                    if cmd == "reset":
+                        await loop.run_in_executor(None, eng.reset)
+                        await ws.send_text(json.dumps({"type": "reset_ok"}))
+                    elif cmd == "played" and hasattr(eng, "confirm_played"):
+                        eng.confirm_played(int(data.get("turn_id", -1)), int(data.get("seg_idx", -1)))
                 elif "bytes" in msg and msg["bytes"]:
                     raw = msg["bytes"]
                     if len(raw) != 1280 * 4:
                         continue
                     pcm_in = np.frombuffer(raw, dtype=np.float32)
-                    meta, pcm_out = await loop.run_in_executor(None, engine.step_frame_80ms, pcm_in)
-                    if meta["text"] or meta["fade_out"]:
+                    meta, pcm_out = await loop.run_in_executor(None, eng.step_frame_80ms, pcm_in)
+                    if (
+                        meta.get("text")
+                        or meta.get("fade_out")
+                        or meta.get("error")
+                        or meta.get("play_segments")
+                    ):
                         await ws.send_text(json.dumps(meta, ensure_ascii=False))
                     await ws.send_bytes(pcm_out.astype(np.float32, copy=False).tobytes())
         except WebSocketDisconnect:
             pass
+        finally:
+            if is_factory:
+                if hasattr(eng, "close"):
+                    await loop.run_in_executor(None, eng.close)
+            else:
+                with single_owner_lock:
+                    single_owner_busy["active"] = False
 
     return app
 

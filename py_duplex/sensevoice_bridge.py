@@ -105,6 +105,7 @@ class StreamingSenseVoiceBridge:
         self._has_first_mel = False
         self._lfr_history: collections.deque[torch.Tensor] = collections.deque(maxlen=self.max_keep)
         self._turn_lfr: List[torch.Tensor] = []
+        self._committed_turn_prefix: List[str] = []
         self._total_lfr = 0
         self._prev_ctc_top1 = 0
         self._active_countdown = 0
@@ -193,9 +194,16 @@ class StreamingSenseVoiceBridge:
         elif self._active_countdown > 0:
             self._active_countdown -= 1
 
-        if newly > 0 and self._active_countdown > 0 and len(self._turn_lfr) < 250:
+        if newly > 0 and self._active_countdown > 0:
             hist_list = list(self._lfr_history)
             self._turn_lfr.extend(hist_list[-newly:])
+            # For utterances longer than ~14s (240 LFR frames), commit a stable prefix chunk
+            # and keep rolling tail frames so trailing corrections (e.g. "等等，换成重庆") are never dropped!
+            if len(self._turn_lfr) >= 240:
+                chunk_text = self._decode_lfr_frames_inner(self._turn_lfr[:180])
+                if chunk_text:
+                    self._committed_turn_prefix.append(chunk_text)
+                self._turn_lfr = self._turn_lfr[160:]
 
         if newly <= 0 or self._total_lfr <= self.lookahead_lfr or self._active_countdown <= 0:
             if self._active_countdown <= 0:
@@ -263,43 +271,62 @@ class StreamingSenseVoiceBridge:
         return soft_embeds, "".join(heard_parts), self.last_emotion
 
     @torch.no_grad()
+    def _decode_lfr_frames_inner(self, frames: List[torch.Tensor]) -> str:
+        if len(frames) < 2:
+            return ""
+        lfr_stack = torch.stack(frames, dim=0)
+        seq = torch.cat([self.sv.query_prefix, lfr_stack], dim=0)
+        L = int(seq.shape[0])
+        pe = self.sv.sinusoidal_pe[:L]
+        if L > self.sv.sinusoidal_pe.shape[0]:
+            seq = seq[: self.sv.sinusoidal_pe.shape[0]]
+            pe = self.sv.sinusoidal_pe
+        inp = (seq * self.sv.xscale + pe).unsqueeze(0).to(torch.bfloat16)
+        x = self.sv._run_block_batch(inp, self.sv.enc0, has_residual=False, valid_mask=None)
+        for blk in self.sv.encoders:
+            x = self.sv._run_block_batch(x, blk, has_residual=True, valid_mask=None)
+        x = F.layer_norm(x, (512,), self.sv.after_norm_w, self.sv.after_norm_b, 1e-5)
+        for blk in self.sv.tp_encoders:
+            x = self.sv._run_block_batch(x, blk, has_residual=True, valid_mask=None)
+        x = F.layer_norm(x, (512,), self.sv.tp_norm_w, self.sv.tp_norm_b, 1e-5)
+        logits = F.linear(x[0, 4:], self.ctc_w, self.ctc_b)
+        ids = torch.argmax(logits, dim=-1).tolist()
+        out_parts: List[str] = []
+        prev = 0
+        for tid in ids:
+            if tid != 0 and tid != prev:
+                s = self.sv_id_to_str.get(int(tid), "").replace("\u2581", " ")
+                if s and not (s.startswith("<|") and s.endswith("|>")):
+                    out_parts.append(s)
+            prev = tid
+        return "".join(out_parts).strip()
+
+    @torch.no_grad()
     def decode_utterance_text(self, clear: bool = True) -> str:
-        """6ms full-context GPU SenseVoice pass over buffered turn LFR frames for accurate search queries."""
-        if not self._turn_lfr:
+        """6ms full-context GPU SenseVoice pass over buffered turn LFR frames (with long-utterance prefix preservation)."""
+        if not self._turn_lfr and not self._committed_turn_prefix:
             return ""
         frames = list(self._turn_lfr)
+        prefix_parts = list(self._committed_turn_prefix)
         if clear:
             self._turn_lfr.clear()
-        if len(frames) < 4:
-            return ""
+            self._committed_turn_prefix.clear()
 
         def _run() -> str:
-            lfr_stack = torch.stack(frames, dim=0)
-            seq = torch.cat([self.sv.query_prefix, lfr_stack], dim=0)
-            L = int(seq.shape[0])
-            pe = self.sv.sinusoidal_pe[:L]
-            if L > self.sv.sinusoidal_pe.shape[0]:
-                seq = seq[: self.sv.sinusoidal_pe.shape[0]]
-                pe = self.sv.sinusoidal_pe
-            inp = (seq * self.sv.xscale + pe).unsqueeze(0).to(torch.bfloat16)
-            x = self.sv._run_block_batch(inp, self.sv.enc0, has_residual=False, valid_mask=None)
-            for blk in self.sv.encoders:
-                x = self.sv._run_block_batch(x, blk, has_residual=True, valid_mask=None)
-            x = F.layer_norm(x, (512,), self.sv.after_norm_w, self.sv.after_norm_b, 1e-5)
-            for blk in self.sv.tp_encoders:
-                x = self.sv._run_block_batch(x, blk, has_residual=True, valid_mask=None)
-            x = F.layer_norm(x, (512,), self.sv.tp_norm_w, self.sv.tp_norm_b, 1e-5)
-            logits = F.linear(x[0, 4:], self.ctc_w, self.ctc_b)
-            ids = torch.argmax(logits, dim=-1).tolist()
-            out_parts: List[str] = []
-            prev = 0
-            for tid in ids:
-                if tid != 0 and tid != prev:
-                    s = self.sv_id_to_str.get(int(tid), "").replace("\u2581", " ")
-                    if s and not (s.startswith("<|") and s.endswith("|>")):
-                        out_parts.append(s)
-                prev = tid
-            return "".join(out_parts).strip()
+            tail_txt = self._decode_lfr_frames_inner(frames) if len(frames) >= 2 else ""
+            if not prefix_parts:
+                return tail_txt
+            combined = "".join(prefix_parts)
+            if tail_txt:
+                # Deduplicate small overlap at chunk boundary (up to 4 chars)
+                overlap = 0
+                max_ov = min(4, len(combined), len(tail_txt))
+                for k in range(max_ov, 0, -1):
+                    if combined.endswith(tail_txt[:k]):
+                        overlap = k
+                        break
+                combined = combined + tail_txt[overlap:]
+            return combined.strip()
 
         if self._cuda_stream is not None:
             with torch.cuda.stream(self._cuda_stream):

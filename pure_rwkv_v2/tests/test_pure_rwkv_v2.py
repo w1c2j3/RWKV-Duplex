@@ -79,15 +79,17 @@ def test_dual_clock_thinker() -> None:
     r1 = thinker.step_clock_a_80ms(ear_f, 65530, st)
     assert r1.post_ln_hidden.shape == (1, 1, 128)
 
-    # Burst Clock B with barge-in abort after 3 tokens
+    # Burst Clock B with barge-in abort after 3 tokens (1 pre-prefill check + 3 token checks)
     calls = [0]
     def _abort() -> bool:
         calls[0] += 1
-        return calls[0] > 3
+        return calls[0] > 4
 
     btoks, bhids, st2, aborted = thinker.burst_decode_clock_b([12, 34], r1.next_state, max_tokens=16, abort_check=_abort)
-    assert aborted is True and len(btoks) == 3, f"Expected abort at 3 tokens, got {len(btoks)} aborted={aborted}"
-    # Seamless return to Clock A on updated state!
+    assert aborted is True and len(btoks) == 3 and len(bhids) == 3, f"Expected abort at 3 tokens, got {len(btoks)} aborted={aborted}"
+    # Rolled back cleanly to pre-burst committed state!
+    assert float((st2.wkv_state - r1.next_state.wkv_state).abs().max().item()) == 0.0
+    # Seamless return to Clock A on rolled-back state!
     r2 = thinker.step_clock_a_80ms(ear_f, 65530, st2)
     assert r2.clock_mode == "clock_a_12p5hz"
     print(f"[PASS] DualClockRWKV7Thinker: Clock-A -> Burst(aborted@3) -> Clock-A seamless state handoff OK")

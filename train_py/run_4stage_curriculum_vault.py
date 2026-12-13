@@ -15,6 +15,7 @@ Security Guarantees (Zero Legacy `DKR1` / `RWKV_VAULT_SOCK` Fallbacks):
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -71,6 +72,22 @@ def run_stage(
     if rc != 0:
         raise RuntimeError(f"[{stage_label}] FAILED with exit code {rc} after {dt:.1f}s")
     print(f"==================== [DONE {stage_label} in {dt / 60.0:.1f} min] ====================\n", flush=True)
+
+
+def require_promoted_checkpoint(stage_dir: Path, stage_name: str) -> Path:
+    ckpt = stage_dir / f"thinker_{stage_name}_best.pth.enc"
+    gate_file = stage_dir / f"thinker_{stage_name}_gate.json"
+    if gate_file.exists():
+        info = json.loads(gate_file.read_text(encoding="utf-8"))
+        if not info.get("any_gate_passed", False):
+            raise RuntimeError(
+                f"Refusing to promote stage '{stage_name}': gate did not pass ({info.get('last_gate_msg', '')})"
+            )
+    if not ckpt.exists():
+        raise RuntimeError(
+            f"Refusing to promote stage '{stage_name}': promoted checkpoint not found at {ckpt}"
+        )
+    return ckpt
 
 
 def _build_curriculum_parser() -> argparse.ArgumentParser:
@@ -155,6 +172,7 @@ def run_with_existing_multiplexer(multiplexer: RemoteOracleMultiplexer, raw_argv
                 str(args.tbptt_win),
                 "--epochs",
                 str(args.s1_epochs),
+                "--require-gate-pass",
             ]
             if args.s1_resume_enc and Path(args.s1_resume_enc).exists():
                 s1_args.extend(["--resume-enc", args.s1_resume_enc])
@@ -168,6 +186,7 @@ def run_with_existing_multiplexer(multiplexer: RemoteOracleMultiplexer, raw_argv
             )
 
         if start_idx <= STAGE_ORDER.index("s1_5") <= end_idx:
+            s1_best = require_promoted_checkpoint(s1_out, "s1")
             run_stage(
                 "Stage 1.5: RWKV-7 2.9B SpokenQA Anti-Deafening LoRA (Zero-Trust)",
                 args.nproc,
@@ -179,7 +198,7 @@ def run_with_existing_multiplexer(multiplexer: RemoteOracleMultiplexer, raw_argv
                     "--base-pth",
                     args.thinker_base,
                     "--resume-enc",
-                    str(s1_out / "thinker_s1_best.pth.enc"),
+                    str(s1_best),
                     "--train-shards",
                     str(vault / "s1_5_train"),
                     "--val-shards",
@@ -194,6 +213,7 @@ def run_with_existing_multiplexer(multiplexer: RemoteOracleMultiplexer, raw_argv
                     str(args.tbptt_win),
                     "--epochs",
                     str(args.s15_epochs),
+                    "--require-gate-pass",
                 ],
                 multiplexer=multiplexer,
             )
@@ -218,11 +238,16 @@ def run_with_existing_multiplexer(multiplexer: RemoteOracleMultiplexer, raw_argv
                 str(args.tbptt_win),
                 "--epochs",
                 str(args.s2_epochs),
+                "--require-gate-pass",
             ]
             if args.s2_resume_enc == "AUTO":
-                cand = s15_out / "thinker_s1_5_best.pth.enc"
-                if cand.exists():
+                if start_idx <= STAGE_ORDER.index("s1_5"):
+                    cand = require_promoted_checkpoint(s15_out, "s1_5")
                     s2_args.extend(["--resume-enc", str(cand)])
+                else:
+                    cand = s15_out / "thinker_s1_5_best.pth.enc"
+                    if cand.exists():
+                        s2_args.extend(["--resume-enc", str(cand)])
             elif args.s2_resume_enc and args.s2_resume_enc != "NONE":
                 s2_args.extend(["--resume-enc", args.s2_resume_enc])
 
@@ -236,6 +261,7 @@ def run_with_existing_multiplexer(multiplexer: RemoteOracleMultiplexer, raw_argv
             )
 
         if start_idx <= STAGE_ORDER.index("s3a") <= end_idx:
+            s2_best = require_promoted_checkpoint(s2_out, "s2")
             s3_src_tr = vault / "s3_train" if (vault / "s3_train").exists() else (vault / "s2_train")
             s3_src_va = vault / "s3_val" if (vault / "s3_val").exists() else (vault / "s2_val")
 
@@ -248,7 +274,7 @@ def run_with_existing_multiplexer(multiplexer: RemoteOracleMultiplexer, raw_argv
                     "--base-pth",
                     args.thinker_base,
                     "--thinker-enc",
-                    str(s2_out / "thinker_s2_best.pth.enc"),
+                    str(s2_best),
                     "--in-shards",
                     str(s3_src_tr),
                     "--out-dir",

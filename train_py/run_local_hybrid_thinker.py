@@ -476,6 +476,7 @@ class TimelineSample:
     prev_tokens: np.ndarray  # [T] int32
     target_tokens: np.ndarray  # [T] int32
     weights: np.ndarray  # [T] float32
+    user_speech_mask: Optional[np.ndarray] = None  # [T] bool from raw 16kHz PCM RMS >= 0.025
 
 
 def _compose_Cached_feats_after_user(
@@ -607,8 +608,22 @@ def build_s2_duplex_samples(
             tgt_c = tgt_arr[:T_i]
             prev_c = np.concatenate([[TOKEN_DUPLEX_SIL], tgt_c[:-1]]).astype(np.int32)
             w_c = build_frame_weights(tgt_c)
+            # Compute exact per-frame PCM RMS VAD mask (matches C++ `in_rms >= 0.025f`, immune to SenseVoice LayerNorm!)
+            pcm_i = acoustic_batch_pcms[i]
+            n_pcm_f = min(T_i, len(pcm_i) // FRAME_SAMPLES)
+            vad_mask = np.zeros(T_i, dtype=bool)
+            if n_pcm_f > 0:
+                frames_i = pcm_i[: n_pcm_f * FRAME_SAMPLES].reshape(n_pcm_f, FRAME_SAMPLES)
+                rms_i = np.sqrt(np.mean(frames_i * frames_i, axis=-1))
+                vad_mask[:n_pcm_f] = rms_i >= 0.025
             samples.append(
-                TimelineSample(feats_fp16=f_b[i, :T_i].copy(), prev_tokens=prev_c, target_tokens=tgt_c, weights=w_c)
+                TimelineSample(
+                    feats_fp16=f_b[i, :T_i].copy(),
+                    prev_tokens=prev_c,
+                    target_tokens=tgt_c,
+                    weights=w_c,
+                    user_speech_mask=vad_mask,
+                )
             )
         acoustic_batch_pcms.clear()
         acoustic_batch_tgts.clear()
@@ -787,14 +802,30 @@ class InMemoryStatefulStreamer:
             yield reset_mask, feats, prev_t, tgt_t, weights
 
 
-def convert_sample_to_contiguous_rwkv_turns(sample: TimelineSample, is_s1_asr: bool = False) -> TimelineSample:
-    """Compacts interleaved `[BOS, tok_0, SIL, SIL, tok_1, ..., EOS]` into contiguous `[BOS, tok_0, tok_1, ..., EOS, SIL...]`!
-
-    Preserves 100% of RWKV-7's pre-trained 1-step `TokenShift` (`x_t - x_{t-1}`) bigram/syntax fluency while
-    keeping exact multi-turn acoustic frame timing for `KokoroTalkerEngine` (`ZipVoice`) FIFO playback!
+def convert_sample_to_contiguous_rwkv_turns(
+    sample: TimelineSample,
+    is_s1_asr: bool = False,
+    *,
+    user_speech_mask: Optional[np.ndarray] = None,
+    preserve_barge_in_eos: bool = True,
+) -> TimelineSample:
+    """Compacts interleaved `[BOS, tok_0, SIL, SIL, tok_1, ..., EOS]` into contiguous text turns
+    WITHOUT erasing user barge-in / backchannel audio evidence or pulling barge-in EOS earlier
+    than the interrupting user speech!
     """
     old_tgt = sample.target_tokens
     feats = sample.feats_fp16
+
+    # Prefer explicit PCM-based VAD mask (or sample.user_speech_mask from raw 16kHz PCM RMS >= 0.025);
+    # avoid relying on LayerNorm'd SenseVoice L2 norm in production!
+    if user_speech_mask is not None:
+        user_active = np.asarray(user_speech_mask, dtype=bool)
+    elif sample.user_speech_mask is not None:
+        user_active = np.asarray(sample.user_speech_mask, dtype=bool)
+    else:
+        feat_norm = np.linalg.norm(feats.astype(np.float32), axis=-1)
+        floor = float(np.percentile(feat_norm, 20)) if len(feat_norm) > 0 else 0.0
+        user_active = feat_norm > (floor + 1e-3)
 
     if is_s1_asr:
         speech_toks = [
@@ -810,8 +841,10 @@ def convert_sample_to_contiguous_rwkv_turns(sample: TimelineSample, is_s1_asr: b
         total_len = u_end + len(turn_seq) + 4
         if total_len > feats.shape[0]:
             feats_new = np.concatenate([feats, np.repeat(sil_tail_vec, total_len - feats.shape[0], axis=0)], axis=0)
+            user_active = np.concatenate([user_active, np.zeros(total_len - len(user_active), dtype=bool)], axis=0)
         else:
             feats_new = feats[:total_len]
+            user_active = user_active[:total_len]
         new_tgt = np.full(total_len, TOKEN_DUPLEX_SIL, dtype=np.int32)
         new_tgt[u_end : u_end + len(turn_seq)] = np.asarray(turn_seq, dtype=np.int32)
     else:
@@ -830,20 +863,29 @@ def convert_sample_to_contiguous_rwkv_turns(sample: TimelineSample, is_s1_asr: b
                     j += 1
                 has_eos = j < T and int(old_tgt[j]) == TOKEN_AGENT_EOS
                 span_end = (j + 1) if has_eos else T
-                compact = [TOKEN_AGENT_BOS, *turn_toks] + ([TOKEN_AGENT_EOS] if has_eos else [])
-                fit = min(len(compact), span_end - i)
-                new_tgt[i : i + fit] = np.asarray(compact[:fit], dtype=np.int32)
+                # If user speech overlaps the turn (barge-in / backchannel), keep EOS at its true
+                # timeline frame `j` so the model never has to predict EOS before hearing the barge-in!
+                has_overlap_speech = bool(user_active[i:span_end].any()) if preserve_barge_in_eos else False
+                if has_eos and has_overlap_speech:
+                    compact_body = [TOKEN_AGENT_BOS, *turn_toks]
+                    fit = min(len(compact_body), j - i)
+                    new_tgt[i : i + fit] = np.asarray(compact_body[:fit], dtype=np.int32)
+                    new_tgt[j] = TOKEN_AGENT_EOS
+                else:
+                    compact = [TOKEN_AGENT_BOS, *turn_toks] + ([TOKEN_AGENT_EOS] if has_eos else [])
+                    fit = min(len(compact), span_end - i)
+                    new_tgt[i : i + fit] = np.asarray(compact[:fit], dtype=np.int32)
                 i = span_end
             else:
                 i += 1
 
     new_prev = np.concatenate([[TOKEN_DUPLEX_SIL], new_tgt[:-1]]).astype(np.int32)
-    # Zero-corruption acoustic gate matching C++ `if (agent_turn_active && in_rms < 0.025f) d_audio_embed = 0`:
-    # while Agent is emitting contiguous reply tokens (`new_prev` is BOS or speech token), zero audio_feat
-    # so `blocks.0.ln0(0 + emb[tok])` preserves 100% of RWKV-7 2.9B's pre-trained Chinese PPL=12.7 fluency!
+    # Only suppress echo on QUIET agent-speaking frames (matching C++ `if (agent_turn_active && in_rms < 0.025f)`).
+    # Frames with active user speech (barge-in / backchannel) MUST retain their audio features!
     feats_new = feats_new.copy()
     agent_speaking_mask = (new_prev != TOKEN_DUPLEX_SIL) & (new_prev != TOKEN_AGENT_EOS)
-    feats_new[agent_speaking_mask] = 0.0
+    quiet_agent_mask = agent_speaking_mask & (~user_active[: len(new_prev)])
+    feats_new[quiet_agent_mask] = 0.0
 
     # Pure-silence guard sample keeps 0.45 weight; dialog samples use balanced weights without intra-sentence SIL noise
     if bool(np.all(new_tgt == TOKEN_DUPLEX_SIL)):

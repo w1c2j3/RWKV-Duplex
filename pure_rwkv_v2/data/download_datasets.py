@@ -283,10 +283,11 @@ def download_smoothconv_2ch(workers: int = 12) -> dict:
     dst.mkdir(parents=True, exist_ok=True)
     hdrs = _hf_headers()
 
+    hf_base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
     # Collect full file list across all 5 stereo 2ch folders
     tasks: list[tuple[str, int]] = []
     for sub in SMOOTHCONV_2CH_DIRS:
-        api_url = f"https://huggingface.co/api/datasets/qualialabsAI/SmoothConv/tree/main/{sub}"
+        api_url = f"{hf_base}/api/datasets/qualialabsAI/SmoothConv/tree/main/{sub}"
         req = urllib.request.Request(api_url, headers=hdrs)
         with urllib.request.urlopen(req, timeout=20) as resp:
             items = json.loads(resp.read().decode("utf-8"))
@@ -307,9 +308,9 @@ def download_smoothconv_2ch(workers: int = 12) -> dict:
             done_already += 1
             continue
         todo += 1
-        u1 = f"https://huggingface.co/datasets/qualialabsAI/SmoothConv/resolve/main/{rel}"
+        u1 = f"{hf_base}/datasets/qualialabsAI/SmoothConv/resolve/main/{rel}"
         u2 = f"https://hf-mirror.com/datasets/qualialabsAI/SmoothConv/resolve/main/{rel}"
-        lines.append(f"{u1}\t{u2}")
+        lines.append(u1 if u1 == u2 else f"{u1}\t{u2}")
         lines.append(f"  dir={target.parent}")
         lines.append(f"  out={target.name}")
 
@@ -356,7 +357,7 @@ def download_smoothconv_2ch(workers: int = 12) -> dict:
                 target = dst / rel
                 part = target.parent / f"{target.name}.part"
                 urls = [
-                    f"https://huggingface.co/datasets/qualialabsAI/SmoothConv/resolve/main/{rel}",
+                    f"{hf_base}/datasets/qualialabsAI/SmoothConv/resolve/main/{rel}",
                     f"https://hf-mirror.com/datasets/qualialabsAI/SmoothConv/resolve/main/{rel}",
                 ]
                 for attempt in range(5):

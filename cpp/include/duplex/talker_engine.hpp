@@ -28,6 +28,13 @@ public:
 
     virtual void enqueue_utf8_text(const std::string& /*utf8*/) {}
 
+    // True when Talker consumes decomposed speech tokens via `enqueue_speech_tokens()`
+    // rather than directly consuming `text_token` on each `step()`.
+    virtual bool uses_continuous_queue() const noexcept { return false; }
+
+    // True when Talker still has queued tokens or active speech to drain.
+    virtual bool has_pending_audio() const noexcept { return false; }
+
     virtual void step(
         const __half* d_thinker_hidden,
         int32_t text_token,
