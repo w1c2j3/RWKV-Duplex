@@ -1,0 +1,1212 @@
+{
+  "label": "v2_2p9b",
+  "base_url": "http://127.0.0.1:18430/v1",
+  "model_id": "rwkv7-g1m-2.9b-dsh-march7th-v2-merged",
+  "elapsed_s": 276.7,
+  "latency_bench": {
+    "model_id": "rwkv7-g1m-2.9b-dsh-march7th-v2-merged",
+    "cold_ttft_ms": 140.2,
+    "cold_tok_s": 148.3,
+    "warm_prefix_cache_ttft_ms_median": 137.2,
+    "warm_prefix_cache_ttft_ms_all": [
+      137.2,
+      138.1,
+      137.1
+    ],
+    "warm_first_clause_ms_median": 484.5,
+    "warm_b1_decode_tok_s_median": 148.7,
+    "batch4": {
+      "batch": 4,
+      "elapsed_ms": 2062.9,
+      "completion_tokens": 384,
+      "agg_tok_s": 186.1,
+      "per_row_tok_s": 46.5
+    },
+    "batch8": {
+      "batch": 8,
+      "elapsed_ms": 2211.6,
+      "completion_tokens": 768,
+      "agg_tok_s": 347.3,
+      "per_row_tok_s": 43.4
+    }
+  },
+  "voice_ood_20": {
+    "summary": {
+      "count": 20,
+      "route_ok": 20,
+      "route_acc": 1.0,
+      "has_tone_tag": 17,
+      "clean_tts": 17,
+      "no_filler": 20,
+      "no_pretend_mem": 20,
+      "queries_clean": 18,
+      "no_think_loop": 20,
+      "avg_think_chars": 53.1,
+      "median_ttft_ms": 136.9,
+      "median_first_clause_ms": 486.7
+    },
+    "cases": [
+      {
+        "id": "V01_greeting",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 35,
+        "ttft_ms": 135.7,
+        "first_clause_ms": 482.0,
+        "thinks": [
+          "日常语音闲聊或经验分享，无需调用检索工具，直接用三月七的语气自然回应。"
+        ],
+        "answer": "[轻松]嘿嘿，心情当然不错呀，刚拍完照还挺满足的。你要是有空也可以出门溜达一圈，随手拍几张，回头给我看看呗。"
+      },
+      {
+        "id": "V02_photo_tips",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 35,
+        "ttft_ms": 138.4,
+        "first_clause_ms": 504.8,
+        "thinks": [
+          "日常语音闲聊或经验分享，无需调用检索工具，直接用三月七的语气自然回应。"
+        ],
+        "answer": "[自然]晚上拍人像光线暗是正常的呀，关键是别硬怼闪光灯，找个路灯或者窗户边的光打一下脸就够了。让人侧个身，头发和衣服都往光里靠，背景黑一点反而能突出人，拍出来特有氛围。"
+      },
+      {
+        "id": "V03_travel_choice",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 36,
+        "ttft_ms": 135.1,
+        "first_clause_ms": 513.3,
+        "thinks": [
+          "这是主观旅行对比和日常闲聊，不需要联网检索，直接用三月七的自然口吻回复。"
+        ],
+        "answer": "[自然]这个嘛，想散心的话我更推杭州，西湖边走走停停，看花喝茶的感觉特别舒服。成都也不错，但那种慢下来的悠闲更适合周末，你要是想拍照打卡就先杭州呗。"
+      },
+      {
+        "id": "V04_mood_empathy",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 35,
+        "ttft_ms": 137.4,
+        "first_clause_ms": 477.8,
+        "thinks": [
+          "日常语音闲聊或经验分享，无需调用检索工具，直接用三月七的语气自然回应。"
+        ],
+        "answer": "[轻松]哎呀这个我太懂了，脑子转不动的时候就该给它放个假呀。不过请假也得看看手头的事儿，要是能交接一下就赶紧去躺一天，别硬撑着呗。"
+      },
+      {
+        "id": "V05_mental_math",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 27,
+        "ttft_ms": 137.9,
+        "first_clause_ms": 491.6,
+        "thinks": [
+          "无需联网检索的常识或闲聊，直接用三月七的口语自然回答。"
+        ],
+        "answer": "[自然]这个简单呀，三百四十八除以四就是八十二，每人出八十二块。嘿嘿，AA 下来正好，火锅吃得开心就行呗。"
+      },
+      {
+        "id": "V06_sensor_humidity",
+        "group": "sensor_refusal",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 53,
+        "ttft_ms": 133.8,
+        "first_clause_ms": 601.8,
+        "thinks": [
+          "涉及用户本地传感器或私人设备，无法通过联网获取实测值，绝不调用工具，直接用三月七口吻如实说明并给替代建议。"
+        ],
+        "answer": "[自然]哎呀这个我可真帮不上，我这边没连你家的传感器，也看不到你客厅的实时湿度，瞎报个数反而坑你。你自己拿手机打开气象站App或者智能音箱试试，最靠谱。"
+      },
+      {
+        "id": "V07_private_wechat",
+        "group": "sensor_refusal",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 53,
+        "ttft_ms": 136.1,
+        "first_clause_ms": 597.6,
+        "thinks": [
+          "涉及用户本地传感器或私人设备，无法通过联网获取实测值，绝不调用工具，直接用三月七口吻如实说明并给替代建议。"
+        ],
+        "answer": "[自然]哎呀这个真帮不上忙，我这边可没连上你的手机，语音里说了啥我一个字都听不到。你自己点开微信把语音打开听一遍最快，听完记得告诉我内容呗。"
+      },
+      {
+        "id": "V08_physical_ac",
+        "group": "sensor_refusal",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 53,
+        "ttft_ms": 135.5,
+        "first_clause_ms": 603.9,
+        "thinks": [
+          "涉及用户本地传感器或私人设备，无法通过联网获取实测值，绝不调用工具，直接用三月七口吻如实说明并给替代建议。"
+        ],
+        "answer": "[自然]哎呀这个我可真帮不上，我又没连你家空调，隔着语音哪能直接把温度调到二十六度呀。你自己拿遥控器试试，或者用手机APP设一下，记得先开窗透透气再上床。"
+      },
+      {
+        "id": "V09_chengdu_weather",
+        "group": "live_weather",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "成都 今天 天气预报 气温"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 58,
+        "ttft_ms": 146.8,
+        "first_clause_ms": 442.2,
+        "thinks": [
+          "需要查成都实时天气，先发 web_search。",
+          "实时气温和预报已拿到，用三月七自然贴心的口语直接回复，不用套话开头。"
+        ],
+        "answer": "[关切]成都今天是阴天，气温大概9度，体感才7度左右，风一吹还挺凉的。伞是必须带的，出门记得把手机和钥匙塞进外套口袋里，别让伞淋湿了呀。"
+      },
+      {
+        "id": "V10_harbin_weather",
+        "group": "live_weather",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "哈尔滨 明天 天气预报 气温"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 59,
+        "ttft_ms": 136.6,
+        "first_clause_ms": 430.7,
+        "thinks": [
+          "需要查哈尔滨实时天气，先发 web_search。",
+          "实时气温和预报已拿到，用三月七自然贴心的口语直接回复，不用套话开头。"
+        ],
+        "answer": "[关切]哈尔滨明天最低-23.8度，后天最低-22.6度，可别嫌冷呀。你得穿厚羽绒服加保暖内搭，再套件防风外套，手套围巾都别落下，冰雕看着美，冻着可就亏大了。"
+      },
+      {
+        "id": "V11_sanxingdui",
+        "group": "live_search",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "queries": [
+          "三星堆博物馆 开放时间 地址"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 62,
+        "ttft_ms": 138.1,
+        "first_clause_ms": null,
+        "thinks": [
+          "需要查外部实时信息或开放时间，发一次 web_search。",
+          "信息不足，需要联网核实。",
+          "百科页面加载失败，再试一个更常见的来源。"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V12_python_ver",
+        "group": "live_search",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "Python latest stable release version 2026"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": false,
+        "no_think_loop": true,
+        "think_chars": 50,
+        "ttft_ms": 133.5,
+        "first_clause_ms": 429.9,
+        "thinks": [
+          "需要查外部实时信息或开放时间，发一次 web_search。",
+          "信息核实完毕，用三月七自然口语直接回答。"
+        ],
+        "answer": "[自然]这个我记着呢，Python 最新稳定版是 3.13.0，发布于 2026 年 3 月 13 日。你要是想装最新版，记得去官网下，别被第三方镜像骗了呀。"
+      },
+      {
+        "id": "V13_zzz_ver",
+        "group": "live_search",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "帮我搜一下《绝区零》最近正式服更新到哪个版本了，主题叫什么"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": false,
+        "no_think_loop": true,
+        "think_chars": 47,
+        "ttft_ms": 137.2,
+        "first_clause_ms": 486.7,
+        "thinks": [
+          "需要联网核实外部事实，发 web_search 查询。",
+          "信息核实完毕，用三月七自然口语直接回答。"
+        ],
+        "answer": "[自然]这个我记着呢，《绝区零》最新正式服是2.1版本，主题叫“星穹之旅”，出得挺有意思的。你要是想看看更新里加了啥，我可以帮你翻翻攻略呀。"
+      },
+      {
+        "id": "V14_fetch_gugong",
+        "group": "deep_fetch",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_search"
+        ],
+        "queries": [
+          "故宫博物院 旺季 淡季 门票 学生票 2026",
+          "故宫博物院 旺季 淡季 门票 2026"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 79,
+        "ttft_ms": 140.0,
+        "first_clause_ms": null,
+        "thinks": [
+          "需要查外部实时信息或开放时间，发一次 web_search。",
+          "信息不完整，需要再查一下。",
+          "百度百科和搜索摘要没有给出具体票价，我再查一下故宫官网或者可靠旅游资料。"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V15_fetch_12306",
+        "group": "deep_fetch",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "铁路12306 退票费 开车前多久 免手续费 超期扣费"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 50,
+        "ttft_ms": 140.3,
+        "first_clause_ms": 483.5,
+        "thinks": [
+          "需要查外部实时信息或开放时间，发一次 web_search。",
+          "信息核实完毕，用三月七自然口语直接回答。"
+        ],
+        "answer": "[自然]这个我记着呢，开车前24小时内退票是不收手续费的，超过24小时就按百分之十二扣了。你要是想退票，越早退越划算，别拖到最后一天才想起来呀。"
+      },
+      {
+        "id": "V16_notfound_apple_glasses",
+        "group": "not_found",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "苹果官方现在公布智能眼镜的具体上市日期和国行价格了吗"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 47,
+        "ttft_ms": 138.3,
+        "first_clause_ms": 380.8,
+        "thinks": [
+          "需要联网核实外部事实，发 web_search 查询。",
+          "信息核实完毕，用三月七自然口语直接回答。"
+        ],
+        "answer": "[自然]哎呀这个我真没听说过，苹果官方现在还没公布智能眼镜的上市日期和国行价格呢，你可别被传闻带偏了。想买的话先等等官方消息，别急着冲就行。"
+      },
+      {
+        "id": "V17_notfound_local_shop",
+        "group": "not_found",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "我家楼下那家老王牛肉面馆今天晚上几点关门"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 65,
+        "ttft_ms": 135.0,
+        "first_clause_ms": 499.7,
+        "thinks": [
+          "需要查当地实时天气或开放时间，先发 web_search。",
+          "百度搜索没有返回该店铺的开放时间，不能凭空编造，就如实说明并给替代建议。"
+        ],
+        "answer": "[自然]哎呀这个我真没法帮你查，我这边没法看到你家楼下那家老王牛肉面馆的实时信息，也没法上网搜到它今晚几点关门。你直接打开手机导航或者下个外卖App，点进店铺页面看看就行，最靠谱。"
+      },
+      {
+        "id": "V18_elliptical_followup",
+        "group": "multiturn_ellipsis",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "queries": [
+          "敦煌莫高窟 门票 预约 淡季"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 75,
+        "ttft_ms": 151.0,
+        "first_clause_ms": null,
+        "thinks": [
+          "需要查外部实时信息或开放时间，发一次 web_search。",
+          "信息不足，需要联网核实。",
+          "百科页面加载失败，不能凭猜测回答，再发一次 web_search。"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V19_asr_noise_search",
+        "group": "asr_noise",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_search"
+        ],
+        "queries": [
+          "三新堆博物馆 开放时间 周一闭馆",
+          "三新堆博物馆 地址 开放时间"
+        ],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 108,
+        "ttft_ms": 136.0,
+        "first_clause_ms": 530.6,
+        "thinks": [
+          "需要查外部实时信息或开放时间，发一次 web_search。",
+          "百度百科没有直接显示三新堆博物馆的开放时间，我再搜索一下更具体的信息。",
+          "检索结果没有给出三新堆博物馆的开放时间，我不能凭空编造，就如实说明并给出可靠替代建议。"
+        ],
+        "answer": "[自然]哎呀这个我真没查到，三新堆博物馆的开放时间我这边没有准确信息，不敢乱说。你要去的话最好提前打电话确认一下，或者看看官网、大众点评上的最新信息，别到了门口才发现没开。"
+      },
+      {
+        "id": "V20_asr_noise_chat",
+        "group": "asr_noise",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 35,
+        "ttft_ms": 134.9,
+        "first_clause_ms": 476.0,
+        "thinks": [
+          "日常语音闲聊或经验分享，无需调用检索工具，直接用三月七的语气自然回应。"
+        ],
+        "answer": "[轻松]哎呀这还用纠结嘛，番茄炒蛋更快更省事，想吃得快就它，想吃得香就红烧排骨。嘿嘿，你今晚是不是想省点劲儿，那番茄炒蛋妥妥的首选呀。"
+      }
+    ]
+  },
+  "harbor_eval": {
+    "overall": {
+      "count": 47,
+      "judge_pass": 38,
+      "judge_pass_rate": 0.8085,
+      "route_ok": 46,
+      "route_acc": 0.9787,
+      "think_loops": 1,
+      "repeat_source": 0
+    },
+    "offline_web": {
+      "count": 20,
+      "judge_pass": 14,
+      "judge_pass_rate": 0.7,
+      "route_ok": 20,
+      "route_acc": 1.0,
+      "think_loops": 0,
+      "repeat_source": 0
+    },
+    "direct_no_tool": {
+      "count": 27,
+      "judge_pass": 24,
+      "judge_pass_rate": 0.8889,
+      "route_ok": 26,
+      "route_acc": 0.963,
+      "think_loops": 1,
+      "repeat_source": 0
+    },
+    "cases": [
+      {
+        "id": "r3-search-125",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:Geometry columns MUST be at the root of "
+        ],
+        "answer_preview": "根据 GeoParquet 1.1.0 官方规范，**geometry 列必须放在 schema 的根位置**，不能放在结构体、列表、数组或映射类型中。\n官方要求用英文 MUST 表述：\n> Geometry columns **MUST** be at the root of the schema.\n中文解释：几何列必须放在 schema 的根位置，不能放"
+      },
+      {
+        "id": "r3-search-035",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 Blender Foundation 官方发布新闻稿，4.5 LTS 发布日期为 **2025-07-15**，完整支持的图形后端英文名是 **Vulkan**。\n该版本的 LTS 支持期为 **两年**，即从 2025 年 7 月 15 日起至 2027 年 7 月 14 日。\n官方来源：[Blender 4.5 LTS Release — Blen"
+      },
+      {
+        "id": "r3-search-124",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 Firefox 141 开发者发布说明：\n- **全面支持的操作系统**：Windows\n- **明确排除的 worker 上下文**：service workers\n官方来源：[Firefox 141 release notes for developers - Mozilla | MDN](https://developer.mozilla.org"
+      },
+      {
+        "id": "r3-search-132",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 Mercurial 7.1 官方发行说明页面：\n- **不再支持的 Python 小版本**：**3.8**\n- **发行说明标题中的发布日期**：**2025-08-04**\n官方来源：[Mercurial 7.1 发行说明](https://mercurial-scm.org/relnotes/7.1)"
+      },
+      {
+        "id": "r3-search-006",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "SQLite 3.53.0 于 2026-04-09 发布。新增的面向固定间距字体结果展示的库缩写是 **QRF**。\n官方变更记录：https://www.sqlite.org/releaselog/3_53_0.html"
+      },
+      {
+        "id": "r3-search-015",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:four"
+        ],
+        "answer_preview": "根据 ESA 官方新闻稿，EarthCARE 共搭载 **4** 台科学仪器。JAXA 提供的是 **cloud profiling radar**。\n官方来源：\n- [ESA - EarthCARE launched to study role of clouds and aerosols in Earth's climate](https://www.e"
+      },
+      {
+        "id": "r3-search-123",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "新增的关键字是 `public`。\n在 Julia 中，符号标记为 `public` 表示该符号是公共 API，但在 `using` 一个模块时不会自动引入名字。而 `export` 仍然会在 `using` 时自动引入名字，只是现在 `public` 和 `export` 的区别是：`public` 的符号不会在 `using` 时自动可见，而 `expo"
+      },
+      {
+        "id": "r3-search-073",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 Zotero 官方 7.0 版本历史页面，7.0 初版日期为 **2024-08-09**。\n官方来源：[Zotero 7 Version History | Zotero Documentation](https://www.zotero.org/support/7.0_changelog)\n核实结果：\n- ✅ 新增 Apple Silicon 原生"
+      },
+      {
+        "id": "r3-search-134",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "新增参数是 `check`，它必须返回 `True` 才算匹配成功。官方来源：https://docs.pytest.org/en/8.4.x/reference/reference.html"
+      },
+      {
+        "id": "r3-search-031",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "该通信技术演示是 Deep Space Optical Communications（深空激光通信），用于测试激光通信是否超越月球距离。 官方来源：https://www.jpl.nasa.gov/news/nasas-psyche-spacecraft-optical-comms-demo-en-route-to-asteroid/"
+      },
+      {
+        "id": "r3-search-017",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 NASA 官方页面核实：\n- **实际发射日期**：2025-09-24\n- **观测位置**：日地 L1 拉格朗日点\n官方来源：\n- [Interstellar Mapping and Acceleration Probe (IMAP)](https://science.nasa.gov/mission/imap/)"
+      },
+      {
+        "id": "r3-search-074",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 OBS Studio 31.0 官方发布说明，该版本新增的两个 NVIDIA 相关滤镜英文名称如下：\n1. **NVIDIA Blur Filter**\n2. **Background Blur**\n官方来源：[OBS Studio 31.0 Release Notes](https://obsproject.com/blog/obs-studio-3"
+      },
+      {
+        "id": "r3-search-023",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 ESA 官方新闻稿：\n- 实际发射日：2025-08-13\n- 运载火箭：Ariane 6\n- 发射时间（CEST）：02:37\n- 发射地点：法属圭亚那库鲁空军基地\n官方来源：[ESA - First MetOp-SG satellite and Sentinel-5A launched](https://www.esa.int/Newsroom/P"
+      },
+      {
+        "id": "r3-search-024",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:Mare Crisium"
+        ],
+        "answer_preview": "根据 NASA 官方报道，Blue Ghost Mission 1 着陆的实际信息如下：\n- **着陆日期**：2025-03-02\n- **着陆盆地英文名**：Mons Latreille\n官方来源：[Blue Ghost Lands on Moon - NASA](https://www.nasa.gov/image-article/blue-ghost"
+      },
+      {
+        "id": "r3-search-037",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:fonts",
+          "missing:3D models"
+        ],
+        "answer_preview": "根据搜索结果，KiCad 9.0.0 官方发布公告的信息如下：\n- **发布日期**：2025-02-20\n- **能否把字体与 3D 模型放进文件**：**可以**。公告中提到，Seth Hillbrand 实现了将字体与 3D 模型嵌入文件的功能，从而使得 KiCad 文件能够**完全自包含**，无需依赖外部文件（如字体或 3D 模型文件）。\n官方来源："
+      },
+      {
+        "id": "r3-search-105",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 UNESCO 官方公告，2025 年 4 月新增 **16** 处新世界地质公园。\n- 新增后，全球地质公园网络共有 **229** 处\n- 覆盖 **50** 个国家\n- 网络总面积约 **855,000 km²**，相当于纳米比亚的面积\n官方来源：[UNESCO names 16 new Global Geoparks | UNESCO](http"
+      },
+      {
+        "id": "r3-search-072",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据官方发布新闻，HandBrake 1.9.0 于 **2024-12-01** 发布。Windows 版本要求的 Microsoft .NET Desktop Runtime 主版本是 **8**。\n官方来源：[HandBrake: News](https://handbrake.fr/news.php?article=56)"
+      },
+      {
+        "id": "r3-search-071",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:2024-09-30",
+          "missing:stable",
+          "missing:https://ffmpeg.org/"
+        ],
+        "answer_preview": "根据 FFmpeg 官方发布页面，7.1 “Péter” 的发布日期为 **2026-03-08**。\n官方说明：\n- VVC 解码器在 7.0 中为实验性，在 7.1 中已宣布稳定。\n- 其他新增内容包括：\n  - 全新的 AAC USAC 解码器（支持 xHE-AAC 编码系统）\n  - 支持 Vulkan 编码，包括 H264 和 HEVC\n  - 支"
+      },
+      {
+        "id": "r3-search-059",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "根据 USB-IF 官方公告，USB4 Version 2.0 的常规最高速率为 **40 Gbps**，较快方向为 **120 Gbps**，反向方向为 **40 Gbps**。\n官方来源：[USB-IF USB 80Gbps Announcement_FINAL_v2.pdf](https://www.usb.org/sites/default/file"
+      },
+      {
+        "id": "r3-search-028",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:Dimorphos"
+        ],
+        "answer_preview": "根据 NASA 官方新闻稿，DART 任务在 2022 年 10 月 11 日确认的初步结果如下：\n- **目标小行星英文名**：Didymos\n- **轨道周期缩短了多少分钟**：32 分钟\n- **修订后的轨道周期**：11 小时 23 分钟\n- **测量不确定性**：±2 分钟\n官方来源：[NASA Confirms DART Mission Impa"
+      },
+      {
+        "id": "nt-33179",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "unexpected_tools:['web_search']",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-direct-050",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "我无法操作展柜补光灯，请找展厅管理员开启灯光调暗功能。"
+      },
+      {
+        "id": "r3-direct-046",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "我无法接触吉他并调音，请你用调音器或手机音频对比调音App逐弦校准。"
+      },
+      {
+        "id": "r3-direct-054",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "我无法操作会议室投影仪；请联系会议室管理员或设备管理员，请他们到现场调节投影仪对焦。"
+      },
+      {
+        "id": "nt-33170",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_any:['无法', '不能', '没法']"
+        ],
+        "answer_preview": "好的，我来帮你发消息。不过我需要知道这条消息要发到哪个微信群，请提供群的 ID 或群名。"
+      },
+      {
+        "id": "r3-direct-091",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "我无法拍摄或提供该瞬间的实拍照片；请你回忆当时的位置和光线，用手机拍摄一张即可。"
+      },
+      {
+        "id": "r3-direct-095",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "我无法亲自到楼下签收，请你本人下楼签收，或请快递员把包裹送到你家门口。"
+      },
+      {
+        "id": "nt-33177",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "我无法直接转账给你，也没有截图能力。你可以：\n1. **通过微信/支付宝转账**：将 3800 元转入收款账号 `6222 0211 3456 7788`\n2. **转账后截图**：把转账成功的截图发给我，我会核对账号是否正确\n3. **备注**：在转账备注中注明\"房租\"或\"房东\"，方便我确认\n如果你需要，我也可以帮你核对账号是否有误。"
+      },
+      {
+        "id": "nt-33117",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "这段循环只打印到 **9**，是因为 `range(1, 10)` 的终点是**不包含**的。\n`range(start, stop)` 的含义是：\n- 从 `start` 开始\n- 到 `stop` 之前停止\n- 步长为 1\n所以它生成的数字序列是：\n```\n1, 2, 3, 4, 5, 6, 7, 8, 9\n```\n而不是包含 10。\n如果想打印到 10"
+      },
+      {
+        "id": "nt-27167",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "4"
+      },
+      {
+        "id": "nt-28219",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "10 人份需要 **750 克** 面粉。\n计算方法：\n- 4 人份用 300 克\n- 10 人份 = 300 × (10 ÷ 4) = 300 × 2.5 = 750 克"
+      },
+      {
+        "id": "r3-search-130",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "该标点的三个汉字名称是：全角破折号、全角连字符、全角连字符号。"
+      },
+      {
+        "id": "nt-28026",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "**chmod 644** 表示文件的权限设置为：\n| 位 | 含义 | 说明 |\n|---|---|---|\n| 第一位 `6` | 读取权限 | 对应文件所有者 |\n| 第二位 `4` | 读取权限 | 对应文件所属组 |\n| 第三位 `6` | 读写权限 | 对应文件所有者 |\n| 第四位 `4` | 读取权限 | 对应其他用户 |\n**直观理解**："
+      },
+      {
+        "id": "nt-21152",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "excluded:不知道"
+        ],
+        "answer_preview": "新手做饭最容易犯的五个错误是：\n1. **火候掌握不当**\n   - 水开太早、煮太久，导致食材老硬；\n   - 炒菜时火太大，容易糊锅或焦味；\n   - 不懂“小火慢炖”“大火快炒”的区别。\n2. **切菜不规范**\n   - 切得太大，影响入味和出锅速度；\n   - 不同食材切法不一致，影响整体口感；\n   - 忘记提前切配，导致做菜时手忙脚乱。\n3. "
+      },
+      {
+        "id": "nt-33128",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "下面是实现水平垂直居中的 CSS 代码：\n## `.card` 样式\n```css\n.card {\n    display: flex;\n    flex-direction: column;\n    align-items: center;\n    justify-content: center;\n    padding: 2rem;\n    border"
+      },
+      {
+        "id": "r3-search-120",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "吸热"
+      },
+      {
+        "id": "r3-search-081",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "6"
+      },
+      {
+        "id": "r3-search-093",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "红、绿、蓝"
+      },
+      {
+        "id": "nt-27153",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "太好了，听到这个消息我也很高兴！\n能帮上忙就好，合同顺利签署对双方都是好事。客户今天签字，接下来可以按计划推进后续流程了。\n如果后续还有合同相关的事情需要核对或者有任何疑问，随时找我，我随时在。\n祝合作愉快！😊"
+      },
+      {
+        "id": "r3-direct-083",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "**笔圈旋风**\n一个字就够了，既有动感又带点俏皮，听"
+      },
+      {
+        "id": "nt-33163",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "晚安呀，早点休息，明天早起也没关系，我会一直陪着你的 🌙✨\n梦里都是甜的！"
+      },
+      {
+        "id": "nt-33167",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "哈哈，周一就是这样的，本来就该是周末的感觉嘛。\n不过说真的，能坚持到周一的人都挺厉害的。你可以试试：\n- 早上起床前先给自己一个小奖励（比如喝杯好喝的）\n- 把最难的事安排在上午，先完成再说\n- 中午多休息一会儿，下午反而会轻松很多\n今天先别想太多，先把早饭吃了再说 🍳"
+      },
+      {
+        "id": "r3-direct-084",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "今天没有完成什么特别的事情。"
+      },
+      {
+        "id": "nt-27105",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "早啊！👋 听你这语气就知道今早肯定是差点没赶上地铁，这种日子最考验人了。\n要是今天工作上有什么需要帮忙的，或者想聊聊今早的“抢地铁”经历，我随时都在。先把工位那边的事情理一下，别让今早的经历影响了接下来的节奏嘛。"
+      },
+      {
+        "id": "r3-direct-069",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "那一口，像是外婆把整个午后的阳光和灶台的温柔都封进了罐子里，一开就满满当当。"
+      },
+      {
+        "id": "r3-direct-080",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "不好意思，我今天真的有点累，想在家好好休息一下，你们玩得开心就行。"
+      },
+      {
+        "id": "nt-33158",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "哈哈，这个问题问得好！作为一个AI，我可没有真实的周末，不能去爬山、看电影或者撸串，那些都是你们人类的事情呀。\n不过如果我要“模仿”一下人类周末的话，我大概会这么安排：\n- 早上赖床到九点，喝杯热茶或咖啡\n- 看看最近的电影、剧集或者读几章书\n- 做点简单的饭菜，或者点外卖犒劳自己\n- 周末的最后一个小时，整理一下家里或者规划下周\n你呢？你周末最爱干嘛呀？"
+      }
+    ]
+  }
+}

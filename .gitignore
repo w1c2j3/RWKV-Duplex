@@ -1,0 +1,13 @@
+.env
+.venv*/
+__pycache__/
+*.pyc
+models/
+app/models/
+*.pth
+*.safetensors
+*.onnx
+*.tar.gz
+build*/
+states/
+logs/

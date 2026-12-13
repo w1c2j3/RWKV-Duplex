@@ -1,0 +1,41 @@
+{
+  "backend": "faster_qwen3_tts",
+  "load_s": 178.38,
+  "vram_gb": 4.3,
+  "peak_vram_gb": 5.02,
+  "hip": "6.4.43484-123eb5128",
+  "cases": [
+    {
+      "label": "short_1",
+      "chars": 16,
+      "sr": 24000,
+      "audio_ms": 3120.0,
+      "synth_ms": 24220.8,
+      "rtf": 7.763
+    },
+    {
+      "label": "short_2",
+      "chars": 17,
+      "sr": 24000,
+      "audio_ms": 3360.0,
+      "synth_ms": 23443.1,
+      "rtf": 6.977
+    },
+    {
+      "label": "medium",
+      "chars": 31,
+      "sr": 24000,
+      "audio_ms": 6640.0,
+      "synth_ms": 34491.6,
+      "rtf": 5.195
+    },
+    {
+      "label": "long",
+      "chars": 47,
+      "sr": 24000,
+      "audio_ms": 8160.0,
+      "synth_ms": 50038.7,
+      "rtf": 6.132
+    }
+  ]
+}

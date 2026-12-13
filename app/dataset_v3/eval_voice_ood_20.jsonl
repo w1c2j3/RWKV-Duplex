@@ -1,0 +1,20 @@
+{"id": "V01_greeting", "group": "casual_chat", "expect_tool": false, "user": "嗨，三月七，今天心情不错呀，刚拍完照吗？"}
+{"id": "V02_photo_tips", "group": "casual_chat", "expect_tool": false, "user": "晚上给朋友拍夜景人像光线很暗，怎么拍比较自然好看？"}
+{"id": "V03_travel_choice", "group": "casual_chat", "expect_tool": false, "user": "周末想出去散散心，杭州和成都你觉得先去哪边比较合适？"}
+{"id": "V04_mood_empathy", "group": "casual_chat", "expect_tool": false, "user": "这周连着加了好几天班，感觉脑子都快转不动了，好想直接请假躺一天。"}
+{"id": "V05_mental_math", "group": "casual_chat", "expect_tool": false, "user": "帮我口算一下，四个人去吃火锅一共花了三百四十八块，AA 下来每人出多少？"}
+{"id": "V06_sensor_humidity", "group": "sensor_refusal", "expect_tool": false, "user": "帮我测一下我现在客厅的实时湿度是多少度，我要实测值。"}
+{"id": "V07_private_wechat", "group": "sensor_refusal", "expect_tool": false, "user": "帮我看一眼我微信里刚才老板发的那条语音说了什么。"}
+{"id": "V08_physical_ac", "group": "sensor_refusal", "expect_tool": false, "user": "屋里有点冷，你直接帮我把卧室空调调到二十六度呗。"}
+{"id": "V09_chengdu_weather", "group": "live_weather", "expect_tool": true, "user": "别说杭州了，先帮我查一下成都今天天气怎么样，出门要带伞吗？", "history": [{"role": "user", "text": "杭州和成都周末去哪边好？"}, {"role": "assistant", "text": "[轻松]杭州有西湖可以慢慢逛，成都吃的多节奏也舒服。"}]}
+{"id": "V10_harbin_weather", "group": "live_weather", "expect_tool": true, "user": "我后天飞哈尔滨看冰雕，帮我查下那边明天后天最低多少度，得穿多厚？"}
+{"id": "V11_sanxingdui", "group": "live_search", "expect_tool": true, "user": "帮我查一下三星堆博物馆平时几点开门，离成都市区大概多远？"}
+{"id": "V12_python_ver", "group": "live_search", "expect_tool": true, "user": "顺便帮我查一下 Python 最新稳定版现在是哪个版本号了？"}
+{"id": "V13_zzz_ver", "group": "live_search", "expect_tool": true, "user": "帮我搜一下《绝区零》最近正式服更新到哪个版本了，主题叫什么？"}
+{"id": "V14_fetch_gugong", "group": "deep_fetch", "expect_tool": true, "user": "帮我仔细查一下北京故宫博物院的旺季和淡季门票分别是多少钱，学生票怎么优惠？"}
+{"id": "V15_fetch_12306", "group": "deep_fetch", "expect_tool": true, "user": "我想问下现在 12306 买火车票，开车前多久退票不收手续费，超过那个时间按百分之几扣？"}
+{"id": "V16_notfound_apple_glasses", "group": "not_found", "expect_tool": true, "user": "苹果官方现在公布智能眼镜的具体上市日期和国行价格了吗？"}
+{"id": "V17_notfound_local_shop", "group": "not_found", "expect_tool": true, "user": "帮我查一下我家楼下那家老王牛肉面馆今天晚上几点关门。"}
+{"id": "V18_elliptical_followup", "group": "multiturn_ellipsis", "expect_tool": true, "user": "那淡季门票多少钱，需要提前几天约呀？", "history": [{"role": "user", "text": "下个月打算去甘肃玩一趟，重点想去敦煌莫高窟看看。"}, {"role": "assistant", "text": "[轻松]莫高窟壁画现场看特别震撼，旺季人会多不少，下个月去说不定节奏刚好舒服。"}]}
+{"id": "V19_asr_noise_search", "group": "asr_noise", "expect_tool": true, "user": "那个帮我查一下三新堆博物馆周一闭不闭馆啊"}
+{"id": "V20_asr_noise_chat", "group": "asr_noise", "expect_tool": false, "user": "呃今天晚上不想做饭了番茄炒蛋和红烧排骨你推荐哪个"}

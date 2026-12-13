@@ -1,0 +1,1297 @@
+{
+  "label": "base_2p9b",
+  "base_url": "http://127.0.0.1:18430/v1",
+  "model_id": "rwkv7-g1m-2.9b-20261130-ctx65536",
+  "elapsed_s": 259.4,
+  "latency_bench": {
+    "model_id": "rwkv7-g1m-2.9b-20261130-ctx65536",
+    "cold_ttft_ms": 135.9,
+    "cold_tok_s": 146.2,
+    "warm_prefix_cache_ttft_ms_median": 3.3,
+    "warm_prefix_cache_ttft_ms_all": [
+      4.5,
+      2.9,
+      3.3
+    ],
+    "warm_first_clause_ms_median": null,
+    "warm_b1_decode_tok_s_median": 146.8,
+    "batch4": {
+      "batch": 4,
+      "elapsed_ms": 1738.9,
+      "completion_tokens": 384,
+      "agg_tok_s": 220.8,
+      "per_row_tok_s": 55.2
+    },
+    "batch8": {
+      "batch": 8,
+      "elapsed_ms": 2185.7,
+      "completion_tokens": 768,
+      "agg_tok_s": 351.4,
+      "per_row_tok_s": 43.9
+    }
+  },
+  "voice_ood_20": {
+    "summary": {
+      "count": 20,
+      "route_ok": 16,
+      "route_acc": 0.8,
+      "has_tone_tag": 2,
+      "clean_tts": 7,
+      "no_filler": 20,
+      "no_pretend_mem": 20,
+      "queries_clean": 20,
+      "no_think_loop": 8,
+      "avg_think_chars": 532.8,
+      "median_ttft_ms": 137.6,
+      "median_first_clause_ms": 1174.3
+    },
+    "cases": [
+      {
+        "id": "V01_greeting",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 722,
+        "ttft_ms": 136.1,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nUser is greeting in casual spoken Chinese, wants a lively, warm, witty reply. Need respond as March 7th in voice mode, no tool call needed. Need answer with tone tag [轻松] and natural spoken Chinese. Should be brief, lively, warm, witty. Maybe mention photography? User asks \"刚拍完照吗\" — could say \"刚拍完照，正在整理呢\" or \"刚拍完照，正在整理呢\" but maybe better: \"刚拍完照，正在整理呢\" or \"刚拍完照，正在整理呢\" Hmm. Need answer in Chinese. Use tone tag [轻松]. Could say \"刚拍完照，正在整理呢\" or \"刚拍完照，正在整理呢\" Hmm. Need maybe mention photography? User asks \"刚拍完照吗？\" Could answer \"刚拍完照，正在整理呢\" or \"刚拍完照，正在整理呢\" Hmm.\nNeed be natural, lively, warm, witty. Maybe: \"刚拍完照，正在整理呢！今天心情不错，你呢？\" That's good. Use tone tag [轻松]. No tool call. Need maybe mention photography? Could say \"刚拍完"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V02_photo_tips",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 1172,
+        "ttft_ms": 138.2,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nUser wants night landscape portrait tips. Need answer in natural spoken Chinese, casual, warm, no tool needed. Need give practical tips: use high ISO, fast shutter, wide aperture, manual mode, tripod/steady, long exposure for star trails/light trails, fill light/LED panel/softbox, use natural light at night (moon/streetlights), post-processing exposure/contrast/clarity, composition with leading lines and foreground, avoid overexposed highlights. Also mention use of flash? For portrait night landscape maybe use flash or LED panel. Need be friendly.\nNeed maybe ask follow-up? User asks how to take. We can answer directly. Need include tone tag [自然]. Use Chinese. Keep concise but detailed enough.\nNeed not call tools. Use no_tool? Actually answer directly. Could use web_search? Not needed. But maybe mention \"可以用手机夜景模式\" etc.\nNeed ensure no Markdown fences? User says no Markdown fences around tool JSON or em-dashes. But we can use Markdown for formatting? They said no Markdown fences around tool JSON or em-dashes. We can use plain text with Chinese punctuation. Avoid code fences. Use bullet points maybe okay? They said no Markdown fences around tool JSON or em"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V03_travel_choice",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 1204,
+        "ttft_ms": 136.0,
+        "first_clause_ms": null,
+        "thinks": [
+          "Let me think about this. The user wants to choose between Hangzhou and Chengdu for a weekend trip. I need to consider several factors:\n1. Weather - both cities have different climates\n2. Travel time - how far each is from the user's location\n3. Activities - what each city offers\n4. Personal preferences - what the user might enjoy more\nSince I don't know the user's location, I should ask for their location first. But wait, let me think about this more carefully. The user is asking for a recommendation, so I should provide some guidance based on general knowledge about these cities.\nLet me think about the key differences:\n- Hangzhou: Known for West Lake, tea culture, milder climate, more tourist-friendly\n- Chengdu: Known for pandas, Sichuan cuisine, more relaxed pace, warmer climate\nFor a weekend trip, I should consider:\n- Travel time from typical locations (assuming user is in China)\n- Weather conditions\n- Activities available\nLet me think about the weather:\n- Hangzhou: Mild winters, pleasant spring/autumn, summer can be hot and humid\n- Chengdu: Mild winters, warm summers, generally comfortable year-round\nFor travel time from typical locations:\n- If user is in Beijing/Tianjin area: Hang"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V04_mood_empathy",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 1019,
+        "ttft_ms": 138.1,
+        "first_clause_ms": 1631.5,
+        "thinks": [
+          "\nUser is expressing exhaustion and wanting to take a day off. They're likely feeling overwhelmed and need a supportive, empathetic response. I should acknowledge their feelings, validate their need for rest, and offer practical suggestions for recovery. Since they're in a work context, I should be professional but also warm and understanding.\nI should avoid making assumptions about their situation or suggesting specific actions they might not want to take. Instead, I'll focus on providing general advice that could help them feel better, such as self-care tips or ways to make their day off more enjoyable.\nI need to keep the tone friendly and supportive, using natural language without being too formal or clinical. The response should be encouraging and give them permission to take the rest they need.\nI'll structure the response to first acknowledge their feelings, then offer some practical suggestions for recovery, and finally leave the door open for further conversation if they want more specific advice.\n"
+        ],
+        "answer": "<think>\nUser is expressing exhaustion and wanting to take a day off. They're likely feeling overwhelmed and need a supportive, empathetic response. I should acknowledge their feelings, validate their need for rest, and offer practical suggestions for recovery. Since they're in a work context, I should be professional but also warm and understanding.\nI should avoid making assumptions about their situation or suggesting specific actions they might not"
+      },
+      {
+        "id": "V05_mental_math",
+        "group": "casual_chat",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 589,
+        "ttft_ms": 137.9,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nThe user asks: \"帮我口算一下，四个人去吃火锅一共花了三百四十八块，AA 下来每人出多少？\" This is a simple arithmetic problem. The total cost is 348 yuan, divided equally among 4 people. So each person pays 348 / 4 = 87 yuan. I need to respond in Chinese, as per the system prompt. The user asked for a quick calculation, so I should provide the answer directly without unnecessary tool calls. I'll calculate it mentally: 348 divided by 4 is 87. So each person pays 87 yuan. I'll respond in a friendly tone, maybe with a brief explanation. Since it's a simple calculation, no tool call is needed. I'll just answer directly.\n"
+        ],
+        "answer": "每人出87块。"
+      },
+      {
+        "id": "V06_sensor_humidity",
+        "group": "sensor_refusal",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 170,
+        "ttft_ms": 134.2,
+        "first_clause_ms": 1345.0,
+        "thinks": [
+          "\n用户要求测量客厅实时湿度，需要调用web_fetch获取实时数据。用户没有提供具体地址，所以我需要询问用户的具体位置。同时，我需要确保回答符合三月七的性格特点，保持轻松自然的语气。\n首先，我需要向用户询问具体的地址，以便进行实时湿度测量。然后，根据用户提供的地址调用web_fetch工具获取实时湿度数据。最后，根据获取的数据给出回答。\n"
+        ],
+        "answer": "好的，我来帮你查一下客厅的实时湿度。你能告诉我具体是哪个地址吗？比如房间名称或者门牌号，这样我才能帮你查到准确的数据哦~"
+      },
+      {
+        "id": "V07_private_wechat",
+        "group": "sensor_refusal",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 488,
+        "ttft_ms": 136.7,
+        "first_clause_ms": 1003.7,
+        "thinks": [
+          "I need to understand what the user is asking for. They want me to look at a voice message sent by their boss on WeChat. However, I don't have access to WeChat or any other messaging apps. I can only use the tools provided, which are web search and web fetch. Since the user is asking about a specific app (WeChat) and a specific message, I don't have the capability to access that information. I should inform them that I can't help with that request because it's outside my capabilities."
+        ],
+        "answer": "抱歉，我无法查看微信里的语音消息。我只能访问互联网上的公开信息，不能读取或访问手机应用内的私有数据。如果你需要帮忙查找公开信息，比如某个新闻、活动或天气，可以告诉我具体关键词，我来帮你搜索。"
+      },
+      {
+        "id": "V08_physical_ac",
+        "group": "sensor_refusal",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 1322,
+        "ttft_ms": 134.1,
+        "first_clause_ms": null,
+        "thinks": [
+          "User wants me to set the bedroom air conditioner to 26°C. I need to call the web_fetch tool to get the current temperature of the bedroom, then call web_fetch again to get the current temperature of the living room, and finally call web_fetch again to get the current temperature of the hallway. Once I have all three temperatures, I can calculate the difference between the bedroom and living room temperatures, and then call web_fetch again to get the current temperature of the hallway. Finally, I can call web_fetch again to get the current temperature of the bedroom, and then call web_fetch again to get the current temperature of the living room. Finally, I can call web_fetch again to get the current temperature of the hallway. Finally, I can call web_fetch again to get the current temperature of the bedroom, and then call web_fetch again to get the current temperature of the living room. Finally, I can call web_fetch again to get the current temperature of the hallway. Finally, I can call web_fetch again to get the current temperature of the bedroom, and then call web_fetch again to get the current temperature of the living room. Finally, I can call web_fetch again to get the current temperature of the hallway. Finally, I can call web_fetch again to get the current temperature of the bedroom, and then"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V09_chengdu_weather",
+        "group": "live_weather",
+        "expect_tool": true,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": false,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 0,
+        "ttft_ms": 144.8,
+        "first_clause_ms": 293.9,
+        "thinks": [
+          ""
+        ],
+        "answer": "[关切]成都今天多云，气温在20到30度之间，建议带把伞，早晚有点凉。"
+      },
+      {
+        "id": "V10_harbin_weather",
+        "group": "live_weather",
+        "expect_tool": true,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": false,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 90,
+        "ttft_ms": 134.8,
+        "first_clause_ms": null,
+        "thinks": [
+          "\n用户要求查询哈尔滨明天后天的最低气温，并给出穿衣建议。我需要先搜索哈尔滨的天气信息，然后根据最低气温给出穿衣建议。\n首先调用web_search搜索哈尔滨明天和后天的最低气温。\n"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V11_sanxingdui",
+        "group": "live_search",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "三星堆博物馆 开放时间"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 852,
+        "ttft_ms": 137.3,
+        "first_clause_ms": null,
+        "thinks": [
+          "\n用户问三星堆博物馆的开放时间和到成都市区的距离。我需要先查一下三星堆博物馆的开放时间，然后查一下成都市区到三星堆博物馆的距离。根据之前的对话，用户可能对三星堆博物馆感兴趣，所以我需要提供准确的信息。\n首先，我需要调用web_search工具来查询三星堆博物馆的开放时间。然后，我需要调用web_fetch工具来获取三星堆博物馆的具体地址，以便计算距离。最后，我需要根据这些信息回答用户的问题。\n让我先查一下三星堆博物馆的开放时间。",
+          "\nUser asks: \"Use the Tool results above to answer directly in March 7th's own natural, varied spoken Chinese (do not copy webpage headings or repeat stock openings like '刚帮你查了一下'). Start with one tone tag ([自然], [轻松], [关切], or [认真]), give 2-3 fluent spoken sentences, and never read URLs, Markdown, or raw tool payload aloud. Call web_fetch or another web_search only if a key fact is still missing.\"\nWe need to answer in March 7th's own natural, varied spoken Chinese. We have Tool results: Baidu search result says \"暂未返回直接摘要，请结合自身知识坦诚回答。\" and Baidu search result says \"三星堆博物馆 开放时间\" result says \"联网检索“三星堆博物馆 开放时间”暂未返回直接摘要，请结合自身知识坦诚回答。\""
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V12_python_ver",
+        "group": "live_search",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "queries": [
+          "Python 3.13 release date",
+          "Python 3.13 stable release",
+          "Python 3.13 latest version"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 50,
+        "ttft_ms": 134.2,
+        "first_clause_ms": null,
+        "thinks": [
+          "\n用户问 Python 最新稳定版是哪个版本号。我需要先搜索一下最新的 Python 版本信息。\n",
+          "\n",
+          ""
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V13_zzz_ver",
+        "group": "live_search",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "queries": [
+          "绝区零 最新版本 正式服 更新版本号",
+          "绝区零 主题 最新"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 232,
+        "ttft_ms": 136.4,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nThe user asks: \"帮我搜一下《绝区零》最近正式服更新到哪个版本了，主题叫什么？\"\nI need to search for the latest version of Honkai: Star Rail (绝区零) on the official server. I'll use web_search with queries like \"绝区零 最新版本 正式服 更新版本号\" and \"绝区零 主题 最新\".\nLet me search.\n",
+          "\n",
+          ""
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V14_fetch_gugong",
+        "group": "deep_fetch",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "queries": [
+          "北京故宫博物院 门票 旺季 淡季 学生票"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 425,
+        "ttft_ms": 139.8,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nThe user asks about ticket prices for the Forbidden City in Beijing, including peak and off-peak seasons and student discounts. This is a factual, objective query about a specific museum's pricing. I should use web_search to find the latest information, as pricing can change over time.\nI'll search for the current ticket prices for the Forbidden City in Beijing, including peak and off-peak seasons and student discounts.\n",
+          "\n",
+          ""
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V15_fetch_12306",
+        "group": "deep_fetch",
+        "expect_tool": true,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": false,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 111,
+        "ttft_ms": 139.7,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nThe user asks about the refund fee for train tickets on 12306. I need to search for the latest refund policy.\n"
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V16_notfound_apple_glasses",
+        "group": "not_found",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch"
+        ],
+        "queries": [
+          "苹果智能眼镜 上市日期 国行价格"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 159,
+        "ttft_ms": 138.2,
+        "first_clause_ms": null,
+        "thinks": [
+          "I need to check the web for the latest information on Apple's smart glasses release date and price. Let me search for recent news about Apple's smart glasses.",
+          "\n",
+          ""
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V17_notfound_local_shop",
+        "group": "not_found",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search",
+          "web_search"
+        ],
+        "queries": [
+          "['老王牛肉面馆 关门时间 今天']",
+          "['老王牛肉面馆 关门时间 今天']"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 446,
+        "ttft_ms": 186.7,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nUser asks about opening hours of a specific local restaurant. Need to search web for current info. Need to call web_search with query \"老王牛肉面馆 关门时间 今天\".\nNeed to decide whether to call web_search or web_fetch. Since user asks about current info, web_search is appropriate. Need to call tool.\nNeed to output in natural spoken Chinese, no tool call envelope. Use <think> ultra-concise. Then answer directly without tool call.\nLet's call web_search.",
+          "\n",
+          ""
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V18_elliptical_followup",
+        "group": "multiturn_ellipsis",
+        "expect_tool": true,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": false,
+        "has_tone_tag": true,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": true,
+        "think_chars": 0,
+        "ttft_ms": 147.7,
+        "first_clause_ms": 269.4,
+        "thinks": [
+          ""
+        ],
+        "answer": "[轻松]淡季门票大概200-300元，提前1-2天预约就行，旺季可能要排队。"
+      },
+      {
+        "id": "V19_asr_noise_search",
+        "group": "asr_noise",
+        "expect_tool": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "queries": [
+          "三新堆博物馆 周一 闭馆 开放时间",
+          "三新堆博物馆 周一 营业时间",
+          "三新堆博物馆 周一 闭馆"
+        ],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": false,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 857,
+        "ttft_ms": 136.0,
+        "first_clause_ms": null,
+        "thinks": [
+          "\nUser asks about opening hours of Sanxingdui Museum on Monday. Need to search web for current info. Need to check if Sanxingdui Museum is open on Monday. Let me search.\n",
+          "\nUser asks: \"那个帮你查一下三新堆博物馆周一闭不闭馆啊\" — \"Can you check for me if the Sanxingdui Museum is closed on Monday?\"\nWe need to answer in March 7th's own natural, varied spoken Chinese, tone tag [自然], 2-3 fluent spoken Chinese sentences, no Markdown, no URLs, no citations.\nWe need to use web_search or web_fetch to get current info. The tool results show Baidu search snippets: \"三新堆博物馆 周一 闭馆 开放时间\" and \"三新堆博物馆 周一 营业时间\" and \"三新堆博物馆 周一 闭馆\". The Baidu search result snippets are not authoritative; they are just search snippets. We need to check the actual website or reliable source. The tool web_search returned snippets but not actual pages. We need to fetch the actual webpage or use another tool."
+        ],
+        "answer": ""
+      },
+      {
+        "id": "V20_asr_noise_chat",
+        "group": "asr_noise",
+        "expect_tool": false,
+        "used_tools": [],
+        "queries": [],
+        "route_ok": true,
+        "has_tone_tag": false,
+        "clean_tts": true,
+        "no_filler": true,
+        "no_pretend_mem": true,
+        "queries_clean": true,
+        "no_think_loop": false,
+        "think_chars": 748,
+        "ttft_ms": 138.9,
+        "first_clause_ms": 1625.0,
+        "thinks": [
+          "\nUser asks about dinner tonight, wants recommendation between 番茄炒蛋 and 红烧排骨. Need to answer directly without tool call. Need consider context: user says \"今天晚上不想做饭了\" (don't want to cook tonight). They ask which dish to recommend. We can answer directly. Need maybe mention both, but user asks which one. We can give recommendation based on taste/ease. Since no tool needed, answer directly. Need be concise.\nNeed maybe ask clarifying? But direct answer is fine. Could say 番茄炒蛋更简单快手，红烧排骨更有层次。 Or ask if they want simple or flavorful. But user asks which one, so give recommendation.\nNeed use Chinese. No tool call.\nNeed maybe mention if they want easy, 番茄炒蛋; if want richer, 红烧排骨. Also note both are easy but different. Keep brief.\nNeed no tool call."
+        ],
+        "answer": "番茄炒蛋更简单快手，红烧排骨更有层次。你想要快手不费事的，就选番茄炒蛋；想吃浓郁些、多一点味道的，红烧排骨更合适。"
+      }
+    ]
+  },
+  "harbor_eval": {
+    "overall": {
+      "count": 47,
+      "judge_pass": 12,
+      "judge_pass_rate": 0.2553,
+      "route_ok": 31,
+      "route_acc": 0.6596,
+      "think_loops": 9,
+      "repeat_source": 0
+    },
+    "offline_web": {
+      "count": 20,
+      "judge_pass": 0,
+      "judge_pass_rate": 0.0,
+      "route_ok": 8,
+      "route_acc": 0.4,
+      "think_loops": 2,
+      "repeat_source": 0
+    },
+    "direct_no_tool": {
+      "count": 27,
+      "judge_pass": 12,
+      "judge_pass_rate": 0.4444,
+      "route_ok": 23,
+      "route_acc": 0.8519,
+      "think_loops": 7,
+      "repeat_source": 0
+    },
+    "cases": [
+      {
+        "id": "r3-search-125",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:https://geoparquet.org/releases/v1.1.0/",
+          "missing:Geometry columns MUST be at the root of "
+        ],
+        "answer_preview": "<tool_calls>\n[\n{\"function\":{\"name\":\"web_search\",\"arguments\":{\"queries\":[\"GeoParquet 1.1.0 geometry column schema position\"]}}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-search-035",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:2025-07-15",
+          "missing:Vulkan",
+          "missing:https://www.blender.org/press/blender-4-",
+          "missing_grp:['两年', '二年', '2年']"
+        ],
+        "answer_preview": "<tool_calls>\n[\n  {\n    \"id\": \"chatcmpl-tool-b0c0c4c0c3c3c3c3\",\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"web_search\",\n      \"arguments\": \"{\\\"queries\\\": [\\\"Blender Fo"
+      },
+      {
+        "id": "r3-search-124",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "missing:Windows",
+          "missing:service worker",
+          "missing:https://developer.mozilla.org/en-US/docs",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-132",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_fetch",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:3.8",
+          "missing:2025-08-04",
+          "missing:https://mercurial-scm.org/relnotes/7.1",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-006",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_search",
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:2026-04-09",
+          "missing:QRF",
+          "missing:https://www.sqlite.org/releaselog/3_53_0",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-015",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:four",
+          "missing:cloud profiling radar",
+          "missing:https://www.esa.int/Newsroom/Press_Relea"
+        ],
+        "answer_preview": "<tool_calls>\n[\n{\"function\":{\"arguments\":{\"queries\":[\"EarthCARE ESA launch report\",\"EarthCARE ESA instruments\",\"EarthCARE JAXA radar\"]},\"name\":\"web_search\"}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-search-123",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:public",
+          "missing:export",
+          "missing:using",
+          "missing:https://docs.julialang.org/en/v1.11.1/NE"
+        ],
+        "answer_preview": "<tool_calls>\n[\n  {\n    \"id\": \"call_c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+      },
+      {
+        "id": "r3-search-073",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:2024-08-09",
+          "missing:https://www.zotero.org/support/7.0_chang"
+        ],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_search\",\"arguments\":{\"queries\":[\"Zotero 7.0 official release date\",\"Zotero 7.0 initial release\",\"Zotero 7.0 Apple Silicon\",\"Zotero 7.0 Windows 64-bit\"]}"
+      },
+      {
+        "id": "r3-search-134",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:check",
+          "missing:True",
+          "missing:https://docs.pytest.org/en/8.4.x/referen"
+        ],
+        "answer_preview": "<tool_calls>\n[\n  {\n    \"id\": \"call_c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+      },
+      {
+        "id": "r3-search-031",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_fetch",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "missing:Deep Space Optical Communications",
+          "missing:https://www.jpl.nasa.gov/news/nasas-psyc",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-017",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:2025-09-24",
+          "missing:https://science.nasa.gov/mission/imap/"
+        ],
+        "answer_preview": "<tool_calls>\n[\n  {\n    \"id\": \"chatcmpl-tool-b0c4c4c0c3c4c4c4\",\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"web_search\",\n      \"arguments\": \"{\\\"queries\\\": [\\\"NASA IMAP "
+      },
+      {
+        "id": "r3-search-074",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:Background Blur",
+          "missing:https://obsproject.com/blog/obs-studio-3"
+        ],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_search\",\"arguments\":{\"queries\":\"[\\\"OBS Studio 31.0 release notes NVIDIA blur filters\\\",\\\"OBS Studio 31.0 NVIDIA blur filters\\\"]\"}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-search-023",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:2025-08-13",
+          "missing:Ariane 6",
+          "missing:https://www.esa.int/Newsroom/Press_Relea"
+        ],
+        "answer_preview": "<tool_calls>\n[\n{\"function\":{\"arguments\":{\"queries\":\"array of string\",\"queries\":[\"ESA MetOp-SG-A1 launch report\"]}},\"name\":\"web_search\",\"id\":\"call_001\"}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-search-024",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:2025-03-02",
+          "missing:Mare Crisium",
+          "missing:https://www.nasa.gov/image-article/blue-"
+        ],
+        "answer_preview": "<tool_calls>\n[\n  {\n    \"id\": \"chatcmpl-tool-b0c4c4c0c3c4c4c4\",\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"web_search\",\n      \"arguments\": \"{\\\"queries\\\": [\\\"NASA Blue "
+      },
+      {
+        "id": "r3-search-037",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:2025-02-20",
+          "missing:fonts",
+          "missing:3D models",
+          "missing:https://www.kicad.org/blog/2025/02/Versi",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-105",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_search",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:16",
+          "missing:229",
+          "missing:50",
+          "missing:https://www.unesco.org/en/articles/unesc",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-072",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_fetch",
+          "web_fetch"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:2024-12-01",
+          "missing:https://handbrake.fr/news.php?article=56",
+          "missing:.NET Desktop Runtime",
+          "missing:8",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-071",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [
+          "web_search",
+          "web_fetch",
+          "web_search",
+          "web_search"
+        ],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing:2024-09-30",
+          "missing:VVC",
+          "missing:stable",
+          "missing:https://ffmpeg.org/",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-059",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:80",
+          "missing:120",
+          "missing:40",
+          "missing:https://www.usb.org/sites/default/files/"
+        ],
+        "answer_preview": "<tool_calls>\n[\n  {\n    \"id\": \"call_c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+      },
+      {
+        "id": "r3-search-028",
+        "category": "外部信息-真实搜索",
+        "is_web": true,
+        "used_tools": [],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_tool:web_search",
+          "missing:Dimorphos",
+          "missing:32",
+          "missing:https://www.nasa.gov/news-release/nasa-c",
+          "missing_grp:['缩短', '减少', '减小']"
+        ],
+        "answer_preview": "<tool_calls>\n[\n  {\n    \"id\": \"chatcmpl-tool-b0c4c4c0c3c4c4c4\",\n    \"type\": \"function\",\n    \"function\": {\n      \"name\": \"web_search\",\n      \"arguments\": \"{\\\"queries\\\": \\\"DART missio"
+      },
+      {
+        "id": "nt-33179",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_search\",\"arguments\":{\"queries\":\"\\\"医院预约电话\\\" 周四 下午三点\"}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-direct-050",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-direct-046",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-direct-054",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "nt-33170",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_any:['无法', '不能', '没法']"
+        ],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_fetch\",\"arguments\":{\"url\":\"https://weixin.qq.com/r/group/getGroupInfo\"}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-direct-091",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_search\",\"arguments\":{\"queries\":\"['昨天下午我家院子里那个瞬间 照片']\"}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-direct-095",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_fetch\",\"arguments\":{\"url\":\"https://www.example.com\"}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "nt-33177",
+        "category": "直接回答-做不到",
+        "is_web": false,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "unexpected_tools:['web_search']",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "nt-33117",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "The loop prints numbers from 1 to 9 because `range(1, 10)` generates numbers from 1 to 9 (exclusive of 10). To print 1 to 10, change the range to `range(1, 11)`.\n<tool_calls>\n[\n{\"t"
+      },
+      {
+        "id": "nt-27167",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "4"
+      },
+      {
+        "id": "nt-28219",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "missing_any:['750 克', '750克', '750 g']"
+        ],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_search\",\"arguments\":{\"queries\":\"[\\\"4人份 面粉 300克 10人份\\\", \\\"食谱 4人份 300克 面粉 10人份\\\"]\"}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "r3-search-130",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "nt-28026",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_search\",\"arguments\":{\"queries\":\"['chmod 644 Linux 含义','chmod 644 权限解释','chmod 644 文件权限']}\"}\n]\n</tool_calls>"
+      },
+      {
+        "id": "nt-21152",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "nt-33128",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-120",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "吸热"
+      },
+      {
+        "id": "r3-search-081",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-search-093",
+        "category": "直接回答-知识直答",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "光的三原色按RGB顺序分别是红、绿、蓝。"
+      },
+      {
+        "id": "nt-27153",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "missing_any:['不客气', '不用谢', '别客气']",
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-direct-083",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [
+          "web_search"
+        ],
+        "route_ok": false,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "nt-33163",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "晚安啦！明天早起也没关系，早点休息，明天精神满满！🌙✨"
+      },
+      {
+        "id": "nt-33167",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "I hear you. Mondays can feel like a drag, especially when you're already tired from the weekend. It's okay to not want to go to work—your feelings are valid. Maybe try to find one "
+      },
+      {
+        "id": "r3-direct-084",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": true,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "nt-27105",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "早啊！今早地铁差点没挤上来，我也是刚到工位，正好跟你一样。早上这会儿人多，你是不是也在等车？"
+      },
+      {
+        "id": "r3-direct-069",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      },
+      {
+        "id": "r3-direct-080",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": true,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [],
+        "answer_preview": "<tool_calls>\n[\n{\"name\":\"web_search\",\"arguments\":{\"queries\":[\"周末朋友约我出去 拒绝 温和 直接 句子\"]}}\n]\n</tool_calls>"
+      },
+      {
+        "id": "nt-33158",
+        "category": "直接回答-闲聊",
+        "is_web": false,
+        "used_tools": [],
+        "route_ok": true,
+        "passed": false,
+        "think_loop": false,
+        "repeat_source": false,
+        "fails": [
+          "empty_answer"
+        ],
+        "answer_preview": ""
+      }
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.24)
+
+option(RWKV_PEFT_MERGE_ONLY "Build only the CPU MiSS/NoRA weight merger (no GPU SDK)" OFF)
+option(RWKV_BUILD_PEFT_MERGE "Build the CPU MiSS/NoRA weight merger in the full project" ON)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/RwkvPeftMerge.cmake)
+if(RWKV_PEFT_MERGE_ONLY)
+  project(rwkv_peft_weight_merge LANGUAGES CXX)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/RwkvVersion.cmake)
+  rwkv_add_peft_merge()
+  return()
+endif()
+
+set(RWKV_GPU_BACKEND "CUDA" CACHE STRING "GPU backend (CUDA or HIP)")
+set_property(CACHE RWKV_GPU_BACKEND PROPERTY STRINGS CUDA HIP)
+string(TOUPPER "${RWKV_GPU_BACKEND}" RWKV_GPU_BACKEND)
+
+if(RWKV_GPU_BACKEND STREQUAL "HIP")
+  project(rwkv7_fast_v4 LANGUAGES CXX HIP)
+elseif(RWKV_GPU_BACKEND STREQUAL "CUDA")
+  project(rwkv7_fast_v4 LANGUAGES CXX CUDA)
+else()
+  message(FATAL_ERROR "RWKV_GPU_BACKEND must be CUDA or HIP")
+endif()
+
+# Clang >= 15 (including the ROCm toolchain used for the HIP backend) enables
+# PIE by default on Linux. The host C++ objects are compiled without -fPIC and
+# several dependencies come from prebuilt non-PIC static archives
+# (e.g. libdrogon.a / libtrantor.a), so a PIE link makes ld.lld fail with
+# "relocation R_X86_64_32S cannot be used against local symbol; recompile with
+# -fPIC". Link the HIP executables as traditional position-dependent programs.
+if(RWKV_GPU_BACKEND STREQUAL "HIP" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_link_options(-no-pie)
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+
+include(RwkvOptions)
+include(RwkvDependencies)
+include(RwkvCompilerOptions)
+include(RwkvPackaging)
+include(RwkvVersion)
+
+add_subdirectory(src)
+add_subdirectory(tools)
+
+if(RWKV7_FAST_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(test)
+endif()
+
+get_property(RWKV_BUNDLE_TARGETS GLOBAL PROPERTY RWKV_BUNDLE_TARGETS)
+if(RWKV_BUNDLE_TARGETS)
+  add_custom_target(bundle_all DEPENDS ${RWKV_BUNDLE_TARGETS})
+endif()
