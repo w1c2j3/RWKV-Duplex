@@ -6,8 +6,8 @@
 set -euo pipefail
 
 BASE="${MI250_BASE:-/home/chase/rwkv-speechchat-mi250}"
-HIP_BIN="${HIP_BIN:-$BASE/rwkv-lightning-mi250/build-hip/rwkv_lighting_cuda}"
-VOCAB="${VOCAB_PATH:-$BASE/rwkv-lightning-mi250/assets/rwkv_vocab_v20230424.txt}"
+HIP_BIN="${HIP_BIN:-$BASE/rwkv-lightning-v1.8.20/build-hip/rwkv_lighting_cuda}"
+VOCAB="${VOCAB_PATH:-$BASE/rwkv-lightning-v1.8.20/assets/rwkv_vocab_v20230424.txt}"
 if [ ! -f "$VOCAB" ] && [ -f "$BASE/app/src/rwkv/rwkv_vocab_v20230424.txt" ]; then
   VOCAB="$BASE/app/src/rwkv/rwkv_vocab_v20230424.txt"
 fi

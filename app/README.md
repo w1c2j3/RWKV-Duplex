@@ -21,7 +21,7 @@
    │
    ▼
 [2] RWKV-7 2.9B v3 无损 BF16 原生 HIP 推理引擎 (GCD 0 · 端口 18430)
-    - 引擎：rwkv-lightning-mi250 (commit 40b29e9, gfx90a HIP, --wkv32 --cmix-sparse no-fc)
+    - 原始评测引擎：rwkv_lightning_cuda 1.8.17 (commit 40b29e9, gfx90a HIP, --wkv32 --cmix-sparse no-fc)
     - 显存：5.48 GiB 模型权重 + 8.0 GiB HBM2e 前缀缓存 (398 槽位, RAM=0)
     - 协议：py_duplex/dsh_voice_protocol.py (DSH `<think>...</think>` + 原生 JSON `<tool_call>`)
     - 逐 token SSE 流式：py_duplex/lightning_duplex_engine.py (`_stream_remote_dsh_step`)
@@ -146,12 +146,17 @@ tar -xzf rwkv7-2p9b-zh-v3-mi250-release.tar.gz -C "$MI250_BASE/app" --strip-comp
 ln -sfn "$MI250_BASE/app/adapters" "$MI250_BASE/adapters"
 ln -sfn "$MI250_BASE/app/dataset_v3" "$MI250_BASE/evals"
 
-# 2. 编译原生 AMD MI250 (gfx90a) HIP 推理引擎 (约 25 秒)
-#    源码分支：rwkv-lightning-mi250-pr @ commit 40b29e9 (perf/hip-mi250-cdna2-full-opt)
-cmake -S "$MI250_BASE/rwkv-lightning-mi250" -B "$MI250_BASE/rwkv-lightning-mi250/build-hip" \
+# 2. 编译原生 AMD MI250 (gfx90a) HIP 推理引擎（v1.8.20）
+if [ -f "$MI250_BASE/.gitmodules" ]; then
+  git -C "$MI250_BASE" submodule update --init --recursive rwkv-lightning-v1.8.20
+elif [ ! -d "$MI250_BASE/rwkv-lightning-v1.8.20" ]; then
+  git clone --branch v1.8.20 --depth 1 https://github.com/Alic-Li/rwkv_lightning_cuda.git \
+    "$MI250_BASE/rwkv-lightning-v1.8.20"
+fi
+cmake -S "$MI250_BASE/rwkv-lightning-v1.8.20" -B "$MI250_BASE/rwkv-lightning-v1.8.20/build-hip" \
   -DRWKV_GPU_BACKEND=HIP -DCMAKE_HIP_ARCHITECTURES=gfx90a -DCMAKE_PREFIX_PATH=/opt/rocm \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build "$MI250_BASE/rwkv-lightning-mi250/build-hip" -j16 \
+cmake --build "$MI250_BASE/rwkv-lightning-v1.8.20/build-hip" -j16 \
   --target rwkv_lighting_cuda rwkv_peft_weight_merge
 
 # 3. 安装 ROCm 6.4 PyTorch + 语音全栈（推荐 standalone uv，无需 sudo）
