@@ -1,90 +1,76 @@
-# RWKV-SpeechChat
+# RWKV-Duplex (v3 2.9B Full-Duplex Voice Chat)
 
-- [中文说明](README_CN.md)
-- [English](README.md)
+端到端实时全双工中文语音对话系统（支持 **NVIDIA CUDA** 与 **AMD MI250 ROCm/HIP**），基于：
 
-RWKV-SpeechChat is a real-time dialogue script based on a frozen 3B RWKV model with trained adapters and initial states. The corresponding training framework is available here: https://github.com/AGENDD/RWKV-ASR, providing more detailed descriptions. Various trained weights can be applied to perform a range of audio tasks, including automatic speech recognition (ASR), speech translation, speech question answering (QA), and more.
+- **LLM Thinker**: `RWKV-7 2.9B DSH-ZH v3`（BF16 合并权重，支持 `<think>` 思考与原生联网工具调用），通过 [`rwkv-lightning-v1.8.20`](https://github.com/Alic-Li/rwkv_lightning_cuda) 原生推理服务运行
+- **Audio Ear**: `SenseVoice 12.5Hz` 流式语音理解前端（长句分段保尾、情绪感知）
+- **Expressive TTS**: `Qwen3-TTS-12Hz-1.7B-Base`（三月七零样本音色克隆，`PlaybackFIFO` 精确分句播放确认与即时打断）
+- **WebSocket UI**: FastAPI 实时全双工语音网页（会话隔离、重置确认、播放确认回滚）
 
-## Features
+---
 
-- **Multi Audio Task Support**: Supports multiple audio tasks, including automatic speech recognition (ASR), speech translation, speech question answering (QA), and more coming soon.
-- **Local Deployment**: Can be run on a PC with a GPU that has at least 6GB of video memory.
-- **Real-time Conversation**: Supports real-time conversation with the model, similar to GPT-4.
-
-## Demonstration
-
-```/veidos``` are some video demonstartions of speech QA task in English and Chinese.
-
-<video width="320" height="240" src = "videos/video1.mp4" controls>
-  Your browser does not support the video tag.
-</video>
-<video width="320" height="240" src = "videos/video2.mp4" controls>
-  Your browser does not support the video tag.
-</video>
-<video width="320" height="240" src = "videos/video3.mp4" controls>
-  Your browser does not support the video tag.
-</video>
-
-
-https://github.com/user-attachments/assets/57bd4394-d6f9-4ff7-bb30-43949fbe2ec8
-
-
-
-https://github.com/user-attachments/assets/1c103597-ca5f-48b1-a898-912596a01ab5
-
-
-
-https://github.com/user-attachments/assets/10555e60-b0a3-4ac7-97b1-fbca7143dc3c
-
-
-
-
-## Installation
-
-1. Clone the repository:
-    ```bash
-    git clone https://github.com/AGENDD/RWKV-SpeechChat.git
-    cd RWKV-SpeechChat
-    ```
-
-2. Download RWKV model weights:
-
-    Download the RWKV model weights from:
-    https://huggingface.co/BlinkDL/rwkv-6-world/tree/main
-    
-    This project currently supports "RWKV-x060-World-3B-v2.1-20240417-ctx4096.pth" only. Place the weights in the `model` directory.
-
-3. Download trained weights:
-
-    Download the trained weights corresponding to audio tasks:
-
-    - ASR: https://huggingface.co/JerryAGENDD/RWKV-ASR/tree/main/ASR
-    - ST: https://huggingface.co/JerryAGENDD/RWKV-ASR/tree/main/ST
-    - SpeechQA: https://huggingface.co/JerryAGENDD/RWKV-ASR/tree/main/SpeechQA
-
-    Place the weights in the `model` directory.
-
-## Usage
-
-### Command-line Arguments
-
-- `--multiturns`: Enable multi-turn conversation mode (remove this to disable multi-turn conversation).
-- `--rwkv_path`: Path to RWKV model weights (default is `model/RWKV-x060-World-3B-v2.1-20240417-ctx4096.pth`).
-- `--weights_path`: Path to trained weights (default is `model/rwkv-adapter-speechQA-VoiceAssistant-final.pth`).
-
-### Running the Script
-
-You can run the script with the following command:
+## 1. 下载代码与子模块
 
 ```bash
-python main.py --multiturns --rwkv_path path/to/your/model/weights.pth --weights_path path/to/your/trained/weights.pth
+git clone --recurse-submodules git@github.com:w1c2j3/RWKV-Duplex.git
+cd RWKV-Duplex
 ```
 
-Or use the default parameters:
+## 2. 下载权重（HuggingFace 私有仓库）
+
+全部 3 套生产权重与音色参考音频均托管在 `RWKV-Agent-Lab/RWKV-Duplex`：
 
 ```bash
-python main.py
+huggingface-cli login
+huggingface-cli download RWKV-Agent-Lab/RWKV-Duplex --local-dir models
 ```
 
-Note that multi-turn conversation currently only supports speech QA. When seeing "Inference start", press "space" to start and stop recording.  
+下载完成后 `models/` 目录结构：
+- `models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth` (5.5 GB)
+- `models/sensevoice_enc_12p5hz/` (450 MB)
+- `models/Qwen3-TTS-12Hz-1.7B-Base/` (4.3 GB)
+- `models/datasets/cn_ref_candidates/march7th/` (三月七音色参考音频)
 
+## 3. 一键启动与停止
+
+### 启动 Lightning 推理后端（默认端口 `18430`，GPU `0`）
+```bash
+./start_llm.sh models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth 18430 0
+```
+
+### 启动全双工语音 Web 服务（默认端口 `18765`，GPU `1`）
+```bash
+./start_web_voice.sh 18430 18765 1
+```
+
+打开浏览器访问 `http://127.0.0.1:18765` 即可开始实时语音对话。
+
+### 停止所有服务
+```bash
+./stop_all.sh
+```
+
+## 4. 运行自检测试
+
+```bash
+python3 tests/test_v3_duplex.py
+```
+
+---
+
+## 仓库结构
+
+```text
+RWKV-Duplex/
+├── py_duplex/                     # 全双工语音对话核心（引擎、SenseVoice、TTS、工具调用、词表）
+├── scripts/
+│   ├── live_pytorch_lightning_demo.py  # FastAPI WebSocket 实时语音网页服务
+│   ├── deploy_mi250_fullstack.sh       # Lightning 后端启动脚本
+│   ├── start_mi250_voice_demo.sh       # 语音服务启动脚本
+│   └── stop_mi250_fullstack.sh         # 停止脚本
+├── src/rwkv/rwkv_vocab_v20230424.txt   # RWKV World 官方词表
+├── rwkv-lightning-v1.8.20/             # Lightning 推理后端子模块（CUDA / HIP）
+├── tests/test_v3_duplex.py             # v3 生产回归测试
+├── start_llm.sh / start_web_voice.sh / stop_all.sh
+└── README.md
+```

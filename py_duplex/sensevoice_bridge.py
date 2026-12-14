@@ -18,8 +18,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from train_py.models.sensevoice_encoder import _NativeSafetensorsSenseVoiceGPU, _load_minimal_safetensors
-from train_py.run_local_hybrid_thinker import RWKVWorldTrieTokenizer
+from py_duplex.sensevoice_encoder import _NativeSafetensorsSenseVoiceGPU, _load_minimal_safetensors
+from py_duplex.tokenizer import RWKVWorldTrieTokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
 

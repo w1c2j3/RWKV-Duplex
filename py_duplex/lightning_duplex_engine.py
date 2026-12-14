@@ -42,7 +42,7 @@ os.environ.setdefault("TORCH_EXTENSIONS_DIR", "/tmp/rwkv_lt_ext")
 os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/zt_t")
 os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
 
-from train_py.run_local_hybrid_thinker import RWKVWorldTrieTokenizer
+from py_duplex.tokenizer import RWKVWorldTrieTokenizer
 
 from py_duplex.async_search import AsyncSearchManager, SearchIntent, detect_search_intent
 from py_duplex.dsh_live_tools import DshLiveToolExecutor
