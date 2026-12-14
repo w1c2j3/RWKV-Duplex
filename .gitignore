@@ -1,13 +1,36 @@
-.env
-.venv*/
+# Build artifacts
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.ptx
+*.cubin
+
+# Python caches
 __pycache__/
 *.pyc
-models/
-app/models/
+*.pyo
+
+# Model weights & compiled inference engines
+/models/
 *.pth
 *.safetensors
 *.onnx
+*.engine
+*.plan
+
+# Editor / tool caches
+.cache/
+.vscode/
+.venv/
+.venv-export/
+dist/
+vault_poc_v2.zip
+third_party/seed-vc/
+third_party/rwkv_lightning/
+pure_rwkv_v2/data_raw/
 *.tar.gz
-build*/
-states/
-logs/
+*.tgz
+*.wav
+*.npz

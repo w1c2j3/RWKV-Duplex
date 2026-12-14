@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export MI250_BASE="/tmp/rwkv-speechchat-mi250"
-[ -f "/tmp/rwkv-speechchat-mi250/.env" ] && source "/tmp/rwkv-speechchat-mi250/.env"
-export APP_DIR="$MI250_BASE/app"
-exec "$MI250_BASE/app/scripts/run_real_verification.sh" "${1:-18430}" "${2:-1}"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export MI250_BASE="${MI250_BASE:-$ROOT}"
+[ -f "$MI250_BASE/.env" ] && source "$MI250_BASE/.env"
+export APP_DIR="$ROOT"
+exec "$ROOT/scripts/run_real_verification.sh" "${1:-18430}" "${2:-1}"

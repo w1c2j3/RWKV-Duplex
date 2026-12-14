@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export MI250_BASE="/tmp/rwkv-speechchat-mi250"
-exec "$MI250_BASE/app/scripts/stop_mi250_fullstack.sh" "${1:-18430}" "${2:-18765}"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export MI250_BASE="${MI250_BASE:-$ROOT}"
+exec "$ROOT/scripts/stop_mi250_fullstack.sh" "${1:-18430}" "${2:-18765}"
