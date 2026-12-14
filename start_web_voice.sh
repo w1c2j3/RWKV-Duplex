@@ -18,5 +18,5 @@ fi
 select_gpu "$web_gpu"
 export QWEN3_TTS_MODEL_DIR="$ROOT/model_weights/tts/Qwen3-TTS-12Hz-1.7B-Base"
 echo $$ > "logs/web-$WEB_PORT.pid"
-exec "$PYTHON" scripts/live_pytorch_lightning_demo.py --host 127.0.0.1 --port "$WEB_PORT" \
+exec "$PYTHON" scripts/live_pytorch_lightning_demo.py --host "${WEB_HOST:-127.0.0.1}" --port "$WEB_PORT" \
     --rwkv-base-url "http://127.0.0.1:$LLM_PORT/v1"

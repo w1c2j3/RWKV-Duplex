@@ -291,6 +291,19 @@ def render_dsh_prompt(
     return out
 
 
+# Some Lightning streams include the next role without its final colon.
+_VOICE_BOUNDARY = re.compile(
+    r"(?:^|\n|(?<=[。！？!?….]))[ \t\r]*(?:user|assistant|system)[ \t]*(?:[:：]|(?=\r?\n|\Z))"
+    r"|<\|(?:user|assistant|system|endoftext)\|>|<EOD>|✿", re.I
+)
+
+
+def voice_reply_body(text: str) -> str:
+    """Cut protocol markers without removing words like 'User Experience'."""
+    match = _VOICE_BOUNDARY.search(text)
+    return text[:match.start()] if match else text
+
+
 def parse_dsh_output(
     raw: str,
     *,

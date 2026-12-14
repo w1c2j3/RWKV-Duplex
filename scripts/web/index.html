@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090b12">
+  <title>RWKV Duplex · 实时语音</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/assets/style.css">
+  <script defer src="/assets/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="M4 16v5m7-12v18m7-23v28m7-21v14m7-10v6"/></svg>RWKV <span>Duplex</span><small>V3</small></div>
+  <div class="connection"><i></i><span id="connection">未连接</span></div>
+</header>
+<main>
+  <section class="studio">
+    <div class="top"><span class="model"><svg data-icon="chip"></svg>RWKV-7 · 2.9B</span><time id="timer">00:00</time></div>
+    <div class="stage">
+      <canvas aria-hidden="true"></canvas>
+      <h1 id="status" role="status">准备好聊聊了吗？</h1>
+      <p id="hint">开启麦克风，随时可以插话打断</p>
+    </div>
+    <div class="controls">
+      <button id="mute" class="round" title="关闭麦克风" aria-label="关闭麦克风" disabled><svg data-icon="mic"></svg></button>
+      <button id="start"><svg data-icon="mic"></svg>开始对话</button>
+      <button id="stop" hidden><svg data-icon="phone"></svg>结束对话</button>
+      <button id="sound" class="round" title="关闭扬声器" aria-label="关闭扬声器"><svg data-icon="volume"></svg></button>
+    </div>
+    <div class="meters">
+      <span><svg data-icon="mic"></svg><span id="input">麦克风</span><span id="meter" aria-hidden="true"></span></span>
+      <button id="interrupt" disabled><svg data-icon="pause"></svg>打断回复</button>
+    </div>
+  </section>
+  <section class="record">
+    <div class="top">
+      <h2><svg data-icon="chat"></svg>对话记录</h2>
+      <button id="save" title="导出文本" aria-label="导出文本" disabled><svg data-icon="save"></svg></button>
+      <button id="reset" title="清空对话和记忆" aria-label="清空对话和记忆" disabled><svg data-icon="trash"></svg></button>
+    </div>
+    <div id="log" tabindex="0" aria-label="对话记录">
+      <div id="empty"><div class="art"><svg data-icon="chat"></svg><svg data-icon="dots"></svg></div>
+        <strong>还没有对话</strong><p>你说的话和 AI 的回复会实时显示在这里</p>
+      </div>
+      <div id="messages" role="log"></div>
+    </div>
+    <button id="latest" hidden>↓ 最新消息</button>
+    <div class="foot"><i></i><span id="asr">实时转录待机</span><span id="latency" title="服务端每帧音频处理耗时">帧耗时　— ms</span></div>
+  </section>
+</main>
+<footer><span>SenseVoice &nbsp; / &nbsp; RWKV-7 &nbsp; / &nbsp; Qwen3-TTS</span><span>全双工语音对话</span></footer>
+<dialog><h2>清空本次对话？</h2><p>对话记录和模型记忆将一并清除，无法恢复。</p>
+  <form method="dialog"><button>取消</button><button value="clear">确认清空</button></form>
+</dialog>
+</body></html>

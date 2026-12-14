@@ -70,9 +70,17 @@ TRANSFER=scp ./scripts/fetch_weights.sh
 BACKEND=hip ./start_web_voice.sh 18430 18765 1
 ```
 
-两种启动方式选其一。等待网页服务就绪，打开 http://127.0.0.1:18765 并允许麦克风。远程部署可用 `ssh -N -L 18765:127.0.0.1:18765 USER@HOST` 转发到本地浏览器。服务只监听回环地址。默认允许模型调用联网工具，纯本地运行可设置 `NO_SEARCH=1`。外部搜索凭据由环境变量提供，无需复制原服务器 .env。
+两种启动方式选其一。等待网页服务就绪，打开 http://127.0.0.1:18765 并允许麦克风。远程部署可用 `ssh -N -L 18765:127.0.0.1:18765 USER@HOST` 转发到本地浏览器。服务默认只监听回环地址。默认允许模型调用联网工具，纯本地运行可设置 `NO_SEARCH=1`。外部搜索凭据由环境变量提供，无需复制原服务器 .env。
+
+远程电脑直接打开 `http://服务器IP:18765` 时，浏览器会限制麦克风。可使用上面的 SSH 转发，或按 `.env.example` 配置 `WEB_HOST`、`WEB_TLS_PORT`、`WEB_TLS_CERT` 和 `WEB_TLS_KEY` 后重启。证书需包含访问所用的 IP 或域名，并受客户端信任。启用 TLS 后，远程访问 `https://服务器IP:18766`，本机 HTTP 仍在 `127.0.0.1:18765`。两者共用一个语音会话名额。服务没有登录验证，仅在可信网络开放。
 
 单独启动语言模型可运行 `./start_llm.sh`，日志位于 logs/llm-18430.log。默认并发批量为 1，前缀缓存 1 GiB。原服务器的配置为 `BATCH_SIZE=16 PREFIX_CACHE=vram:8G,ram:0G`。执行 `./stop_all.sh` 停止本目录记录的两个服务。自定义端口时传入相同的语言模型端口和网页端口。
+
+### 网页对话
+
+打开页面后点击「开始对话」。右侧会实时显示 SenseVoice 的临时转录，停顿后用整句识别结果原位修正。回复按分句显示。插话或点击「打断回复」可中止生成和播放，关闭麦克风仍可收听回复。对话记录只在当前页面保留，刷新前可导出文本。结束再开始会建立新的模型会话，清空按钮会同时清除页面记录和当前模型记忆。
+
+网页使用 `/ws/audio?ui=1`，连接收到 `ready` 后开始发音频。每个回复音频帧前有一条 JSON，`asr` 非空时替换当前用户字幕，`asr_final` 表示定稿。`preview` 是增量回复，`text` 是替换预览的完整回复。`lat_ms` 是服务端单帧处理耗时。原始音频测试仍使用 `/ws/audio`。
 
 ## 5. 验证
 
@@ -84,6 +92,7 @@ BACKEND=hip ./start_web_voice.sh 18430 18765 1
 
 | 模块 | 说明 |
 | --- | --- |
+| [网页界面](scripts/web/) | 实时转录、通话控制、AudioWorklet 采集与播放 |
 | [WebSocket](scripts/live_pytorch_lightning_demo.py) | 浏览器麦克风和音频播放 |
 | [语音引擎](py_duplex/lightning_duplex_engine.py) | 会话、打断、HTTP 流式生成及工具调度 |
 | [SenseVoice](py_duplex/sensevoice_bridge.py) | 流式识别与情绪 |

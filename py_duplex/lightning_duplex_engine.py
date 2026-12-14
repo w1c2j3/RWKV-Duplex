@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import json
+import logging
 import os
 import re
 import threading
@@ -23,6 +24,7 @@ from py_duplex.dsh_voice_protocol import (
     current_date_line,
     dsh_tool_response,
     parse_dsh_output,
+    voice_reply_body,
     render_dsh_voice_system_prompt,
 )
 from py_duplex.sensevoice_bridge import StreamingSenseVoiceBridge
@@ -161,6 +163,8 @@ class PyTorchLightningDuplexEngine:
         with self._state_lock:
             self._agent_generating = False
             self._out_text_queue.clear()
+            self._preview = ""
+            self._error = ""
             self._turn_sem_spikes = 0
             self._turn_heard_parts: List[str] = []
             self._user_speech_frames = 0
@@ -233,8 +237,7 @@ class PyTorchLightningDuplexEngine:
         aborted = False
 
         # Incremental post-</think> clause emitter
-        think_closed = False
-        is_tool_stream = False
+        consumed = 0
         spoken_buf = ""
         detected_emotion = "neutral"
         tag_parsed = False
@@ -242,7 +245,7 @@ class PyTorchLightningDuplexEngine:
 
         def _flush_clauses(final: bool = False) -> None:
             nonlocal spoken_buf, detected_emotion, tag_parsed, first_clause_ms, emitted_clauses
-            if is_tool_stream or on_clause is None:
+            if on_clause is None:
                 return
             if not tag_parsed:
                 s = spoken_buf.lstrip()
@@ -256,14 +259,9 @@ class PyTorchLightningDuplexEngine:
                     if close_i < 0 and not final and len(s) < 10:
                         return  # Wait for tone tag closing bracket
                     if close_i > 0:
-                        emo, rest = parse_emotion_and_clean(s, default_emotion="neutral")
-                        detected_emotion = emo
-                        spoken_buf = rest
-                        tag_parsed = True
-                    else:
-                        tag_parsed = True
-                else:
-                    tag_parsed = True
+                        detected_emotion, _ = parse_emotion_and_clean(s[:close_i + 1])
+                        spoken_buf = s[close_i + 1:].lstrip()
+                tag_parsed = True
 
             if final:
                 rem = spoken_buf.strip()
@@ -329,31 +327,26 @@ class PyTorchLightningDuplexEngine:
                     ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 chunks.append(piece)
 
-                # Track </think> transition cleanly across chunk boundaries
-                if not think_closed:
-                    acc = "".join(chunks)
-                    end_idx = acc.find("</think>")
-                    if end_idx >= 0:
-                        think_closed = True
-                        after = acc[end_idx + len("</think>") :]
-                        if "<tool_call" in after or after.lstrip().startswith("<"):
-                            is_tool_stream = True
-                        else:
-                            spoken_buf = after
-                            _flush_clauses(final=False)
-                else:
-                    if not is_tool_stream:
-                        if "<tool_call" in (spoken_buf + piece):
-                            is_tool_stream = True
-                        else:
-                            spoken_buf += piece
-                            if not tag_parsed and spoken_buf.lstrip().startswith("<"):
-                                is_tool_stream = True
-                            else:
-                                _flush_clauses(final=False)
+                # Only release complete clauses. A trailing "Us" may still
+                # become a role delimiter, even across multiple SSE events.
+                if not re.search(r"[。！？!?；;，,]", piece):
+                    continue
+                _, closed, body = "".join(chunks).partition("</think>")
+                if not closed or body.lstrip().startswith("<"):
+                    continue
+                safe = voice_reply_body(body)
+                if safe != body:
+                    break
+                cut = max(safe.rfind(c) for c in "。！？!?；;，,") + 1
+                spoken_buf += safe[consumed:cut]
+                consumed = cut
+                _flush_clauses()
 
-        if not aborted and think_closed and not is_tool_stream:
-            _flush_clauses(final=True)
+        if not aborted:
+            _, closed, body = "".join(chunks).partition("</think>")
+            if closed and not body.lstrip().startswith("<"):
+                spoken_buf += voice_reply_body(body)[consumed:]
+                _flush_clauses(final=True)
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         raw_text = "".join(chunks)
@@ -401,10 +394,12 @@ class PyTorchLightningDuplexEngine:
                 with self._state_lock:
                     if epoch != self._turn_epoch:
                         return
+                    self._preview += clause_txt
+                    self._last_emotion = clause_emo
+                    self.tts.enqueue_sentence(clause_txt, emotion=clause_emo)
                 streamed_any_clause = True
                 if first_clause_turn_ms is None:
                     first_clause_turn_ms = round((time.perf_counter() - t_turn0) * 1000.0, 1)
-                self.tts.enqueue_sentence(clause_txt, emotion=clause_emo)
 
             for hop in range(3):
                 with self._state_lock:
@@ -446,7 +441,7 @@ class PyTorchLightningDuplexEngine:
                                 phrase, f_emo = self._slow_fillers[self._slow_filler_idx % len(self._slow_fillers)]
                                 self._slow_filler_idx += 1
                                 self._out_text_queue.append(phrase)
-                            self.tts.enqueue_sentence(phrase, emotion=f_emo)
+                                self.tts.enqueue_sentence(phrase, emotion=f_emo)
 
                         filler_timer = threading.Timer(self._slow_filler_delay_s, _emit_slow_filler)
                         filler_timer.daemon = True
@@ -485,7 +480,11 @@ class PyTorchLightningDuplexEngine:
                     final_reply_text = tail.strip()
                 break
 
-            if not final_reply_text.strip():
+            final_reply_text = voice_reply_body(final_reply_text).strip()
+            if not final_reply_text:
+                with self._state_lock:
+                    if epoch == self._turn_epoch:
+                        self._error = "这次没有生成有效回复，请再说一次。"
                 return
 
             final_emotion, clean_body = parse_emotion_and_clean(final_reply_text, default_emotion="neutral")
@@ -508,16 +507,32 @@ class PyTorchLightningDuplexEngine:
                 self._remote_history.append({"role": "user", "text": user_payload})
                 tag_zh = {"neutral": "自然", "happy": "轻松", "warm": "关切", "serious": "认真"}.get(final_emotion, "自然")
                 self._remote_history.append({"role": "assistant", "text": f"[{tag_zh}]{clean_body}"})
+                self._preview = ""
                 self._out_text_queue.append(clean_body)
 
-            # Only enqueue sentences here if they were NOT already streamed incrementally during SSE!
-            if not streamed_any_clause:
-                for sent_txt, sent_emo in sentences:
-                    self.tts.enqueue_sentence(sent_txt, emotion=sent_emo)
+                if not streamed_any_clause:
+                    for sent_txt, sent_emo in sentences:
+                        self.tts.enqueue_sentence(sent_txt, emotion=sent_emo)
+        except Exception:
+            logging.exception("Voice reply failed")
+            with self._state_lock:
+                if epoch == self._turn_epoch:
+                    self._error = "回复生成失败，请检查语言模型服务后重试。"
         finally:
             with self._state_lock:
                 if epoch == self._turn_epoch:
                     self._agent_generating = False
+
+    def _interrupt_locked(self) -> None:
+        self._turn_epoch += 1
+        self._agent_generating = False
+        self._out_text_queue.clear()
+        self._preview = self._error = ""
+        self.tts.request_barge_in()
+
+    def interrupt(self) -> None:
+        with self._state_lock:
+            self._interrupt_locked()
 
     def step_frame_80ms(self, pcm_1280: np.ndarray | List[float]) -> Tuple[dict, np.ndarray]:
         """Advances exact 12.5 Hz (80ms) lockstep full-duplex frame. Never blocks on generation/search!"""
@@ -534,6 +549,7 @@ class PyTorchLightningDuplexEngine:
         soft_embs, heard_delta, user_emo = self.perception.step(arr, in_rms, None)
 
         # 2. Full-duplex VAD, 160ms backchannel tolerance, and <= 320ms capped barge-in!
+        interrupted = False
         barged_in = False
         with self._state_lock:
             if in_rms >= 0.010:
@@ -550,37 +566,35 @@ class PyTorchLightningDuplexEngine:
                 if self._user_voice_streak >= self.barge_in_frames:
                     barged_in = True
                     if self._agent_generating or self.tts.is_active():
-                        self._turn_epoch += 1
-                        self._agent_generating = False
-                        self._out_text_queue.clear()
-                        self.tts.request_barge_in()
+                        self._interrupt_locked()
+                        interrupted = True
 
-            if not self._agent_generating:
-                self._turn_sem_spikes += len(soft_embs)
-                if heard_delta:
-                    self._turn_heard_parts.append(heard_delta)
+            self._turn_sem_spikes += len(soft_embs)
+            if heard_delta:
+                self._turn_heard_parts.append(heard_delta)
 
         launch_native = None
+        transcript = "".join(self._turn_heard_parts).strip() if heard_delta else None
         with self._state_lock:
             if (
                 not self._agent_generating
                 and not barged_in
-                and self._turn_sem_spikes >= 1
+                and (self._turn_sem_spikes >= 1 or self._user_speech_frames >= 4)
                 and self._post_user_sil_frames >= self.end_of_turn_frames
             ):
                 stream_heard = "".join(self._turn_heard_parts)
                 full_heard = self.perception.decode_utterance_text(clear=True)
-                heard_full = full_heard if len(full_heard) >= 3 else stream_heard
+                transcript = full_heard.strip() or stream_heard.strip()
                 self._turn_heard_parts.clear()
                 self._turn_sem_spikes = 0
                 self._user_speech_frames = 0
                 self._post_user_sil_frames = 0
-                self._agent_generating = True
-                self._turn_epoch += 1
-                ep = self._turn_epoch
                 self.perception.last_emotion = "NEUTRAL"
-
-                launch_native = (ep, heard_full, user_emo)
+                if transcript:
+                    self._agent_generating = True
+                    self._preview = ""
+                    self._turn_epoch += 1
+                    launch_native = (self._turn_epoch, transcript, user_emo)
 
         if launch_native is not None:
             self._gen_thread = threading.Thread(
@@ -593,6 +607,8 @@ class PyTorchLightningDuplexEngine:
         pcm_24k, is_silent, fade_out = self.tts.pull_frame_24k()
         text_delta = ""
         with self._state_lock:
+            preview, generating, error = self._preview, self._agent_generating, self._error
+            self._preview = self._error = ""
             if self._out_text_queue:
                 parts = []
                 while self._out_text_queue:
@@ -603,7 +619,13 @@ class PyTorchLightningDuplexEngine:
         return (
             {
                 "is_silent": is_silent,
-                "fade_out": fade_out,
+                "fade_out": fade_out or interrupted,
+                "asr": transcript,
+                "asr_final": launch_native is not None,
+                "preview": preview,
+                "generating": generating,
+                "tts_active": self.tts.is_active(),
+                "error": error,
                 "lat_ms": lat_ms,
                 "text": text_delta,
                 "emotion": self._last_emotion,
