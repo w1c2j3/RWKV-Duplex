@@ -1,47 +1,92 @@
-# RWKV-Duplex
+# RWKV-Duplex · V3 语音服务
 
-当前 main 收录 MI250 v3 级联语音项目。原始发布包的说明见 [app/README.md](app/README.md)，其中的性能数据对应旧环境。仅检出源码尚不能运行完整语音服务。
+本分支从 MI250 的 V3 部署整理出一个可独立运行的开发基线。麦克风每 80 ms 发送 1,280 个 16 kHz 采样点。SenseVoice 识别语音，Python 通过 Lightning HTTP 请求 RWKV-7 2.9B 中文对话模型，Qwen3-TTS 合成 24 kHz 音频，网页按每帧 1,920 个采样点播放。
 
-## 推理引擎
+这套服务支持说话时继续监听和音量触发打断。它采用级联模型，默认等待约 640 ms 静音后生成回复。每个 Web 进程同时服务一个麦克风会话。仓库不包含训练任务、权重或密钥。
 
-推理后端位于 `rwkv-lightning-v1.8.20`，使用 [rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda) 的 Git submodule。在仓库根目录执行以下命令即可取回锁定版本。
+## 1. 编译推理服务
+
+使用 Linux、CMake、Ninja、C++ 编译器、Drogon、JsonCpp 及对应的 GPU SDK。依赖安装可参阅 [Lightning 构建说明](rwkv-lightning/README_zh.md) 和 [HIP 说明](rwkv-lightning/hip/README.zh-CN.md)。
 
 ```bash
 git submodule update --init --recursive
-git submodule status
+./build.sh
 ```
 
-本地有完整的上游仓库时，也可以离线初始化。
+脚本检测到 ROCm 时默认编译 MI250 的 gfx90a，否则使用本机 CUDA 架构。可用 `BACKEND=cuda CUDA_ARCH=120 ./build.sh` 或 `BACKEND=hip HIP_ARCH=gfx90a ./build.sh` 指定目标。后续启动时也要使用相同的 BACKEND，可复制 [.env.example](.env.example) 到本地 .env。
+
+`rwkv-lightning/` 固定在上游 40b29e9，VERSION 为 1.8.17。服务器部署目录中的 474 个引擎源码文件逐一通过 SHA256 比对。保持该提交即可复现部署版本。
+
+## 2. 准备 Python 环境
+
+推荐 Python 3.12，使用与 GPU 匹配的 torch 和 torchaudio。下面两组安装命令按机器选一组。建议在系统中安装 SoX。
 
 ```bash
-git -c protocol.file.allow=always \
-    -c "url.$HOME/rwkv_lightning_cuda.insteadOf=https://github.com/Alic-Li/rwkv_lightning_cuda.git" \
-    submodule update --init --recursive
+uv venv --python 3.12 .venv
+
+# NVIDIA CUDA 12.8 wheel
+uv pip install --python .venv/bin/python torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+
+# AMD MI250，服务器使用 ROCm 6.4 wheel
+uv pip install --python .venv/bin/python torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/rocm6.4
 ```
 
-父仓库记录具体提交。显式执行 `git submodule update --remote rwkv-lightning-v1.8.20` 才会跟进上游 main，测试后用 `git add rwkv-lightning-v1.8.20` 记录新版本。子模块使用独立工作区，外部仓库的未提交改动和 build 目录不会同步。
+选好 PyTorch 后再安装其余依赖。
 
-初次迁移锁定 1.8.20（`e218f9d`）。原快照（父仓库 `94833b5`）与上游 1.8.17（`40b29e9`）相比只缺 `docs/build.md`、`docs/build.zh-CN.md` 和 `tools/ci/build_release.py`。上游 main 已包含该提交。部署所需 CLI 参数和 batch completions 接口仍在，MI250 实机性能和数值一致性尚未复测。
+```bash
+uv pip install --python .venv/bin/python -r requirements.txt
+```
 
-## 语音链路审查
+启动脚本优先使用 PYTHON_BIN，其次使用仓库里的 .venv、.venv-rocm 或系统 python3。已有可用环境时可设置 `PYTHON_BIN=/path/to/venv/bin/python`。
 
-审查范围为 `94833b5` 的 app 和顶层脚本。另一个分支 `origin/pure-rwkv-v2` 含独立的 Ear、Thinker、Talker 实验，以下结论只针对 main。
+## 3. 准备模型
 
-[Web 入口](app/scripts/start_mi250_voice_demo.sh) 选择 SenseVoice → RWKV 文本服务 → Qwen3-TTS。浏览器可以同时录放，服务端按 80 ms 输入帧取出音频。正常情况下先等用户停顿，再提交整句文本，随后按生成的分句合成语音。检查了 v3 训练集全部 9,604 条记录，28,812 段只有 text、train 和可选的 end_target 字段。这份数据没有双声道时间对齐、重叠发言或逐帧听说决策监督。
+从仓库根目录运行，要求本机与服务器都安装 rsync，并已配置 SSH 公钥。脚本只取 [校验清单](weights.sha256) 中的 17 个文件，合计约 10.16 GiB，支持断点续传，传输后自动检查 SHA256。
 
-### 阻塞运行的问题
+```bash
+DRY_RUN=1 ./scripts/fetch_weights.sh
+./scripts/fetch_weights.sh
+```
 
-1. [SenseVoice](app/py_duplex/sensevoice_bridge.py#L21) 和 [Tokenizer 导入链](app/train_py/run_local_hybrid_thinker.py#L46) 依赖缺失的 `app/train_py/models/`。根目录的 `models/` 忽略规则也匹配源码目录。另一个分支的 `train_py/models/sensevoice_encoder.py` 与发布清单哈希相符。恢复前还要核对其余依赖。清单中的 v3 adapter 和参考录音也未随仓库提供。
-2. [远端初始化](app/py_duplex/lightning_duplex_engine.py#L155) 创建的是 `_remote_http`，但 [生成分派](app/py_duplex/lightning_duplex_engine.py#L1291) 和 [重置](app/py_duplex/lightning_duplex_engine.py#L467) 检查一直为 None 的 `_remote_client`。因此进入本地预填充，而远端模式没有本地模型。应统一使用实际 HTTP 会话，并在 reset 时更新请求头。
-3. 顶层脚本强制使用 `/tmp/rwkv-speechchat-mi250`，子脚本的默认根目录也不一致。下载脚本将词表放在根目录 models 下，而 SenseVoice 默认在 app/models 下读取。应统一路径并在启动前验证文件是否齐全。
+默认源为 `rwkv@100.64.0.34` 的 `/tmp/rwkv-speechchat-mi250`。可通过两个位置参数替换主机和目录。手工复制时按下表放置，服务器上两处 models 目录在本地合并。
 
-### 影响对话的行为
+| 服务器相对路径 | 本地路径 |
+| --- | --- |
+| `models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth` | `models/` |
+| `models/Qwen3-TTS-12Hz-1.7B-Base/`，包含 speech_tokenizer | `models/Qwen3-TTS-12Hz-1.7B-Base/` |
+| `app/models/sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors` | `models/sensevoice_enc_12p5hz/` |
+| `app/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt` | `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/` |
+| `app/models/datasets/cn_ref_candidates/march7th/` 下的 m7_08_370.wav、m7_09_442.wav、m7_13_606.wav | `models/datasets/cn_ref_candidates/march7th/` |
 
-- [轮次控制](app/py_duplex/lightning_duplex_engine.py#L1204) 要求至少 3 次语义事件和 8 帧静音（640 ms）。用模拟感知和 TTS 调用实际 step_frame_80ms，2 次事件后输入 15 帧静音没有回复，第 3 次事件后再静音 8 帧才触发本地 worker。短回答可能并入下一句。
-- 生成期间仍做感知，但打断前不累计语义事件和增量文本。打断主要看音量，默认连续 4 帧达到阈值就能触发，无法可靠区分附和与抢话。远端模式还会将空张量持续放入没有消费者的队列。应独立维护输入时间线，并只在需要软嵌入的模式下排队。
-- [历史写入](app/py_duplex/lightning_duplex_engine.py#L870) 早于播放完成。中途打断时可能记入未听到的内容。[浏览器](app/scripts/live_pytorch_lightning_demo.py#L121) 只重置播放时间，没有取消已调度的音源。应按轮次取消旧音频，并按播放进度提交历史。
-- [WebSocket](app/scripts/live_pytorch_lightning_demo.py#L157) 共用一个 engine，新连接会重置旧连接。单用户部署应拒绝第二个连接，多用户部署需隔离状态、生成任务和音频队列。
+可运行 `sha256sum -c weights.sha256` 复查文件。合并后的 RWKV 权重已包含 NoRA 适配结果。RWKV 词表随子模块提供。
 
-### 验收建议
+## 4. 启动和停止
 
-[现有录测](app/scripts/run_mi250_voice_audition.py#L394) 在第一分句末尾人为做 40 ms 淡出。应通过真实 WebSocket 回放双轨音频，覆盖短答、附和、合成中抢话、播放中改口、背景噪声和双连接。记录用户停说到首个可听音频、打断起点到旧音频实际停止的 P50/P95，以及漏答、误打断和历史不一致次数。单帧计算耗时和文本首 token 时间不能替代这些指标。
+```bash
+# 本地单卡，按需自动启动 Lightning
+./start_web_voice.sh
+
+# 双卡 MI250，语言模型使用设备 0，语音使用设备 1
+BACKEND=hip ./start_web_voice.sh 18430 18765 1
+```
+
+两种启动方式选其一。等待网页服务就绪，打开 http://127.0.0.1:18765 并允许麦克风。远程部署可用 `ssh -N -L 18765:127.0.0.1:18765 USER@HOST` 转发到本地浏览器。服务只监听回环地址。默认允许模型调用联网工具，纯本地运行可设置 `NO_SEARCH=1`。外部搜索凭据由环境变量提供，无需复制原服务器 .env。
+
+单独启动语言模型可运行 `./start_llm.sh`，日志位于 logs/llm-18430.log。默认并发批量为 1，前缀缓存 1 GiB。原服务器的配置为 `BATCH_SIZE=16 PREFIX_CACHE=vram:8G,ram:0G`。执行 `./stop_all.sh` 停止本目录记录的两个服务。自定义端口时传入相同的语言模型端口和网页端口。
+
+## 5. 验证
+
+- **无权重测试**。安装 pytest 和 httpx 后运行 `.venv/bin/python -m pytest -q tests`，覆盖 HTTP 分派、重置、音频帧和重连。
+- **真实语音回环**。先启动网页服务并保持浏览器麦克风断开，再运行 `.venv/bin/python scripts/smoke_voice.py`。默认通过 WebSocket 输入一段已有参考录音，也可传入 `--wav 文件路径`。收到文本和至少四帧非静音音频即通过。该测试不衡量识别准确率、音质或打断延迟。
+- **可选评测**。运行 `./verify_all.sh` 会访问外部搜索服务并生成报告。独立的 ASR 回环评分另需 sherpa-onnx 和服务器 tokens.txt 同目录下的 model.int8.onnx。评测脚本会额外加载一份 TTS，建议先关闭网页进程，保留语言模型服务。
+
+## 开发入口
+
+| 模块 | 说明 |
+| --- | --- |
+| [WebSocket](scripts/live_pytorch_lightning_demo.py) | 浏览器麦克风和音频播放 |
+| [语音引擎](py_duplex/lightning_duplex_engine.py) | 会话、打断、HTTP 流式生成及工具调度 |
+| [SenseVoice](py_duplex/sensevoice_bridge.py) | 流式识别与情绪 |
+| [语音合成](py_duplex/tts_expressive.py) | Qwen3 音色参考、合成和播放队列 |
+| [工具协议](py_duplex/dsh_voice_protocol.py) | 对话提示和工具调用格式 |
+| [推理后端](rwkv-lightning/) | 独立编译的 Lightning CUDA 或 HIP 服务 |

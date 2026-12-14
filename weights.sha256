@@ -1,0 +1,17 @@
+1bb7c246302f012395c2772da6261f240d9297da7a98d2c22465aa9203e13ad4  models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth
+b4f01752d15a488abde3e1ab44723ae4f4b9e68a4037257b098b3737893cc1f9  models/Qwen3-TTS-12Hz-1.7B-Base/config.json
+f1b90b4513f3b34c62851049e2492d7b4c5940daf1276f89c82b8ef04127f3aa  models/Qwen3-TTS-12Hz-1.7B-Base/generation_config.json
+efdde1022ea9d76928bf7a9cd53139138f5ba2e466e837f08f6105ab1af1c119  models/Qwen3-TTS-12Hz-1.7B-Base/preprocessor_config.json
+dc3c31c3bdaedd5016382bb3cbe07323026775ad51f5a4fb564505992ae4a670  models/Qwen3-TTS-12Hz-1.7B-Base/tokenizer_config.json
+ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  models/Qwen3-TTS-12Hz-1.7B-Base/vocab.json
+599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3  models/Qwen3-TTS-12Hz-1.7B-Base/merges.txt
+38fc7fc51c5e776e840414b6fd443962e9411b9654888fd7913e4da643cb857c  models/Qwen3-TTS-12Hz-1.7B-Base/model.safetensors
+ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167  models/Qwen3-TTS-12Hz-1.7B-Base/speech_tokenizer/config.json
+6bc26d64eb5024b4d1dab5a52371958b429256d6c9d59787f1f5294a54e0cebd  models/Qwen3-TTS-12Hz-1.7B-Base/speech_tokenizer/configuration.json
+fcb3805e597e786d4067706e602f6688524640f8d3396790e2e09b5942fcbdfb  models/Qwen3-TTS-12Hz-1.7B-Base/speech_tokenizer/preprocessor_config.json
+836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258  models/Qwen3-TTS-12Hz-1.7B-Base/speech_tokenizer/model.safetensors
+fcc3d3e36b2a035f7860064014fa8952c3140005e5fe972ce15e3d0dc80f4590  models/sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors
+f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc  models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt
+1f09e6f21d657d04eaf7dfcdf0a3d68b9dd0a49a100dc1094c95c271fdf9d619  models/datasets/cn_ref_candidates/march7th/m7_08_370.wav
+b7d3cd180df0bb986f981dc734d91de89268edf0f98a29d02e54646c24d49d5b  models/datasets/cn_ref_candidates/march7th/m7_09_442.wav
+ba0d33d42040d09dd3cebb7f809da86bc9bb5d489ccf2a62844658a268c7a91d  models/datasets/cn_ref_candidates/march7th/m7_13_606.wav

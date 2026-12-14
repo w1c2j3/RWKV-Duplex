@@ -1,0 +1,445 @@
+"""Qwen3 voice clone with a 24 kHz streaming output queue."""
+from __future__ import annotations
+
+import collections
+import math
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+
+import numpy as np
+import torch
+
+
+OUT_SR = 24000
+OUT_FRAME_SAMPLES = 1920  # 80ms @ 24kHz
+FADE_OUT_SAMPLES = 480    # 20ms cosine fade-out
+
+EMOTION_TAG_RE = re.compile(r"\[(?:开心|轻松|好奇|关切|温柔|认真|自然|惊喜|调侃|兴奋|心疼|happy|curious|warm|serious|neutral)\]")
+EMOTION_MAP = {
+    "开心": "happy",
+    "轻松": "happy",
+    "惊喜": "happy",
+    "兴奋": "happy",
+    "happy": "happy",
+    "好奇": "curious",
+    "调侃": "curious",
+    "curious": "curious",
+    "关切": "warm",
+    "温柔": "warm",
+    "心疼": "warm",
+    "warm": "warm",
+    "认真": "serious",
+    "serious": "serious",
+    "自然": "neutral",
+    "neutral": "neutral",
+}
+
+# Restrained, authentic everyday Mandarin conversational directs
+# (Zero theatrical acting / zero 配音腔, AND zero "平实/不夸张" phrasing that causes whispery drift)
+QWEN3_EMOTION_INSTRUCTS: Dict[str, Optional[str]] = {
+    "neutral": "语气轻松自然，像平时聊天一样。",
+    "happy": "语气稍微轻松一点，像平时聊天那样自然。",
+    "curious": "语气自然随和，像平时聊天发问一样。",
+    "warm": "语气温和自然，像平时随口提醒朋友一样。",
+    "serious": "语气清晰自然，像平时认真解释一件事一样。",
+}
+
+EMOJI_STRIP_RE = re.compile(
+    r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0000FE0F*#`~～]+"
+)
+
+
+def parse_emotion_and_clean(text: str, default_emotion: str = "neutral") -> Tuple[str, str]:
+    """Extracts leading/embedded emotion tag `[开心]` and cleans non-spoken markdown/emoji."""
+    emo = default_emotion
+    m = EMOTION_TAG_RE.search(text)
+    if m:
+        raw_tag = m.group(0).strip("[]").lower()
+        emo = EMOTION_MAP.get(raw_tag, default_emotion)
+        text = EMOTION_TAG_RE.sub("", text)
+
+    # Convert numeric Celsius temperatures, ISO dates, parentheticals, and `+` to natural spoken Chinese
+    text = re.sub(r"[（(]\d{4}-\d{2}-\d{2}[)）]", "", text)
+    text = re.sub(r"[（(]([^（）()]{1,24})[)）]", r"，\1，", text)
+    text = re.sub(r"(?<![0-9A-Za-z])-\s*(\d+(?:\.\d+)?)\s*(?:°C|℃|度)?(?=\s*(?:到|至))", r"零下\1", text)
+    text = re.sub(r"(?<![0-9A-Za-z])-\s*(\d+(?:\.\d+)?)\s*(?:°C|℃|度)", r"零下\1度", text)
+    text = re.sub(r"(\d+(?:\.\d+)?)\s*(?:°C|℃)", r"\1度", text)
+    text = text.replace("+", "配")
+    # Clean any stray bracketed stage directions (e.g. `[内心独白]`) & markdown / list bullets
+    text = re.sub(r"\[[^\]]{1,16}\]", "", text)
+    text = re.sub(r"^\s*[\d]+[\.、\)]\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*[-•·]\s*", "", text, flags=re.MULTILINE)
+    text = text.replace("\r", "").replace("\n", "，")
+    text = re.sub(r"[—–]{1,}|--+", "，", text)
+    text = EMOJI_STRIP_RE.sub("", text)
+    text = re.sub(r"[！!]{2,}", "。", text)
+    text = re.sub(r"[，,]{2,}", "，", text)
+    text = re.sub(r"：\s*，", "，", text)
+    text = re.sub(r"([\u4e00-\u9fff])\s+([\u4e00-\u9fff0-9])", r"\1\2", text)
+    text = re.sub(r"([0-9])\s+([\u4e00-\u9fff])", r"\1\2", text)
+    text = re.sub(r"\s+", " ", text).strip(" ，,、；;")
+
+    # Keep everyday speech genuinely natural & restrained — avoid forcing theatrical emotions on plain text!
+    return emo, text
+
+
+MARCH7TH_REF_DIR = ROOT / "models/datasets/cn_ref_candidates/march7th"
+MARCH7TH_VOICE_BANK: Dict[str, Tuple[Path, str]] = {
+    "neutral": (
+        MARCH7TH_REF_DIR / "m7_08_370.wav",
+        "下层区的人好像都很匆忙，这里生活节奏太快啦。跟这里比起来，熙熙攘攘的上层区都显得舒适了不少。",
+    ),
+    "warm": (
+        MARCH7TH_REF_DIR / "m7_09_442.wav",
+        "我整理完今天的照片就休息啦，你也别熬夜打游戏哦！",
+    ),
+    "happy": (
+        MARCH7TH_REF_DIR / "m7_09_442.wav",
+        "我整理完今天的照片就休息啦，你也别熬夜打游戏哦！",
+    ),
+    "curious": (
+        MARCH7TH_REF_DIR / "m7_13_606.wav",
+        "要是能得到她的帮助，寻找星核也会方便不少吧。",
+    ),
+    "serious": (
+        MARCH7TH_REF_DIR / "m7_13_606.wav",
+        "要是能得到她的帮助，寻找星核也会方便不少吧。",
+    ),
+}
+
+
+class ExpressiveQwen3VoiceCloneTTS:
+    """CUDA-Graph Zero-Shot ICL Voice-Cloning 24kHz TTS (`Qwen3-TTS-12Hz-1.7B-Base`).
+
+    Uses verified studio-dry character reference clips (default: Honkai: Star Rail March 7th / 三月七)
+    to deliver instantly recognizable, natural character timbre & prosody at RTF ~0.36 with zero
+    theatrical `instruct` over-acting.
+    """
+
+    def __init__(
+        self,
+        model_id: str = "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        voice_bank: Optional[Dict[str, Tuple[Path, str]]] = None,
+        language: str = "Chinese",
+        max_seq_len: int = 512,
+        gpu_lock: Optional[threading.Lock] = None,
+        device: str = "cuda:0",
+    ) -> None:
+        self.language = language
+        self.device = device
+        self.voice_bank = dict(voice_bank or MARCH7TH_VOICE_BANK)
+        self._gpu_lock = gpu_lock if gpu_lock is not None else threading.Lock()
+        self._is_rocm = bool(getattr(torch.version, "hip", None))
+        if self._is_rocm:
+            os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+            os.environ.setdefault("MIOPEN_LOG_LEVEL", "3")
+        self._backend_kind = "faster_qwen3_tts"
+        self.chunk_size = 8
+        self._voice_prompts: Dict[str, Any] = {}
+        self.last_synth_metrics: Dict[str, float] = {}
+
+        default_wav, default_txt = self.voice_bank["neutral"]
+        with self._gpu_lock:
+            loaded_faster = False
+            # On NVIDIA CUDA, FasterQwen3TTS uses CUDA Graphs for lowest RTF.
+            # On AMD ROCm/MI250, try FasterQwen3TTS first; if HIPGraph capture fails,
+            # cleanly fall back to official Qwen3TTSModel with native ROCm SDPA + cached voice prompts.
+            try:
+                from faster_qwen3_tts import FasterQwen3TTS
+
+                self._model = FasterQwen3TTS.from_pretrained(
+                    model_id,
+                    device=device,
+                    dtype=torch.bfloat16,
+                    attn_implementation="sdpa",
+                    max_seq_len=max_seq_len,
+                )
+                _w, _sr = self._model.generate_voice_clone(
+                    text="嗨，我是三月七。",
+                    language=self.language,
+                    ref_audio=str(default_wav),
+                    ref_text=default_txt,
+                    max_new_tokens=40,
+                    temperature=0.65,
+                    top_k=40,
+                    top_p=0.88,
+                    repetition_penalty=1.05,
+                )
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                loaded_faster = True
+            except Exception as exc:
+                if not self._is_rocm:
+                    raise
+                print(
+                    f"[ExpressiveQwen3VoiceCloneTTS] FasterQwen3TTS unavailable on ROCm ({exc}); "
+                    "falling back to Qwen3TTSModel (BF16 + ROCm SDPA + HBM2e prompt cache).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            if not loaded_faster:
+                from qwen_tts import Qwen3TTSModel
+
+                self._backend_kind = "qwen_tts_sdpa"
+                self._model = Qwen3TTSModel.from_pretrained(
+                    model_id,
+                    device_map=device,
+                    dtype=torch.bfloat16,
+                    attn_implementation="sdpa",
+                )
+                # Pre-compute & pin March 7th voice clone prompts in HBM2e once at startup!
+                seen_refs: Dict[Tuple[str, str], Any] = {}
+                for emo_key, (rw, rt) in self.voice_bank.items():
+                    rk = (str(rw), rt)
+                    if rk not in seen_refs:
+                        seen_refs[rk] = self._model.create_voice_clone_prompt(
+                            ref_audio=str(rw),
+                            ref_text=rt,
+                            x_vector_only_mode=False,
+                        )
+                    self._voice_prompts[emo_key] = seen_refs[rk]
+
+            # ROCm/MI250 3-sentence warmup across short/medium/long lengths to compile MIOpen/hipBLAS kernels upfront
+            if self._is_rocm:
+                for warm_txt in (
+                    "嗨，我是三月七。",
+                    "今天天气挺舒服的，出门记得带件薄外套。",
+                    "放心吧，我这就帮你看看最新的开放时间和门票预约规则，等会儿直接告诉你。",
+                ):
+                    self._synth_once_locked(warm_txt, "neutral", max_toks=120)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+
+        self._mtx = threading.Lock()
+        self._epoch = 0
+        self._pcm_fifo: collections.deque[float] = collections.deque()
+        self._pending_barge_in = False
+        self._was_playing = False
+        self._worker_busy = False
+        self._worker_epoch = -1
+        self._jobs: queue.Queue[Optional[Tuple[int, str, str]]] = queue.Queue()
+        self._stop_flag = False
+        self._worker = threading.Thread(target=self._worker_loop, name="expressive-qwen3-clone", daemon=True)
+        self._worker.start()
+
+    def enqueue_sentence(self, text: str, emotion: str = "neutral", instruct_override: Optional[str] = None) -> None:
+        emo, clean = parse_emotion_and_clean(text, default_emotion=emotion)
+        if not clean or len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", clean)) < 1:
+            return
+        if clean[-1] not in "。？！.?!":
+            clean += "。"
+        with self._mtx:
+            ep = self._epoch
+        self._jobs.put((ep, clean, emo))
+
+    def request_barge_in(self) -> None:
+        with self._mtx:
+            self._epoch += 1
+            self._pending_barge_in = True
+        while True:
+            try:
+                self._jobs.get_nowait()
+            except queue.Empty:
+                break
+
+    def reset(self) -> None:
+        self.request_barge_in()
+        with self._mtx:
+            self._pcm_fifo.clear()
+            self._pending_barge_in = False
+            self._was_playing = False
+
+    def is_active(self) -> bool:
+        with self._mtx:
+            active_worker = self._worker_busy and (self._worker_epoch == self._epoch)
+            return bool(self._pcm_fifo) or active_worker or (not self._jobs.empty())
+
+    def _synth_once_locked(self, text: str, emo: str, max_toks: int) -> Tuple[Any, int]:
+        if self._backend_kind == "qwen_tts_sdpa":
+            prompt_items = self._voice_prompts.get(emo, self._voice_prompts["neutral"])
+            return self._model.generate_voice_clone(
+                text=text,
+                language=self.language,
+                voice_clone_prompt=prompt_items,
+                max_new_tokens=max_toks,
+                temperature=0.65,
+                top_k=40,
+                top_p=0.88,
+                repetition_penalty=1.05,
+            )
+        ref_wav, ref_txt = self.voice_bank.get(emo, self.voice_bank["neutral"])
+        return self._model.generate_voice_clone(
+            text=text,
+            language=self.language,
+            ref_audio=str(ref_wav),
+            ref_text=ref_txt,
+            max_new_tokens=max_toks,
+            temperature=0.65,
+            top_k=40,
+            top_p=0.88,
+            repetition_penalty=1.05,
+        )
+
+    def _worker_loop(self) -> None:
+        while not self._stop_flag:
+            try:
+                item = self._jobs.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            ep, text, emo = item
+            with self._mtx:
+                if ep != self._epoch:
+                    continue
+                self._worker_busy = True
+                self._worker_epoch = ep
+            try:
+                n_chars = max(4, len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", text)))
+                max_toks = min(260, max(56, int(n_chars * 7.5) + 28))
+
+                t_syn0 = time.perf_counter()
+                first_chunk_ms: Optional[float] = None
+                total_audio_samples = 0
+                sr_used = OUT_SR
+                if self._backend_kind == "faster_qwen3_tts" and hasattr(self._model, "generate_voice_clone_streaming"):
+                    ref_wav, ref_txt = self.voice_bank.get(emo, self.voice_bank["neutral"])
+                    with self._gpu_lock:
+                        for chunk, sr, _timing in self._model.generate_voice_clone_streaming(
+                            text=text,
+                            language=self.language,
+                            ref_audio=str(ref_wav),
+                            ref_text=ref_txt,
+                            chunk_size=self.chunk_size,
+                            max_new_tokens=max_toks,
+                            temperature=0.65,
+                            top_k=40,
+                            top_p=0.88,
+                            repetition_penalty=1.05,
+                        ):
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            with self._mtx:
+                                if ep != self._epoch or self._stop_flag:
+                                    break
+                            w_arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+                            if w_arr.size == 0:
+                                continue
+                            if first_chunk_ms is None:
+                                first_chunk_ms = (time.perf_counter() - t_syn0) * 1000.0
+                            sr_used = sr
+                            if sr != OUT_SR and w_arr.size > 1:
+                                x_old = np.linspace(0.0, 1.0, w_arr.size, dtype=np.float32)
+                                x_new = np.linspace(0.0, 1.0, int(round(w_arr.size * OUT_SR / sr)), dtype=np.float32)
+                                w_arr = np.interp(x_new, x_old, w_arr).astype(np.float32)
+                            w_arr = np.clip(w_arr * 1.15, -0.95, 0.95)
+                            total_audio_samples += w_arr.size
+                            with self._mtx:
+                                if ep == self._epoch:
+                                    self._pcm_fifo.extend(w_arr.tolist())
+                    synth_ms = (time.perf_counter() - t_syn0) * 1000.0
+                    if total_audio_samples > 0:
+                        audio_ms = (total_audio_samples / float(OUT_SR)) * 1000.0
+                        self.last_synth_metrics = {
+                            "backend": 1.0,
+                            "first_chunk_ms": round(first_chunk_ms or synth_ms, 1),
+                            "synth_ms": round(synth_ms, 1),
+                            "audio_ms": round(audio_ms, 1),
+                            "rtf": round(synth_ms / max(1.0, audio_ms), 3),
+                            "chars": float(n_chars),
+                        }
+                        pad_gap = np.zeros(int(0.065 * OUT_SR), dtype=np.float32).tolist()
+                        with self._mtx:
+                            if ep == self._epoch:
+                                self._pcm_fifo.extend(pad_gap)
+                else:
+                    with self._gpu_lock:
+                        with self._mtx:
+                            if ep != self._epoch or self._stop_flag:
+                                continue
+                        wavs, sr = self._synth_once_locked(text, emo, max_toks=max_toks)
+                        if torch.cuda.is_available():
+                            torch.cuda.synchronize()
+                    synth_ms = (time.perf_counter() - t_syn0) * 1000.0
+
+                    wav = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+                    if wav.size > 0:
+                        audio_ms = (wav.size / float(max(1, sr))) * 1000.0
+                        self.last_synth_metrics = {
+                            "backend": 1.0 if self._backend_kind == "faster_qwen3_tts" else 2.0,
+                            "first_chunk_ms": round(synth_ms, 1),
+                            "synth_ms": round(synth_ms, 1),
+                            "audio_ms": round(audio_ms, 1),
+                            "rtf": round(synth_ms / max(1.0, audio_ms), 3),
+                            "chars": float(n_chars),
+                        }
+                        if sr != OUT_SR and wav.size > 1:
+                            x_old = np.linspace(0.0, 1.0, wav.size, dtype=np.float32)
+                            x_new = np.linspace(0.0, 1.0, int(round(wav.size * OUT_SR / sr)), dtype=np.float32)
+                            wav = np.interp(x_new, x_old, wav).astype(np.float32)
+                        nz = np.where(np.abs(wav) > 0.005)[0]
+                        if len(nz) > 0:
+                            i0 = max(0, int(nz[0]) - int(0.025 * OUT_SR))
+                            i1 = min(len(wav), int(nz[-1]) + int(0.055 * OUT_SR))
+                            wav = wav[i0:i1]
+                        rms = float(np.sqrt(np.mean(wav * wav))) if wav.size > 0 else 0.0
+                        if rms > 1e-4:
+                            gain = min(1.6, 0.125 / rms)
+                            wav = np.clip(wav * gain, -0.95, 0.95)
+                        fade = min(wav.size // 4, int(0.010 * OUT_SR))
+                        if fade > 4:
+                            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                            wav[:fade] *= ramp
+                            wav[-fade:] *= ramp[::-1]
+                        pad_gap = np.zeros(int(0.075 * OUT_SR), dtype=np.float32)
+                        out_list = np.concatenate([wav, pad_gap]).tolist()
+                        with self._mtx:
+                            if ep == self._epoch:
+                                self._pcm_fifo.extend(out_list)
+            except Exception as exc:
+                print(f"[ExpressiveQwen3VoiceCloneTTS] synth error ({text[:30]}): {exc}", file=sys.stderr, flush=True)
+            finally:
+                with self._mtx:
+                    self._worker_busy = False
+
+    def pull_frame_24k(self) -> Tuple[np.ndarray, bool, bool]:
+        out = np.zeros(OUT_FRAME_SAMPLES, dtype=np.float32)
+        with self._mtx:
+            if self._pending_barge_in:
+                self._pending_barge_in = False
+                had = len(self._pcm_fifo) > 0
+                take = min(FADE_OUT_SAMPLES, len(self._pcm_fifo))
+                for i in range(take):
+                    w = 0.5 * (1.0 + math.cos(math.pi * i / float(max(1, take))))
+                    out[i] = self._pcm_fifo.popleft() * w
+                self._pcm_fifo.clear()
+                was = self._was_playing
+                self._was_playing = False
+                if had or was:
+                    return out, False, True
+                return out, True, False
+
+            if not self._pcm_fifo:
+                self._was_playing = False
+                return out, True, False
+
+            take = min(OUT_FRAME_SAMPLES, len(self._pcm_fifo))
+            for i in range(take):
+                out[i] = self._pcm_fifo.popleft()
+            self._was_playing = True
+            return out, False, False
+
+    def close(self) -> None:
+        self._stop_flag = True
+        self._jobs.put(None)
+        if self._worker.is_alive():
+            self._worker.join(timeout=3.0)

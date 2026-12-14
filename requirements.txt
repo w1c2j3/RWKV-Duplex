@@ -1,0 +1,13 @@
+# Install PyTorch and torchaudio for your GPU first. Tested with Python 3.12.
+qwen-tts==0.1.1
+faster-qwen3-tts==0.3.2
+transformers==4.57.3
+accelerate
+fastapi
+uvicorn
+websockets>=15
+numpy
+scipy
+soundfile
+requests
+beautifulsoup4
