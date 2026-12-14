@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Union
 
+import anyio
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -69,7 +70,6 @@ HTML_PAGE = r"""<!doctype html>
 let ws = null, ctx = null, micNode = null, stream = null, nextPlay = 0;
 let activeSources = [];
 let pendingSegments = [];
-let activeTurnId = 0;
 const logEl = document.getElementById('log');
 const stWs = document.getElementById('stWs');
 const stEng = document.getElementById('stEng');
@@ -171,7 +171,6 @@ btnStart.onclick = async () => {
         appendLog('\n--- 已重置对话记忆（服务端已确认）---\n');
         return;
       }
-      if (msg.turn_id !== undefined) activeTurnId = msg.turn_id;
       if (Array.isArray(msg.play_segments) && msg.play_segments.length > 0) {
         for (const seg of msg.play_segments) pendingSegments.push(seg);
       }
@@ -184,8 +183,8 @@ btnStart.onclick = async () => {
       const f32 = new Float32Array(ev.data);
       let peak = 0;
       for (let i = 0; i < f32.length; i++) if (Math.abs(f32[i]) > peak) peak = Math.abs(f32[i]);
-      if (peak < 1e-4) {
-        // Silence frame: only confirm a segment if real audio frames were actually scheduled and finished!
+      if (peak < 1e-4 && !pendingSegments.length) {
+        // Silence frame without a segment end marker: skip scheduling audio.
         return;
       }
       const ab = ctx.createBuffer(1, f32.length, 24000);
@@ -195,12 +194,14 @@ btnStart.onclick = async () => {
       const now = ctx.currentTime;
       if (nextPlay < now) nextPlay = now + 0.02;
       activeSources.push(bs);
-      // Confirm played ONLY when the final audio source in the queue finishes playing (never on silence or first 80ms frame!)
+      // Metadata belongs to this PCM frame, even when it contains only the trailing pause.
+      const finished = pendingSegments.splice(0);
       bs.onended = () => {
         activeSources = activeSources.filter(x => x !== bs);
-        if (activeSources.length === 0 && pendingSegments.length > 0 && ws && ws.readyState === 1) {
-          const seg = pendingSegments.shift();
-          ws.send(JSON.stringify({ cmd: 'played', turn_id: seg.turn_id, seg_idx: seg.seg_idx }));
+        if (ws && ws.readyState === 1) {
+          for (const seg of finished) {
+            ws.send(JSON.stringify({ cmd: 'played', turn_id: seg.turn_id, seg_idx: seg.seg_idx }));
+          }
         }
       };
       bs.start(nextPlay);
@@ -252,19 +253,13 @@ def build_app(
             eng = await loop.run_in_executor(None, engine_or_factory)
         else:
             with single_owner_lock:
-                if single_owner_busy["active"]:
-                    await ws.send_text(
-                        json.dumps(
-                            {
-                                "type": "busy",
-                                "message": "当前已有活跃语音会话，请关闭另一标签页后再试",
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                    await ws.close(code=1013)
-                    return
-                single_owner_busy["active"] = True
+                busy = single_owner_busy["active"]
+                if not busy:
+                    single_owner_busy["active"] = True
+            if busy:
+                await ws.send_json({"type": "busy", "message": "当前已有活跃语音会话，请关闭另一标签页后再试"})
+                await ws.close(code=1013)
+                return
             eng = engine_or_factory
 
         try:
@@ -301,7 +296,8 @@ def build_app(
         finally:
             if is_factory:
                 if hasattr(eng, "close"):
-                    await loop.run_in_executor(None, eng.close)
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(eng.close)
             else:
                 with single_owner_lock:
                     single_owner_busy["active"] = False

@@ -46,7 +46,7 @@ from train_py.models.rwkv7_fla import (
 )
 from train_py.models.thinker_duplex import DuplexFusionConfig
 from train_py.run_local_hybrid_thinker import RWKVWorldTrieTokenizer
-from train_py.train_thinker import all_reduce_mean, all_reduce_sum, check_stage_gate
+from train_py.train_thinker import all_reduce_sum, check_stage_gate
 
 
 def setup_ddp() -> Tuple[int, int, int, torch.device]:
@@ -71,7 +71,9 @@ class ShardedSmoothConvDataset:
         all_shards = sorted(shard_dir.glob("*.npz"))
         if not all_shards:
             raise FileNotFoundError(f"No .npz shards found in {shard_dir}")
-        self.shards = all_shards[rank::world_size] or all_shards
+        if len(all_shards) < world_size:
+            raise ValueError(f"{shard_dir}: {len(all_shards)} shards for {world_size} ranks. Use smaller shards or fewer ranks.")
+        self.shards = all_shards[rank::world_size]
         self.rank = rank
 
     def iter_stateful_batches(
@@ -144,7 +146,7 @@ class ShardedSmoothConvDataset:
                 pos[b] = p1
                 active += 1
 
-            if active == 0 or (exhausted and active < max(1, batch_size // 2)):
+            if active == 0:
                 break
             yield reset_mask, b_feat, b_prev, b_tgt, b_w, b_act
 
@@ -325,8 +327,14 @@ def save_stage2_ckpt(
         sd["duplex.head_control"] = bb.head.weight[CONTROL_TOKEN_START:].detach().float().cpu()
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    projection = bb.blocks[0].att.key
     torch.save(
         {
+            "peft": {
+                "peft_mode": projection.peft_mode,
+                "peft_rank": projection.rank,
+                "peft_alpha": projection.alpha,
+            },
             "format": "pure_rwkv_v2_stage2_dual_clock",
             "epoch": epoch,
             "global_step": step,
@@ -344,8 +352,11 @@ def _collate_replay_batch(
     batch_size: int,
     device: torch.device,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
-    chosen = [rng.choice(samples) for _ in range(batch_size)]
-    max_pref = max((len(p) for p, _, _ in chosen), default=0)
+    # Zero is a real token. Group by prefix length so padding never alters recurrent state.
+    first = rng.choice(samples)
+    max_pref = len(first[0])
+    pool = [sample for sample in samples if len(sample[0]) == max_pref]
+    chosen = [first] + [rng.choice(pool) for _ in range(batch_size - 1)]
     max_win = max(len(inp) for _, inp, _ in chosen)
 
     pref_t: Optional[torch.Tensor] = None
@@ -370,7 +381,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--base-pth", default=str(REPO_ROOT / "models/rwkv7-g1m-2.9b-20261130-ctx65536.pth"))
     ap.add_argument("--train-dir", default=str(REPO_ROOT / "pure_rwkv_v2/data_packed/smoothconv_sv512/train"))
     ap.add_argument("--val-dir", default=str(REPO_ROOT / "pure_rwkv_v2/data_packed/smoothconv_sv512/val"))
-    ap.add_argument("--replay-jsonl-gz", default=str(REPO_ROOT / "pure_rwkv_v2/data_raw/train_v3_zh.jsonl.gz"))
+    ap.add_argument("--replay-jsonl-gz", default=str(REPO_ROOT / "dataset_v3/train_v3_zh.jsonl.gz"))
     ap.add_argument("--vocab", default=str(REPO_ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"))
     ap.add_argument("--out-dir", default=str(REPO_ROOT / "runs/stage2_dual_clock_2p9b"))
     ap.add_argument("--peft-mode", choices=["lora", "miss"], default="lora")
@@ -567,6 +578,10 @@ def main() -> int:
                     )
 
         if accum > 0:
+            # The last group may have fewer microbatches than grad_accum.
+            for param in raw_mod.parameters():
+                if param.grad is not None:
+                    param.grad.mul_(args.grad_accum / accum)
             torch.nn.utils.clip_grad_norm_(
                 [p for p in raw_mod.parameters() if p.requires_grad], max_norm=1.0
             )
@@ -606,8 +621,7 @@ def main() -> int:
                 val_state = val_state.detach()
 
             for k, v in ab.items():
-                if math.isfinite(v):
-                    agg[k] = agg.get(k, 0.0) + v
+                agg[k] = agg.get(k, 0.0) + v
             n_val += 1
 
         count_keys = {
@@ -615,18 +629,21 @@ def main() -> int:
             "eos_tp", "eos_gt", "eos_pred",
             "sil_false_speak", "sil_total",
         }
-        rate_keys = {
-            "bos_recall_pm160ms", "bos_precision_pm160ms",
-            "eos_recall_pm160ms", "eos_precision_pm160ms",
-            "false_speak_on_sil_rate",
+        # Every rank must reduce the same keys in the same order, even with no local windows.
+        mean_keys = {
+            "speech_loss_real",
+            "speech_loss_zero_audio",
+            "delta_loss_zero_nats",
+            "delta_loss_shuffle_nats",
+            "is_boundary_proxy",
         }
+        windows = all_reduce_sum(float(n_val), device, world_size)
+        if not windows:
+            raise RuntimeError("No validation windows in the supplied shards")
         final_metrics: Dict[str, float] = {}
-        for k in sorted(set(agg.keys()) | count_keys):
-            v = agg.get(k, 0.0)
-            if k in count_keys:
-                final_metrics[k] = all_reduce_sum(v, device, world_size)
-            elif k not in rate_keys:
-                final_metrics[k] = all_reduce_mean(v / max(1, n_val), device, world_size)
+        for k in sorted(count_keys | mean_keys):
+            total = all_reduce_sum(agg.get(k, 0.0), device, world_size)
+            final_metrics[k] = total if k in count_keys else total / windows
 
         bos_gt = final_metrics.get("bos_gt", 0.0)
         bos_tp = final_metrics.get("bos_tp", 0.0)

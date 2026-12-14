@@ -152,7 +152,6 @@ class PyTorchLightningDuplexEngine:
         self.to_user_interrupted_ids = self.tok.encode("。\n\nUser: ")
 
         self.persona = persona
-        self._remote_client = None
         self._remote_session_id = f"voice2p9b-{int(time.time())}"
         self._remote_history: List[dict] = []
         self._remote_sys_entry: dict = {}
@@ -172,7 +171,6 @@ class PyTorchLightningDuplexEngine:
         self._remote_http: Optional[Any] = None
         self._pending_error: str = ""
         self._pending_turns: Dict[int, Dict[str, Any]] = {}
-        self._pending_play_segments: collections.deque[Dict[str, Any]] = collections.deque()
         self.last_turn_metrics: Dict[str, Any] = {}
         if self.rwkv_base_url:
             import requests as _req
@@ -489,20 +487,16 @@ class PyTorchLightningDuplexEngine:
         seg_idx = len(turn["segments"])
         turn["segments"].append(seg_text)
         turn["emotion"] = seg_emotion
-        self._pending_play_segments.append(
-            {
-                "turn_id": epoch,
-                "seg_idx": seg_idx,
-                "text": seg_text,
-                "emotion": seg_emotion,
-            }
+        self.tts.enqueue_sentence(
+            seg_text,
+            emotion=seg_emotion,
+            segment={"turn_id": epoch, "seg_idx": seg_idx},
         )
         return seg_idx
 
     def _abort_unplayed_turns_locked(self) -> None:
         for turn in self._pending_turns.values():
             turn["aborted"] = True
-        self._pending_play_segments.clear()
 
     def confirm_played(self, turn_id: int, seg_idx: int) -> bool:
         """Commits a spoken segment to conversation history ONLY after playback is confirmed."""
@@ -535,7 +529,6 @@ class PyTorchLightningDuplexEngine:
             self._turn_epoch += 1
             self._pending_error = ""
             self._pending_turns.clear()
-            self._pending_play_segments.clear()
         if self._gen_thread is not None and self._gen_thread.is_alive():
             self._gen_thread.join(timeout=1.5)
         if self._primer_state:
@@ -851,7 +844,6 @@ class PyTorchLightningDuplexEngine:
                 streamed_any_clause = True
                 if first_clause_turn_ms is None:
                     first_clause_turn_ms = round((time.perf_counter() - t_turn0) * 1000.0, 1)
-                self.tts.enqueue_sentence(clause_txt, emotion=clause_emo)
 
             for hop in range(3):
                 with self._state_lock:
@@ -963,11 +955,6 @@ class PyTorchLightningDuplexEngine:
                     for sent_txt, sent_emo in sentences:
                         self._stage_turn_segment_locked(epoch, user_payload, sent_txt, sent_emo)
                 self._out_text_queue.append(clean_body)
-
-            # Only enqueue sentences here if they were NOT already streamed incrementally during SSE!
-            if not streamed_any_clause:
-                for sent_txt, sent_emo in sentences:
-                    self.tts.enqueue_sentence(sent_txt, emotion=sent_emo)
         except Exception as exc:
             print(f"[v3-remote-dsh] generation error: {exc!r}", file=sys.stderr, flush=True)
             with self._state_lock:
@@ -1448,8 +1435,8 @@ class PyTorchLightningDuplexEngine:
             if self._pending_error:
                 err_msg = self._pending_error
                 self._pending_error = ""
-            while self._pending_play_segments:
-                play_segments.append(self._pending_play_segments.popleft())
+            if self._is_remote_backend():
+                play_segments = self.tts.completed_segments()
             cur_turn_id = self._turn_epoch
 
         lat_ms = (time.perf_counter() - t0) * 1000.0

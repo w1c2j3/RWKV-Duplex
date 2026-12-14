@@ -1,10 +1,44 @@
 cmake_minimum_required(VERSION 3.24)
 
+project(rwkv_duplex LANGUAGES CXX)
+
+set(RWKV_GPU_BACKEND CUDA CACHE STRING "Lightning backend (CUDA or HIP)")
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+option(BUILD_RWKV_INFERENCE "Build _rwkv_inference Python module via rwkv-lightning-v1.8.20" ON)
+option(BUILD_LEGACY_DUPLEX_CPP "Build legacy CUDA C++ duplex CLI and tests" ON)
+
+if(RWKV_GPU_BACKEND STREQUAL "HIP")
+    set(BUILD_LEGACY_DUPLEX_CPP OFF CACHE BOOL "Build legacy CUDA C++ duplex CLI and tests" FORCE)
+endif()
+
+if(BUILD_RWKV_INFERENCE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/rwkv-lightning-v1.8.20/CMakeLists.txt")
+    set(RWKV7_STATE_TUNING OFF CACHE BOOL "Build upstream training tools")
+    set(RWKV7_FAST_BUILD_TESTS OFF CACHE BOOL "Build upstream tests")
+    set(RWKV_BUILD_PEFT_MERGE OFF CACHE BOOL "Build upstream merge tool")
+    add_subdirectory(rwkv-lightning-v1.8.20 EXCLUDE_FROM_ALL)
+
+    find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
+    execute_process(COMMAND "${Python_EXECUTABLE}" -c
+        "import pathlib, torch; print(pathlib.Path(torch.__file__).parent / 'include')"
+        OUTPUT_VARIABLE TORCH_HEADERS OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    Python_add_library(_rwkv_inference MODULE WITH_SOABI cpp/inference.cpp)
+    target_compile_features(_rwkv_inference PRIVATE cxx_std_17)
+    target_include_directories(_rwkv_inference PRIVATE "${TORCH_HEADERS}")
+    target_link_libraries(_rwkv_inference PRIVATE rwkv::backend)
+    if(RWKV_GPU_BACKEND STREQUAL "CUDA")
+        find_package(CUDAToolkit REQUIRED)
+        target_link_libraries(_rwkv_inference PRIVATE CUDA::cudart)
+    endif()
+    set_target_properties(_rwkv_inference PROPERTIES CXX_VISIBILITY_PRESET hidden)
+elseif(BUILD_RWKV_INFERENCE)
+    message(STATUS "Skipping _rwkv_inference: rwkv-lightning-v1.8.20 submodule not initialized (run git submodule update --init)")
+endif()
+
+if(BUILD_LEGACY_DUPLEX_CPP)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "CUDA architectures")
 endif()
-
-project(rwkv_speechchat_lightning LANGUAGES CXX CUDA)
+enable_language(CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -391,3 +425,4 @@ if(WITH_RWKV_LIGHTNING_CUDA)
     target_compile_options(test_closed_loop_e2e PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
     add_test(NAME test_closed_loop_e2e COMMAND test_closed_loop_e2e)
 endif()
+endif() # BUILD_LEGACY_DUPLEX_CPP

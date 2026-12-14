@@ -62,7 +62,8 @@ class StreamingSenseVoiceBridge:
             return t.to(device=self.device, dtype=td).contiguous()
         self.ctc_w = _load_one("ctc.weight", torch.bfloat16)  # [25055, 512]
         self.ctc_b = _load_one("ctc.bias", torch.bfloat16)    # [25055]
-        del raw_bytes, mv
+        mv.release()
+        del raw_bytes
         self.ctc_vocab = int(self.ctc_b.shape[0])
 
         # Build clean Chinese + English + digits + `？`/`，` LUT (blocking silence-edge `.` / `。` & Hangul/Kana)

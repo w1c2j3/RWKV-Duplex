@@ -28,9 +28,12 @@ def _ddp_worker(rank: int, world_size: int, ckpt_path: str) -> None:
     from pure_rwkv_v2.train.train_stage2_dual_clock import Stage2DualClockModule, save_stage2_ckpt
     from train_py.models.rwkv7_fla import RWKV7Backbone, RWKV7Dims
 
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = "29589"
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    dist.init_process_group(
+        "gloo",
+        init_method=Path(ckpt_path + ".rdzv").as_uri(),
+        rank=rank,
+        world_size=world_size,
+    )
     try:
         torch.manual_seed(123 + rank)
         dims = RWKV7Dims(vocab_size=65536, d_model=64, n_layers=1, d_ffn=192, head_size=64)

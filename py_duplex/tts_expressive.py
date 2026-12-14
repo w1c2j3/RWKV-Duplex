@@ -134,7 +134,40 @@ def parse_emotion_and_clean(text: str, default_emotion: str = "neutral") -> Tupl
     return emo, text
 
 
-class ExpressiveQwen3TTS:
+class PlaybackFIFO(collections.deque):
+    """Sample offsets and segment ends share the TTS lock. A streaming gap has no end marker."""
+
+    def __init__(self):
+        super().__init__()
+        self.written = 0
+        self.ends = collections.deque()
+
+    def extend(self, samples, segment=None):
+        super().extend(samples)
+        self.written += len(samples)
+        if segment is not None:
+            self.ends.append((self.written, segment))
+
+    def clear(self):
+        super().clear()
+        self.ends.clear()
+        self.written = 0
+
+    def completed(self):
+        played = self.written - len(self)
+        result = []
+        while self.ends and self.ends[0][0] <= played:
+            result.append(self.ends.popleft()[1])
+        return result
+
+
+class _Playback:
+    def completed_segments(self):
+        with self._mtx:
+            return self._pcm_fifo.completed()
+
+
+class ExpressiveQwen3TTS(_Playback):
     """CUDA-Graph Streaming `Qwen3-TTS-12Hz-1.7B-CustomVoice` 24kHz TTS with rich actor-directed emotions."""
 
     def __init__(
@@ -176,17 +209,17 @@ class ExpressiveQwen3TTS:
 
         self._mtx = threading.Lock()
         self._epoch = 0
-        self._pcm_fifo: collections.deque[float] = collections.deque()
+        self._pcm_fifo = PlaybackFIFO()
         self._pending_barge_in = False
         self._was_playing = False
         self._worker_busy = False
         self._worker_epoch = -1
-        self._jobs: queue.Queue[Optional[Tuple[int, str, str, Optional[str]]]] = queue.Queue()
+        self._jobs: queue.Queue[Optional[Tuple[int, str, str, Optional[str], Optional[dict]]]] = queue.Queue()
         self._stop_flag = False
         self._worker = threading.Thread(target=self._worker_loop, name="expressive-qwen3tts", daemon=True)
         self._worker.start()
 
-    def enqueue_sentence(self, text: str, emotion: str = "neutral", instruct_override: Optional[str] = None) -> None:
+    def enqueue_sentence(self, text: str, emotion: str = "neutral", instruct_override: Optional[str] = None, *, segment=None) -> None:
         emo, clean = parse_emotion_and_clean(text, default_emotion=emotion)
         if not clean or len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", clean)) < 1:
             return
@@ -194,7 +227,7 @@ class ExpressiveQwen3TTS:
             clean += "。"
         with self._mtx:
             ep = self._epoch
-        self._jobs.put((ep, clean, emo, instruct_override))
+        self._jobs.put((ep, clean, emo, instruct_override, segment))
 
     def request_barge_in(self) -> None:
         with self._mtx:
@@ -246,7 +279,7 @@ class ExpressiveQwen3TTS:
                 continue
             if item is None:
                 break
-            ep, text, emo, inst_override = item
+            ep, text, emo, inst_override, segment = item
             with self._mtx:
                 if ep != self._epoch:
                     continue
@@ -309,7 +342,7 @@ class ExpressiveQwen3TTS:
                     out_list = np.concatenate([wav, pad_gap]).tolist()
                     with self._mtx:
                         if ep == self._epoch:
-                            self._pcm_fifo.extend(out_list)
+                            self._pcm_fifo.extend(out_list, segment)
             except Exception as exc:
                 print(f"[ExpressiveQwen3TTS] synth error ({text[:30]}): {exc}", file=sys.stderr, flush=True)
             finally:
@@ -376,7 +409,7 @@ MARCH7TH_VOICE_BANK: Dict[str, Tuple[Path, str]] = {
 }
 
 
-class ExpressiveQwen3VoiceCloneTTS:
+class ExpressiveQwen3VoiceCloneTTS(_Playback):
     """CUDA-Graph Zero-Shot ICL Voice-Cloning 24kHz TTS (`Qwen3-TTS-12Hz-1.7B-Base`).
 
     Uses verified studio-dry character reference clips (default: Honkai: Star Rail March 7th / 三月七)
@@ -481,17 +514,17 @@ class ExpressiveQwen3VoiceCloneTTS:
 
         self._mtx = threading.Lock()
         self._epoch = 0
-        self._pcm_fifo: collections.deque[float] = collections.deque()
+        self._pcm_fifo = PlaybackFIFO()
         self._pending_barge_in = False
         self._was_playing = False
         self._worker_busy = False
         self._worker_epoch = -1
-        self._jobs: queue.Queue[Optional[Tuple[int, str, str]]] = queue.Queue()
+        self._jobs: queue.Queue[Optional[Tuple[int, str, str, Optional[dict]]]] = queue.Queue()
         self._stop_flag = False
         self._worker = threading.Thread(target=self._worker_loop, name="expressive-qwen3-clone", daemon=True)
         self._worker.start()
 
-    def enqueue_sentence(self, text: str, emotion: str = "neutral", instruct_override: Optional[str] = None) -> None:
+    def enqueue_sentence(self, text: str, emotion: str = "neutral", instruct_override: Optional[str] = None, *, segment=None) -> None:
         emo, clean = parse_emotion_and_clean(text, default_emotion=emotion)
         if not clean or len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", clean)) < 1:
             return
@@ -499,7 +532,7 @@ class ExpressiveQwen3VoiceCloneTTS:
             clean += "。"
         with self._mtx:
             ep = self._epoch
-        self._jobs.put((ep, clean, emo))
+        self._jobs.put((ep, clean, emo, segment))
 
     def request_barge_in(self) -> None:
         with self._mtx:
@@ -557,7 +590,7 @@ class ExpressiveQwen3VoiceCloneTTS:
                 continue
             if item is None:
                 break
-            ep, text, emo = item
+            ep, text, emo, segment = item
             with self._mtx:
                 if ep != self._epoch:
                     continue
@@ -620,7 +653,7 @@ class ExpressiveQwen3VoiceCloneTTS:
                         pad_gap = np.zeros(int(0.065 * OUT_SR), dtype=np.float32).tolist()
                         with self._mtx:
                             if ep == self._epoch:
-                                self._pcm_fifo.extend(pad_gap)
+                                self._pcm_fifo.extend(pad_gap, segment)
                 else:
                     with self._gpu_lock:
                         with self._mtx:
@@ -664,7 +697,7 @@ class ExpressiveQwen3VoiceCloneTTS:
                         out_list = np.concatenate([wav, pad_gap]).tolist()
                         with self._mtx:
                             if ep == self._epoch:
-                                self._pcm_fifo.extend(out_list)
+                                self._pcm_fifo.extend(out_list, segment)
             except Exception as exc:
                 print(f"[ExpressiveQwen3VoiceCloneTTS] synth error ({text[:30]}): {exc}", file=sys.stderr, flush=True)
             finally:
@@ -705,7 +738,7 @@ class ExpressiveQwen3VoiceCloneTTS:
             self._worker.join(timeout=3.0)
 
 
-class ExpressiveZipVoiceTTS:
+class ExpressiveZipVoiceTTS(_Playback):
     """Async multi-emotion ZipVoice-Distill 24kHz TTS with zero-gap FIFO & instant barge-in."""
 
     def __init__(
@@ -738,11 +771,11 @@ class ExpressiveZipVoiceTTS:
 
         self._mtx = threading.Lock()
         self._epoch = 0
-        self._pcm_fifo: collections.deque[float] = collections.deque()
+        self._pcm_fifo = PlaybackFIFO()
         self._pending_barge_in = False
         self._was_playing = False
         self._worker_busy = False
-        self._jobs: queue.Queue[Optional[Tuple[int, str, str]]] = queue.Queue()
+        self._jobs: queue.Queue[Optional[Tuple[int, str, str, Optional[dict]]]] = queue.Queue()
         self._stop_flag = False
         self._worker = threading.Thread(target=self._worker_loop, name="expressive-zipvoice", daemon=True)
         self._worker.start()
@@ -796,7 +829,7 @@ class ExpressiveZipVoiceTTS:
                 profiles[name] = VoiceProfile(name, fallback_samples, fallback_sr, "在以前的研究里。", spd, steps)
         return profiles
 
-    def enqueue_sentence(self, text: str, emotion: str = "neutral") -> None:
+    def enqueue_sentence(self, text: str, emotion: str = "neutral", *, segment=None) -> None:
         emo, clean = parse_emotion_and_clean(text, default_emotion=emotion)
         if not clean or len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", clean)) < 1:
             return
@@ -804,7 +837,7 @@ class ExpressiveZipVoiceTTS:
             clean += "。"
         with self._mtx:
             ep = self._epoch
-        self._jobs.put((ep, clean, emo))
+        self._jobs.put((ep, clean, emo, segment))
 
     def request_barge_in(self) -> None:
         with self._mtx:
@@ -837,7 +870,7 @@ class ExpressiveZipVoiceTTS:
                 continue
             if item is None:
                 break
-            ep, text, emo = item
+            ep, text, emo, segment = item
             with self._mtx:
                 if ep != self._epoch:
                     continue
@@ -883,7 +916,7 @@ class ExpressiveZipVoiceTTS:
 
                 with self._mtx:
                     if ep == self._epoch:
-                        self._pcm_fifo.extend(out_list)
+                        self._pcm_fifo.extend(out_list, segment)
             except Exception as exc:
                 print(f"[ExpressiveZipVoiceTTS] synth error ({text[:30]}): {exc}", file=sys.stderr, flush=True)
             finally:

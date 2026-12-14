@@ -229,8 +229,15 @@ def test_v3_remote_dispatch_reset_and_error_surfacing() -> None:
     class _FakeTTS:
         def __init__(self) -> None:
             self.enqueued: list[tuple[str, str]] = []
+            self.completed: list[dict[str, Any]] = []
 
-        def enqueue_sentence(self, text: str, emotion: str = "neutral") -> None:
+        def completed_segments(self):
+            result, self.completed = self.completed, []
+            return result
+
+        def enqueue_sentence(self, text: str, emotion: str = "neutral", *, segment=None) -> None:
+            if segment is not None:
+                self.completed.append(segment)
             self.enqueued.append((text, emotion))
 
         def pull_frame_24k(self):
@@ -263,7 +270,6 @@ def test_v3_remote_dispatch_reset_and_error_surfacing() -> None:
     eng.enable_search = True
     eng.rwkv_base_url = "http://127.0.0.1:18430/v1"
     eng.native_dsh_tools = True
-    eng._remote_client = None
     eng._remote_http = _FakeSession()
     eng._remote_session_id = "init-sess"
     eng._remote_model_name = "test-model"
@@ -271,7 +277,6 @@ def test_v3_remote_dispatch_reset_and_error_surfacing() -> None:
     eng._remote_history = []
     eng._pending_error = ""
     eng._pending_turns = {}
-    eng._pending_play_segments = deque()
     eng.model = None
     eng.emb_table = None
     eng._primer_state = []
@@ -386,7 +391,7 @@ def test_v3_real_constructor_init() -> None:
             device="cpu",
         )
         assert eng._is_remote_backend() is True
-        assert len(eng._pending_play_segments) == 0
+        assert eng.model is None
         eng.reset()
         eng.close()
     print("[PASS] test_v3_real_constructor_init")
