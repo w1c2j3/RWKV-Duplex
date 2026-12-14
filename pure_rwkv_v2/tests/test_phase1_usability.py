@@ -355,6 +355,43 @@ def test_v3_remote_dispatch_reset_and_error_surfacing() -> None:
     print("[PASS] test_v3_remote_dispatch_reset_and_error_surfacing")
 
 
+def test_v3_real_constructor_init() -> None:
+    from unittest.mock import patch
+    import py_duplex.lightning_duplex_engine as lde
+
+    class _Noop:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def reset(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    with (
+        patch.object(lde, "StreamingSenseVoiceBridge", _Noop),
+        patch.object(lde, "AsyncSearchManager", _Noop),
+        patch.object(lde, "DshLiveToolExecutor", _Noop),
+        patch.object(lde, "ExpressiveZipVoiceTTS", _Noop),
+        patch.object(lde, "ExpressiveQwen3TTS", _Noop),
+        patch.object(lde, "ExpressiveQwen3VoiceCloneTTS", _Noop),
+    ):
+        eng = lde.PyTorchLightningDuplexEngine(
+            model_path="",
+            vocab_path=str(REPO_ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"),
+            sensevoice_st="",
+            tts_backend="zipvoice",
+            rwkv_base_url="http://127.0.0.1:1/v1",
+            device="cpu",
+        )
+        assert eng._is_remote_backend() is True
+        assert len(eng._pending_play_segments) == 0
+        eng.reset()
+        eng.close()
+    print("[PASS] test_v3_real_constructor_init")
+
+
 def test_stage2_always_silence_counterexample_and_promotion_gate() -> None:
     from train_py.models.rwkv7_fla import TOKEN_AGENT_BOS, TOKEN_AGENT_EOS, TOKEN_DUPLEX_SIL
     from train_py.models.thinker_duplex import RWKV7DuplexThinker
@@ -451,5 +488,6 @@ if __name__ == "__main__":
     test_pure_websocket_and_rdx1_protocol()
     test_self_check_fails_on_missing_assets()
     test_v3_remote_dispatch_reset_and_error_surfacing()
+    test_v3_real_constructor_init()
     test_stage2_always_silence_counterexample_and_promotion_gate()
     print("\nALL_PHASE1_USABILITY_TESTS_PASSED")

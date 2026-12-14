@@ -172,7 +172,7 @@ class PyTorchLightningDuplexEngine:
         self._remote_http: Optional[Any] = None
         self._pending_error: str = ""
         self._pending_turns: Dict[int, Dict[str, Any]] = {}
-        self._pending_play_segments: Deque[Dict[str, Any]] = deque()
+        self._pending_play_segments: collections.deque[Dict[str, Any]] = collections.deque()
         self.last_turn_metrics: Dict[str, Any] = {}
         if self.rwkv_base_url:
             import requests as _req
