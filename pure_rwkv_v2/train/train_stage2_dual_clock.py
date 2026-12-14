@@ -397,9 +397,14 @@ def main() -> int:
     args = build_arg_parser().parse_args()
 
     rank, local_rank, world_size, device = setup_ddp()
+    is_rocm = bool(getattr(torch.version, "hip", None))
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        if is_rocm:
+            os.environ.setdefault("HSA_XNACK", "0")
+            os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
     t_init = time.time()
     model_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -464,8 +469,9 @@ def main() -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         n_train = sum(p.numel() for p in raw_mod.parameters() if p.requires_grad)
         print(
-            f"[Stage2-DualClock] Ready in {time.time() - t_init:.1f}s | GPUs={world_size} | "
-            f"B/gpu={args.batch_size} T={args.tbptt_win} | trainable={n_train/1e6:.2f}M | "
+            f"[Stage2-DualClock] Ready in {time.time() - t_init:.1f}s | "
+            f"Backend={'ROCm/HIP' if is_rocm else ('CUDA' if device.type == 'cuda' else 'CPU')} | "
+            f"GPUs={world_size} | B/gpu={args.batch_size} T={args.tbptt_win} | trainable={n_train/1e6:.2f}M | "
             f"train_shards={len(train_ds.shards)} val_shards={len(val_ds.shards)} replay_samples={len(replay_samples)}",
             flush=True,
         )
