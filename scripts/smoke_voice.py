@@ -14,7 +14,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="ws://127.0.0.1:18765/ws/audio")
     parser.add_argument("--wav", type=Path, default=Path(__file__).resolve().parents[1] /
-                        "models/datasets/cn_ref_candidates/march7th/m7_09_442.wav")
+                        "model_weights/voices/march7th/m7_09_442.wav")
     args = parser.parse_args()
     wav, sr = sf.read(args.wav, dtype="float32", always_2d=True)
     pcm = resample_poly(wav.mean(axis=1), 16000, sr).astype("<f4")

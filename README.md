@@ -41,22 +41,22 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 ## 3. 准备模型
 
-从仓库根目录运行，要求本机与服务器都安装 rsync，并已配置 SSH 公钥。脚本只取 [校验清单](weights.sha256) 中的 17 个文件，合计约 10.16 GiB，支持断点续传，传输后自动检查 SHA256。
+从仓库根目录运行，默认使用 rsync，也可指定 scp。请先配置 SSH 公钥。脚本只取 [校验清单](weights.sha256) 中的 17 个文件，合计约 10.16 GiB，rsync 模式支持断点续传，传输后自动检查 SHA256。
 
 ```bash
 DRY_RUN=1 ./scripts/fetch_weights.sh
-./scripts/fetch_weights.sh
+TRANSFER=scp ./scripts/fetch_weights.sh
 ```
 
-默认源为 `rwkv@100.64.0.34` 的 `/tmp/rwkv-speechchat-mi250`。可通过两个位置参数替换主机和目录。手工复制时按下表放置，服务器上两处 models 目录在本地合并。
+默认源为 `rwkv@100.64.0.34` 的 `/tmp/rwkv-speechchat-mi250`。可通过两个位置参数替换主机和目录。手工复制时按下表放置，本地按用途存放在 model_weights 目录中。
 
 | 服务器相对路径 | 本地路径 |
 | --- | --- |
-| `models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth` | `models/` |
-| `models/Qwen3-TTS-12Hz-1.7B-Base/`，包含 speech_tokenizer | `models/Qwen3-TTS-12Hz-1.7B-Base/` |
-| `app/models/sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors` | `models/sensevoice_enc_12p5hz/` |
-| `app/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt` | `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/` |
-| `app/models/datasets/cn_ref_candidates/march7th/` 下的 m7_08_370.wav、m7_09_442.wav、m7_13_606.wav | `models/datasets/cn_ref_candidates/march7th/` |
+| `models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth` | `model_weights/llm/` |
+| `models/Qwen3-TTS-12Hz-1.7B-Base/`，包含 speech_tokenizer | `model_weights/tts/Qwen3-TTS-12Hz-1.7B-Base/` |
+| `app/models/sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors` | `model_weights/asr/sensevoice/` |
+| `app/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt` | `model_weights/asr/sensevoice/` |
+| `app/models/datasets/cn_ref_candidates/march7th/` 下的 m7_08_370.wav、m7_09_442.wav、m7_13_606.wav | `model_weights/voices/march7th/` |
 
 可运行 `sha256sum -c weights.sha256` 复查文件。合并后的 RWKV 权重已包含 NoRA 适配结果。RWKV 词表随子模块提供。
 
@@ -78,7 +78,7 @@ BACKEND=hip ./start_web_voice.sh 18430 18765 1
 
 - **无权重测试**。安装 pytest 和 httpx 后运行 `.venv/bin/python -m pytest -q tests`，覆盖 HTTP 分派、重置、音频帧和重连。
 - **真实语音回环**。先启动网页服务并保持浏览器麦克风断开，再运行 `.venv/bin/python scripts/smoke_voice.py`。默认通过 WebSocket 输入一段已有参考录音，也可传入 `--wav 文件路径`。收到文本和至少四帧非静音音频即通过。该测试不衡量识别准确率、音质或打断延迟。
-- **可选评测**。运行 `./verify_all.sh` 会访问外部搜索服务并生成报告。独立的 ASR 回环评分另需 sherpa-onnx 和服务器 tokens.txt 同目录下的 model.int8.onnx。评测脚本会额外加载一份 TTS，建议先关闭网页进程，保留语言模型服务。
+- **可选评测**。运行 `./verify_all.sh` 会访问外部搜索服务并生成报告。独立的 ASR 回环评分另需 sherpa-onnx 和服务器 tokens.txt 同目录下的 model.int8.onnx，放入本地 `model_weights/asr/sensevoice/`。评测脚本会额外加载一份 TTS，建议先关闭网页进程，保留语言模型服务。
 
 ## 开发入口
 

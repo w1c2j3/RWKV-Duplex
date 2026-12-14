@@ -13,5 +13,5 @@ mkdir -p "$out"
     --ood-jsonl evals/eval_voice_ood_20.jsonl --harbor-jsonl evals/eval_harbor_zh.jsonl \
     --out-json "$out/eval_v3_real_verify.json" --label v3_verify
 "$PYTHON" scripts/run_mi250_voice_audition.py --base-url "$url" \
-    --out-dir "$out/audition" --tts-device cuda:0 --tts-model "$ROOT/models/Qwen3-TTS-12Hz-1.7B-Base"
+    --out-dir "$out/audition" --tts-device cuda:0 --tts-model "$ROOT/model_weights/tts/Qwen3-TTS-12Hz-1.7B-Base"
 echo "Evaluation results in $out"

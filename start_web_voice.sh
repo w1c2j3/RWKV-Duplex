@@ -16,7 +16,7 @@ if ! curl -sf --max-time 2 "http://127.0.0.1:$LLM_PORT/v1/models" >/dev/null; th
     ./start_llm.sh "" "$LLM_PORT"
 fi
 select_gpu "$web_gpu"
-export QWEN3_TTS_MODEL_DIR="$ROOT/models/Qwen3-TTS-12Hz-1.7B-Base"
+export QWEN3_TTS_MODEL_DIR="$ROOT/model_weights/tts/Qwen3-TTS-12Hz-1.7B-Base"
 echo $$ > "logs/web-$WEB_PORT.pid"
 exec "$PYTHON" scripts/live_pytorch_lightning_demo.py --host 127.0.0.1 --port "$WEB_PORT" \
     --rwkv-base-url "http://127.0.0.1:$LLM_PORT/v1"

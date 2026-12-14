@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$0")/scripts/env.sh"
-MODEL="${1:-$ROOT/models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth}"
+MODEL="${1:-$ROOT/model_weights/llm/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth}"
 PORT="${2:-18430}"
 check_port "$PORT"
 select_gpu "${3:-${LLM_GPU:-0}}"

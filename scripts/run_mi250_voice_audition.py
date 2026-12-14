@@ -257,7 +257,7 @@ def main() -> int:
     ap.add_argument("--base-url", default="http://127.0.0.1:18430/v1")
     ap.add_argument("--out-dir", default=str(ROOT / "verify_audition"))
     ap.add_argument("--tts-device", default="cuda:0")
-    ap.add_argument("--tts-model", default=str(ROOT / "models/Qwen3-TTS-12Hz-1.7B-Base"))
+    ap.add_argument("--tts-model", default=str(ROOT / "model_weights/tts/Qwen3-TTS-12Hz-1.7B-Base"))
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -334,7 +334,7 @@ def main() -> int:
     ]
 
     entries: list[dict[str, str]] = [{"role": "system", "text": sys_p}]
-    sv_dir = ROOT / "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    sv_dir = ROOT / "model_weights/asr/sensevoice"
     turn_metrics: list[dict[str, Any]] = []
     right_segments: list[np.ndarray] = []
 

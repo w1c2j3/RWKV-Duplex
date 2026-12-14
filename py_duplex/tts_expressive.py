@@ -91,7 +91,7 @@ def parse_emotion_and_clean(text: str, default_emotion: str = "neutral") -> Tupl
     return emo, text
 
 
-MARCH7TH_REF_DIR = ROOT / "models/datasets/cn_ref_candidates/march7th"
+MARCH7TH_REF_DIR = ROOT / "model_weights/voices/march7th"
 MARCH7TH_VOICE_BANK: Dict[str, Tuple[Path, str]] = {
     "neutral": (
         MARCH7TH_REF_DIR / "m7_08_370.wav",

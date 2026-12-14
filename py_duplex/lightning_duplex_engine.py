@@ -49,7 +49,7 @@ class PyTorchLightningDuplexEngine:
     def __init__(
         self,
         vocab_path: str | Path = ROOT / "rwkv-lightning/assets/rwkv_vocab_v20230424.txt",
-        sensevoice_st: str | Path = ROOT / "models/sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors",
+        sensevoice_st: str | Path = ROOT / "model_weights/asr/sensevoice/sensevoice_encoder_512.safetensors",
         persona: str = "march7th",         # "march7th" | "default"
         barge_in_frames: int = 4,      # 320ms sustained foreground user speech -> stop Agent
         barge_in_rms: float = 0.030,
@@ -130,7 +130,7 @@ class PyTorchLightningDuplexEngine:
         self._gpu_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
-        _qwen3_model_id = os.environ.get("QWEN3_TTS_MODEL_DIR") or str(ROOT / "models/Qwen3-TTS-12Hz-1.7B-Base")
+        _qwen3_model_id = os.environ.get("QWEN3_TTS_MODEL_DIR") or str(ROOT / "model_weights/tts/Qwen3-TTS-12Hz-1.7B-Base")
         self.tts = ExpressiveQwen3VoiceCloneTTS(
             model_id=_qwen3_model_id,
             language="Chinese",

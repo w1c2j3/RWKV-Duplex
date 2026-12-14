@@ -30,8 +30,8 @@ class StreamingSenseVoiceBridge:
 
     def __init__(
         self,
-        safetensors_path: str | Path = ROOT / "models/sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors",
-        sv_tokens_path: str | Path = ROOT / "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tokens.txt",
+        safetensors_path: str | Path = ROOT / "model_weights/asr/sensevoice/sensevoice_encoder_512.safetensors",
+        sv_tokens_path: str | Path = ROOT / "model_weights/asr/sensevoice/tokens.txt",
         rwkv_vocab_path: str | Path = ROOT / "rwkv-lightning/assets/rwkv_vocab_v20230424.txt",
         device: str | torch.device = "cuda:0",
     ) -> None:
