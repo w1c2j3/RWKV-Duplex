@@ -12,8 +12,27 @@
 <body>
 <header>
   <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="M4 16v5m7-12v18m7-23v28m7-21v14m7-10v6"/></svg>RWKV <span>Duplex</span><small>V3</small></div>
+  <button id="debug" aria-expanded="false" aria-controls="panel">调试</button>
   <div class="connection"><i></i><span id="connection">未连接</span></div>
 </header>
+<section id="panel" hidden aria-label="语音调试">
+  <div class="tools">
+    <strong>语音调试</strong><span id="searchMode">尚未连接</span>
+    <label><input id="asr_only" type="checkbox"> 仅转录</label>
+    <button id="defaults">恢复默认</button>
+  </div>
+  <div class="sliders">
+    <label>收音门限 <output></output><input id="speech_db" type="range" min="-60" max="-24" value="-44"></label>
+    <label>停顿断句 <output></output><input id="pause_ms" type="range" min="400" max="2000" step="80" value="800"></label>
+    <label>识别间隔 <output></output><input id="update_ms" type="range" min="160" max="640" step="80" value="240"></label>
+    <label>打断门限 <output></output><input id="barge_db" type="range" min="-50" max="-12" value="-30"></label>
+  </div>
+  <div class="tools"><span id="level">输入 — dBFS</span><meter id="db" min="-70" max="0" value="-70"></meter>
+    <span id="vad">等待音频</span><span id="route"></span></div>
+  <div class="reading">即时识别 <span id="raw">—</span></div>
+  <div class="reading">整句定稿 <span id="final">—</span></div>
+  <p>漏字时降低收音门限，环境音触发时调高。句子被切断时延长停顿。参数仅在本页生效。</p>
+</section>
 <main>
   <section class="studio">
     <div class="top"><span class="model"><svg data-icon="chip"></svg>RWKV-7 · 2.9B</span><time id="timer">00:00</time></div>

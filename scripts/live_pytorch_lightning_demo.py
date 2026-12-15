@@ -37,11 +37,13 @@ def build_app(engine: PyTorchLightningDuplexEngine) -> FastAPI:
     @app.websocket("/ws/audio")
     async def ws_audio(ws: WebSocket):
         if busy.locked():
-            await ws.close(code=1013)
+            await ws.accept()
+            await ws.close(code=1013, reason="Session busy")
             return
         await busy.acquire()
         try:
             await ws.accept()
+            engine.reset_tuning()
             await asyncio.to_thread(engine.reset)
             ui = ws.query_params.get("ui") == "1"
             if ui:
@@ -52,7 +54,10 @@ def build_app(engine: PyTorchLightningDuplexEngine) -> FastAPI:
                     break
                 if "text" in msg and msg["text"]:
                     data = json.loads(msg["text"])
-                    if data.get("cmd") == "reset":
+                    if ui and data.get("cmd") == "tune":
+                        tuning = engine.configure(data.get("settings"))
+                        await ws.send_json({"tuning": tuning, "search": engine.enable_search})
+                    elif data.get("cmd") == "reset":
                         await asyncio.to_thread(engine.reset)
                         if ui:
                             await ws.send_json({"reset": True})

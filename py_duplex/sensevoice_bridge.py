@@ -148,6 +148,35 @@ class StreamingSenseVoiceBridge:
                 self._mel_queue.popleft()
         return newly
 
+    def _buffer_audio(self, pcm_1280: np.ndarray, voiced: bool) -> int:
+        newly = self._push_pcm_extract_lfr(pcm_1280)
+        if voiced:
+            if self._active_countdown <= 0 and not self._turn_lfr and len(self._lfr_history) > newly:
+                # Keep 2-frame pre-roll before voice onset so initial consonant is never clipped
+                hist_list = list(self._lfr_history)
+                self._turn_lfr.extend(hist_list[max(0, len(hist_list) - newly - 2) : len(hist_list) - newly])
+            self._active_countdown = 6  # 480ms tail guarantees 240ms lookahead always flushes!
+        elif self._active_countdown > 0:
+            self._active_countdown -= 1
+
+        if newly > 0 and self._active_countdown > 0 and len(self._turn_lfr) < len(self.sv.sinusoidal_pe) - 5:
+            hist_list = list(self._lfr_history)
+            self._turn_lfr.extend(hist_list[-newly:])
+
+        return newly
+
+    @torch.no_grad()
+    def push_audio(self, pcm: np.ndarray, voiced: bool) -> bool:
+        """Buffer the utterance independently of the legacy token/embedding trace."""
+        if self._cuda_stream is None:
+            self._buffer_audio(pcm, voiced)
+        else:
+            with torch.cuda.stream(self._cuda_stream):
+                self._buffer_audio(pcm, voiced)
+            self._cuda_stream.synchronize()
+        # Leave space for the prefix and up to two new LFR frames per packet.
+        return len(self._turn_lfr) >= len(self.sv.sinusoidal_pe) - len(self.sv.query_prefix) - 2
+
     @torch.no_grad()
     def step(
         self,
@@ -176,20 +205,7 @@ class StreamingSenseVoiceBridge:
         in_rms: float,
         rwkv_emb_table: torch.Tensor,
     ) -> Tuple[List[torch.Tensor], str, str]:
-        newly = self._push_pcm_extract_lfr(pcm_1280)
-        if in_rms >= 0.006:
-            if self._active_countdown <= 0 and not self._turn_lfr and len(self._lfr_history) > newly:
-                # Keep 2-frame pre-roll before voice onset so initial consonant is never clipped
-                hist_list = list(self._lfr_history)
-                self._turn_lfr.extend(hist_list[max(0, len(hist_list) - newly - 2) : len(hist_list) - newly])
-            self._active_countdown = 6  # 480ms tail guarantees 240ms lookahead always flushes!
-        elif self._active_countdown > 0:
-            self._active_countdown -= 1
-
-        if newly > 0 and self._active_countdown > 0 and len(self._turn_lfr) < 250:
-            hist_list = list(self._lfr_history)
-            self._turn_lfr.extend(hist_list[-newly:])
-
+        newly = self._buffer_audio(pcm_1280, in_rms >= 0.006)
         if newly <= 0 or self._total_lfr <= self.lookahead_lfr or self._active_countdown <= 0:
             if self._active_countdown <= 0:
                 self._prev_ctc_top1 = 0
@@ -282,6 +298,13 @@ class StreamingSenseVoiceBridge:
             for blk in self.sv.tp_encoders:
                 x = self.sv._run_block_batch(x, blk, has_residual=True, valid_mask=None)
             x = F.layer_norm(x, (512,), self.sv.tp_norm_w, self.sv.tp_norm_b, 1e-5)
+            if clear:
+                scores = F.linear(x[0, 1], self.ctc_w, self.ctc_b)
+                values = scores[list(SV_EMOTION_IDS)].float().tolist()
+                best = max(range(len(values)), key=values.__getitem__)
+                neutral = list(SV_EMOTION_IDS.values()).index("NEUTRAL")
+                if values[best] > values[neutral] + 4.2:
+                    self.last_emotion = list(SV_EMOTION_IDS.values())[best]
             logits = F.linear(x[0, 4:], self.ctc_w, self.ctc_b)
             ids = torch.argmax(logits, dim=-1).tolist()
             out_parts: List[str] = []

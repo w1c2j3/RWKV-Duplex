@@ -63,7 +63,8 @@ function refresh(s) {
   const speaking = s.playing.size > 0;
   $('interrupt').disabled = !speaking && !s.generating && !s.ttsActive && !reply;
   $('asr').textContent = s.muted ? '转录已暂停' : user ? '正在转录…' : '实时转录已开启';
-  if (speaking) status('RWKV 正在说话', s.muted ? '麦克风已关闭' : '直接说话即可打断回复');
+  if ($('asr_only').checked && !s.muted) status('仅转录', '正在识别语音，不会生成回复');
+  else if (speaking) status('RWKV 正在说话', s.muted ? '麦克风已关闭' : '直接说话即可打断回复');
   else if (s.ttsActive) status('正在合成语音…', '可以随时打断回复');
   else if (s.generating) status('正在思考…', '正在生成回复');
   else if (s.muted) status('麦克风已关闭', '打开麦克风即可继续对话');
@@ -105,6 +106,8 @@ function receive(s, data) {
   if (msg.ready) {
     clearTimeout(s.timeout);
     s.ready = true;
+    $('raw').textContent = $('final').textContent = '—';
+    tune();
     if (messages.childElementCount) {
       const divider = document.createElement('div');
       divider.className = 'divider';
@@ -121,6 +124,10 @@ function receive(s, data) {
     refresh(s);
     return;
   }
+  if (msg.tuning) {
+    $('searchMode').textContent = msg.search ? '联网工具已启用' : '离线模式';
+    return;
+  }
   if (s.pending) {
     if (!msg[s.pending]) return;
     if (msg.reset) clearLog();
@@ -133,6 +140,19 @@ function receive(s, data) {
     silence(s);
     endDraft(reply, '已打断');
     reply = null;
+  }
+  if (!$('panel').hidden) {
+    $('db').value = msg.input_db;
+    $('level').textContent = '输入 ' + msg.input_db + ' dBFS';
+    $('vad').textContent = msg.voiced ? '检测到声音' : msg.silence_ms ? '停顿 ' + msg.silence_ms + ' ms' : '等待语音';
+    $('route').textContent = msg.route;
+    if (msg.candidate != null) $('raw').textContent = msg.candidate || '—';
+    if (msg.asr_final) $('final').textContent = msg.asr;
+  }
+  if (msg.asr_discard && user) {
+    user.remove();
+    user = null;
+    if (!messages.childElementCount) clearLog();
   }
   if (msg.asr) user = write(user || message('user'), msg.asr, msg.asr_final);
   if (msg.preview) {
@@ -160,6 +180,11 @@ function switchButton(id, active, name, label) {
 function finish(s, title, hint) {
   if (s !== session) return;
   session = null;
+  $('searchMode').textContent = '尚未连接';
+  $('db').value = -70;
+  $('level').textContent = '输入 — dBFS';
+  $('vad').textContent = '等待音频';
+  $('route').textContent = '';
   clearTimeout(s.timeout);
   clearInterval(s.timer);
   silence(s);
@@ -207,7 +232,10 @@ $('start').onclick = async () => {
     s.gain.connect(ctx.destination);
     const socket = s.socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/audio?ui=1');
     socket.binaryType = 'arraybuffer';
-    socket.onclose = () => finish(s,'连接已断开','请检查网络、服务状态或关闭其他对话页面后重试');
+    socket.onclose = event => {
+      if (event.code === 1013) finish(s,'已有对话正在进行','请先结束其他页面中的语音对话，再重新连接');
+      else finish(s,'连接已断开','请检查网络或语音服务后重试');
+    };
     socket.onmessage = event => { if (s === session) receive(s, event.data); };
     const capture = s.capture = new AudioWorkletNode(ctx, 'capture', {numberOfOutputs:0, channelCount:1, channelCountMode:'explicit'});
     ctx.createMediaStreamSource(stream).connect(capture);
@@ -255,6 +283,7 @@ function command(cmd) {
 }
 $('interrupt').onclick = () => command('interrupt');
 function clearLog() {
+  $('raw').textContent = $('final').textContent = '—';
   messages.replaceChildren();
   $('empty').hidden = false;
   $('latest').hidden = true;
@@ -316,3 +345,33 @@ function draw(now) {
   }
 }
 requestAnimationFrame(draw);
+
+
+const sliders = [...document.querySelectorAll('#panel input[type=range]')];
+function tune() {
+  const settings = {asr_only:$('asr_only').checked};
+  for (const slider of sliders) {
+    settings[slider.id] = slider.valueAsNumber;
+    slider.previousElementSibling.textContent = slider.value + (slider.id.endsWith('_db') ? ' dBFS' : ' ms');
+  }
+  if (session?.ready && session.socket.readyState === WebSocket.OPEN) {
+    session.socket.send(JSON.stringify({cmd:'tune', settings}));
+  }
+}
+$('debug').onclick = () => {
+  $('panel').hidden = !$('panel').hidden;
+  $('debug').setAttribute('aria-expanded', !$('panel').hidden);
+};
+$('panel').oninput = event => {
+  if (event.target === $('asr_only') && event.target.checked && session?.ready) {
+    command('interrupt');
+  }
+  tune();
+};
+$('defaults').onclick = () => {
+  sliders.forEach(slider => slider.value = slider.defaultValue);
+  $('asr_only').checked = false;
+  tune();
+};
+if (new URLSearchParams(location.search).get('debug') === '1') $('debug').click();
+tune();

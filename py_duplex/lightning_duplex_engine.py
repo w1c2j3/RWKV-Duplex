@@ -55,7 +55,7 @@ class PyTorchLightningDuplexEngine:
         persona: str = "march7th",         # "march7th" | "default"
         barge_in_frames: int = 4,      # 320ms sustained foreground user speech -> stop Agent
         barge_in_rms: float = 0.030,
-        end_of_turn_frames: int = 8,   # 640ms post-speech silence -> avoids comma premature jump-in
+        end_of_turn_frames: int = 10,  # 800ms post-speech silence -> avoids comma premature jump-in
         enable_search: bool = True,
         rwkv_base_url: str = "http://127.0.0.1:18430/v1",         # e.g. "http://127.0.0.1:18430/v1" (SSH-forwarded BF16 2.9B server!)
         rwkv_api_key: str = "",
@@ -66,6 +66,10 @@ class PyTorchLightningDuplexEngine:
         self.barge_in_frames = int(barge_in_frames)
         self.barge_in_rms = float(barge_in_rms)
         self.end_of_turn_frames = int(end_of_turn_frames)
+        self.speech_rms = 10 ** (-44 / 20)
+        self.partial_frames = 3
+        self.asr_only = False
+        self._default_tuning = self.tuning()
         self.enable_search = bool(enable_search)
         self.rwkv_base_url = str(rwkv_base_url or "").strip().rstrip("/")
         if not self.rwkv_base_url:
@@ -165,13 +169,51 @@ class PyTorchLightningDuplexEngine:
             self._out_text_queue.clear()
             self._preview = ""
             self._error = ""
-            self._turn_sem_spikes = 0
-            self._turn_heard_parts: List[str] = []
+            self._draft = self._candidate = ""
+            self._prefix = ""
+            self._partial_age = 0
+            self._route = ""
             self._user_speech_frames = 0
             self._post_user_sil_frames = 0
             self._user_voice_streak = 0
             self._last_emotion = "neutral"
             self.last_turn_tool_calls = []
+
+    def tuning(self) -> dict:
+        return {
+            "speech_db": round(20 * np.log10(self.speech_rms)),
+            "barge_db": round(20 * np.log10(max(self.barge_in_rms, 1e-6))),
+            "pause_ms": self.end_of_turn_frames * 80,
+            "update_ms": self.partial_frames * 80,
+            "asr_only": self.asr_only,
+        }
+
+    def reset_tuning(self) -> None:
+        self.configure(self._default_tuning)
+
+    def configure(self, settings: dict) -> dict:
+        """Accept only known settings at frame boundaries, scoped to this WebSocket."""
+        limits = {"speech_db": (-60, -24, 1), "barge_db": (-50, -12, 1),
+                  "pause_ms": (400, 2000, 80), "update_ms": (160, 640, 80)}
+        if not isinstance(settings, dict):
+            return self.tuning()
+        for key, (low, high, step) in limits.items():
+            value = settings.get(key)
+            if type(value) is not int or not low <= value <= high or value % step:
+                continue
+            if key == "speech_db":
+                self.speech_rms = 10 ** (value / 20)
+            elif key == "barge_db":
+                self.barge_in_rms = 10 ** (value / 20)
+            elif key == "pause_ms":
+                self.end_of_turn_frames = value // 80
+            else:
+                self.partial_frames = value // 80
+        if type(settings.get("asr_only")) is bool:
+            if settings["asr_only"] and not self.asr_only:
+                self.interrupt()
+            self.asr_only = settings["asr_only"]
+        return self.tuning()
 
     def _split_spoken_sentences(self, text: str, emotion: str) -> List[Tuple[str, str]]:
         """Clean any stray URL/Markdown and split into natural spoken sentences for TTS."""
@@ -401,6 +443,8 @@ class PyTorchLightningDuplexEngine:
                 if first_clause_turn_ms is None:
                     first_clause_turn_ms = round((time.perf_counter() - t_turn0) * 1000.0, 1)
 
+            retried = False
+            route = "直接回复"
             for hop in range(3):
                 with self._state_lock:
                     if epoch != self._turn_epoch:
@@ -427,7 +471,18 @@ class PyTorchLightningDuplexEngine:
                     matched_stop=matched_stop,
                 )
 
-                if parsed["kind"] == "tool" and hop < 2 and self.enable_search:
+                if parsed["kind"] == "tool" and not self.enable_search:
+                    route = "离线 · 未执行搜索"
+                    final_reply_text = "[自然]当前是离线模式，我查不到实时信息。"
+                    if "天气" in heard_text:
+                        final_reply_text = "[自然]当前是离线模式，我查不到实时天气。你可以把天气预报读给我，我帮你看看出门怎么穿。"
+                    break
+                if parsed["kind"] == "tool" and hop == 2:
+                    route = "搜索次数已达上限"
+                    final_reply_text = "[自然]这次没能查到可靠的结果。"
+                    break
+                if parsed["kind"] == "tool":
+                    route = "联网查询"
                     t_name = parsed["name"]
                     t_args = parsed["args"]
                     filler_timer: Optional[threading.Timer] = None
@@ -471,30 +526,30 @@ class PyTorchLightningDuplexEngine:
 
                 if parsed["kind"] == "final":
                     final_reply_text = parsed["text"]
+                elif parsed["kind"] == "no_tool":
+                    final_reply_text = parsed.get("reason", "")
+                if voice_reply_body(final_reply_text).strip():
                     break
-                if parsed["kind"] == "no_tool" and parsed.get("reason"):
-                    final_reply_text = parsed["reason"]
+                if retried or streamed_any_clause or hop == 2:
                     break
-                tail = raw.rsplit("</think>", 1)[-1] if "</think>" in raw else ""
-                if tail.strip() and "<tool_call" not in tail:
-                    final_reply_text = tail.strip()
-                break
+                retried = True
+                route = "格式异常 · 已重试"
+                entries.append({"role": "user", "text": "请直接用简短的中文语音回答上一条问题。"})
 
             final_reply_text = voice_reply_body(final_reply_text).strip()
-            if not final_reply_text:
-                with self._state_lock:
-                    if epoch == self._turn_epoch:
-                        self._error = "这次没有生成有效回复，请再说一次。"
-                return
-
             final_emotion, clean_body = parse_emotion_and_clean(final_reply_text, default_emotion="neutral")
             sentences = self._split_spoken_sentences(clean_body, final_emotion)
             if not sentences:
+                with self._state_lock:
+                    if epoch == self._turn_epoch:
+                        self._route = "生成异常 · " + parsed.get("error_kind", parsed["kind"])
+                        self._error = "模型没有返回可朗读的内容，请尝试换个问法。"
                 return
 
             with self._state_lock:
                 if epoch != self._turn_epoch:
                     return
+                self._route = route
                 self._last_emotion = final_emotion
                 self.last_turn_tool_calls = list(turn_tools)
                 self.last_turn_metrics = {
@@ -517,6 +572,7 @@ class PyTorchLightningDuplexEngine:
             logging.exception("Voice reply failed")
             with self._state_lock:
                 if epoch == self._turn_epoch:
+                    self._route = "语言模型服务异常"
                     self._error = "回复生成失败，请检查语言模型服务后重试。"
         finally:
             with self._state_lock:
@@ -528,6 +584,7 @@ class PyTorchLightningDuplexEngine:
         self._agent_generating = False
         self._out_text_queue.clear()
         self._preview = self._error = ""
+        self._route = "已打断"
         self.tts.request_barge_in()
 
     def interrupt(self) -> None:
@@ -545,56 +602,65 @@ class PyTorchLightningDuplexEngine:
 
         in_rms = float(np.sqrt(np.mean(arr * arr)))
 
-        # 1. Always run GPU SenseVoice streaming perception (keeps 240ms sliding window continuous!)
-        soft_embs, heard_delta, user_emo = self.perception.step(arr, in_rms, None)
-
-        # 2. Full-duplex VAD, 160ms backchannel tolerance, and <= 320ms capped barge-in!
+        voiced = in_rms >= self.speech_rms
+        at_limit = self.perception.push_audio(arr, voiced)
         interrupted = False
-        barged_in = False
-        with self._state_lock:
-            if in_rms >= 0.010:
-                self._user_speech_frames += 1
-                self._post_user_sil_frames = 0
-            elif not self._agent_generating and (self._turn_sem_spikes >= 1 or self._user_speech_frames >= 4):
-                self._post_user_sil_frames += 1
+        if voiced:
+            self._user_speech_frames += 1
+            self._post_user_sil_frames = 0
+        elif self._user_speech_frames:
+            self._post_user_sil_frames += 1
 
+        with self._state_lock:
             if self.barge_in_frames > 0:
                 if in_rms >= self.barge_in_rms:
                     self._user_voice_streak = min(self.barge_in_frames, self._user_voice_streak + 1)
                 else:
                     self._user_voice_streak = max(0, self._user_voice_streak - 1)
-                if self._user_voice_streak >= self.barge_in_frames:
-                    barged_in = True
-                    if self._agent_generating or self.tts.is_active():
-                        self._interrupt_locked()
-                        interrupted = True
+                if self._user_voice_streak >= self.barge_in_frames and (
+                    self._agent_generating or self.tts.is_active()
+                ):
+                    self._interrupt_locked()
+                    interrupted = True
+            endpoint = not self._agent_generating and self._post_user_sil_frames >= self.end_of_turn_frames
 
-            self._turn_sem_spikes += len(soft_embs)
-            if heard_delta:
-                self._turn_heard_parts.append(heard_delta)
-
+        # A CTC token can move as new audio arrives. Replace the whole hypothesis
+        # rather than concatenating spikes predicted with only 240 ms of context.
+        transcript = candidate = None
         launch_native = None
-        transcript = "".join(self._turn_heard_parts).strip() if heard_delta else None
-        with self._state_lock:
-            if (
-                not self._agent_generating
-                and not barged_in
-                and (self._turn_sem_spikes >= 1 or self._user_speech_frames >= 4)
-                and self._post_user_sil_frames >= self.end_of_turn_frames
-            ):
-                stream_heard = "".join(self._turn_heard_parts)
-                full_heard = self.perception.decode_utterance_text(clear=True)
-                transcript = full_heard.strip() or stream_heard.strip()
-                self._turn_heard_parts.clear()
-                self._turn_sem_spikes = 0
-                self._user_speech_frames = 0
-                self._post_user_sil_frames = 0
+        user_emo = self.perception.last_emotion
+        if self._user_speech_frames:
+            self._partial_age += 1
+        if endpoint or at_limit or (self._user_speech_frames >= 2 and self._partial_age >= self.partial_frames):
+            self._partial_age = 0
+            part = self.perception.decode_utterance_text(clear=endpoint or at_limit).strip()
+            hypothesis = self._prefix + part
+            if at_limit and not endpoint:
+                self._prefix = hypothesis
+            if endpoint:
+                user_emo = self.perception.last_emotion
                 self.perception.last_emotion = "NEUTRAL"
-                if transcript:
-                    self._agent_generating = True
-                    self._preview = ""
-                    self._turn_epoch += 1
-                    launch_native = (self._turn_epoch, transcript, user_emo)
+                if self._user_speech_frames >= 2 and re.search(r"\w", hypothesis):
+                    transcript = hypothesis
+                self._prefix = self._draft = self._candidate = ""
+                self._user_speech_frames = self._post_user_sil_frames = 0
+                with self._state_lock:
+                    if transcript and not self.asr_only:
+                        self._agent_generating = True
+                        self._preview = ""
+                        self._route = "正在生成"
+                        self._turn_epoch += 1
+                        launch_native = (self._turn_epoch, transcript, user_emo)
+                    elif self.asr_only:
+                        self._route = "仅转录"
+            else:
+                candidate = hypothesis.rstrip("。，！？、,.!? ")
+                # Commit only the common prefix of consecutive partial decodes.
+                # A later full sentence can still correct it at the endpoint.
+                draft = os.path.commonprefix([self._candidate, candidate]).rstrip()
+                self._candidate = candidate
+                if len(draft) >= len(self._draft) and draft != self._draft and re.search(r"\w", draft):
+                    self._draft = transcript = draft
 
         if launch_native is not None:
             self._gen_thread = threading.Thread(
@@ -621,7 +687,13 @@ class PyTorchLightningDuplexEngine:
                 "is_silent": is_silent,
                 "fade_out": fade_out or interrupted,
                 "asr": transcript,
-                "asr_final": launch_native is not None,
+                "asr_final": endpoint and bool(transcript),
+                "asr_discard": endpoint and not transcript,
+                "candidate": candidate,
+                "input_db": round(20 * np.log10(max(in_rms, 1e-6)), 1),
+                "voiced": voiced,
+                "silence_ms": self._post_user_sil_frames * 80,
+                "route": self._route,
                 "preview": preview,
                 "generating": generating,
                 "tts_active": self.tts.is_active(),
