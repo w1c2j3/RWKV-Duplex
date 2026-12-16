@@ -33,7 +33,7 @@ duplex:
   ring_buffer_capacity: 64
   snapshot_interval_chars: 4
   phase2_bundle_dir: "checkpoints/g1n-2.9b-l2/local_bundle"
-  phase2_mode: "hybrid"
+  phase2_mode: "pure_l2"
   phase2_asr_language: "zh"
   phase2_response_threshold: 0.45
   phase2_max_tokens_per_slice: 8
@@ -72,5 +72,5 @@ speech:
   edge_tts_voice: "zh-CN-XiaoxiaoNeural"
 
 server:
-  host: "127.0.0.1"
+  host: "0.0.0.0"
   port: 8765

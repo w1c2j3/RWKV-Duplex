@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -15,8 +16,28 @@ from rwkv_duplex.core.rwkv_backend import MockRWKVBackend
 from rwkv_duplex.perception.asr import NullOrInjectedASR
 from rwkv_duplex.perception.vad import RMSVad
 from rwkv_duplex.protocol.events import RollbackEvent, TelemetryEvent
-from rwkv_duplex.server.app import create_app
+from rwkv_duplex.server.app import create_app, main
 from rwkv_duplex.speech.tts import ToneTestTTS
+
+
+@pytest.mark.parametrize("use_tls", [False, True])
+def test_server_tls_options(monkeypatch: pytest.MonkeyPatch, use_tls: bool) -> None:
+    argv = ["rwkv-duplex-server", "--mock"]
+    if use_tls:
+        argv.extend(["--ssl-certfile", "cert.pem", "--ssl-keyfile", "key.pem"])
+    monkeypatch.setattr("sys.argv", argv)
+    with patch("rwkv_duplex.server.app.uvicorn.run") as run:
+        main()
+    assert run.call_args.kwargs["ssl_certfile"] == ("cert.pem" if use_tls else None)
+    assert run.call_args.kwargs["ssl_keyfile"] == ("key.pem" if use_tls else None)
+
+
+@pytest.mark.parametrize("flag", ["--ssl-certfile", "--ssl-keyfile"])
+def test_server_rejects_incomplete_tls(monkeypatch: pytest.MonkeyPatch, flag: str) -> None:
+    monkeypatch.setattr("sys.argv", ["rwkv-duplex-server", flag, "only.pem"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
 
 
 @pytest.mark.asyncio

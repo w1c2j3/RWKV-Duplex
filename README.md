@@ -269,12 +269,33 @@ python scripts/setup.py --check --config configs/default.yaml
 ./scripts/run_server.sh --mock
 ```
 
-启动后浏览器打开 `http://127.0.0.1:8765`，点击 **开始 WebRTC 通话 (AEC)** 即可直接语音对话。
+在运行服务的电脑上打开 `http://127.0.0.1:8765`，点击 **开始 WebRTC 通话 (AEC)**，允许浏览器使用麦克风。
+
+#### 从另一台设备使用麦克风
+
+`--host 0.0.0.0` 让服务监听所有 IPv4 网卡。通过 `http://局域网IP:8765` 打开时，浏览器通常会禁用[麦克风接口](https://developer.mozilla.org/zh-CN/docs/Web/API/MediaDevices/getUserMedia)。此时 WebRTC 数据通道仍可连接，页面仅支持文字输入。
+
+**通过 SSH 转发现有 HTTP 服务**。在使用麦克风的电脑上执行以下命令，将 `user@server` 换成服务器的 SSH 用户名和地址。
+
+```bash
+ssh -N -L 127.0.0.1:18765:127.0.0.1:8765 user@server
+```
+
+保持 SSH 连接，打开 `http://127.0.0.1:18765`。此命令转发网页和信令，WebRTC 媒体仍需两端网络可达。
+
+**通过 HTTPS 直接访问**。准备客户端信任且包含访问域名或 IP 的证书和配套私钥。若原 HTTP 服务占用 8765 端口，先停止它。将以下路径替换为服务器上的实际文件路径。
+
+```bash
+./scripts/run_server.sh --config configs/phase2_l2.yaml --host 0.0.0.0 --port 8765 \
+  --ssl-certfile /path/to/cert.pem --ssl-keyfile /path/to/key.pem
+```
+
+在客户端打开 `https://服务器域名或IP:8765`，确认浏览器信任证书，再开始通话。私钥只保留在服务器上。服务没有登录验证，请限制在可信网络内使用。
 
 ### 第 5 步：运行测试与 GPU 基准
 
 ```bash
-# 运行 23 项离线单元测试（FSM / 回滚 / 协议 / 自动发现与便携配置 / L2 运行时 / Hybrid 编排器）
+# 运行离线单元测试（FSM / 回滚 / 协议 / 自动发现与便携配置 / L2 运行时 / Hybrid 编排器）
 pytest -q tests/test_l2_runtime.py tests/test_l2_training_pipeline.py tests/test_protocol_and_fsm.py tests/test_orchestrator_mock.py
 
 # 本地 GPU 360ms 实时性与 L_PID 静音召回基准

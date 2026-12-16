@@ -125,10 +125,14 @@ def main() -> None:
     parser.add_argument("--bundle-dir", type=str, default=None, help="Override Phase 2 local_bundle directory")
     parser.add_argument("--host", type=str, default=None, help="Override bind host")
     parser.add_argument("--port", type=int, default=None, help="Override bind port")
+    parser.add_argument("--ssl-certfile", help="HTTPS certificate chain (PEM)")
+    parser.add_argument("--ssl-keyfile", help="HTTPS private key (PEM)")
     parser.add_argument(
         "--mock", action="store_true", help="Run with MockRWKVBackend (no GPU required)"
     )
     args = parser.parse_args()
+    if bool(args.ssl_certfile) != bool(args.ssl_keyfile):
+        parser.error("--ssl-certfile and --ssl-keyfile must be provided together")
 
     cfg = AppConfig.load(args.config)
     if args.mock:
@@ -147,7 +151,13 @@ def main() -> None:
         cfg.server.port = args.port
 
     app = create_app(cfg)
-    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
+    uvicorn.run(
+        app,
+        host=cfg.server.host,
+        port=cfg.server.port,
+        ssl_certfile=args.ssl_certfile,
+        ssl_keyfile=args.ssl_keyfile,
+    )
 
 
 if __name__ == "__main__":

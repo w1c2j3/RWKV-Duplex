@@ -16,11 +16,13 @@
       </div>
       <div class="controls">
         <button id="btnConnect" class="btn primary">开始 WebRTC 通话 (AEC)</button>
-        <button id="btnMuteMic" class="btn ghost" disabled>麦克风: 开</button>
+        <button id="btnMuteMic" class="btn ghost" disabled>麦克风未连接</button>
         <button id="btnDisconnect" class="btn danger" disabled>挂断</button>
         <button id="btnReset" class="btn ghost" disabled>重置会话 State</button>
       </div>
     </header>
+
+    <p id="micNotice" role="status" hidden></p>
 
     <section class="status-strip">
       <div class="fsm-box">
@@ -47,7 +49,7 @@
       </div>
 
       <div class="vad-box">
-        <span class="label">麦克风 & 近场抗旁人门限 (Browser AEC 已强制开启)</span>
+        <span class="label">麦克风 & 近场抗旁人门限</span>
         <div class="meter-row">
           <div class="meter-track"><div id="vadMeter" class="meter-fill"></div></div>
           <span id="vadProb" class="mono-dim">0.00</span>

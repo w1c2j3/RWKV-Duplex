@@ -27,6 +27,24 @@
   const rngNearfield = $("rngNearfield");
   const lblNearfield = $("lblNearfield");
   const remoteAudio = $("remoteAudio");
+  const micNotice = $("micNotice");
+
+  function micAccessIssue() {
+    if (!window.isSecureContext) {
+      return "当前页面不在安全上下文中，浏览器无法启用麦克风。远程访问请使用受信任的 HTTPS 或 SSH 端口转发，本机访问请用 localhost。";
+    }
+    if (typeof navigator.mediaDevices?.getUserMedia !== "function") {
+      return "当前浏览器未提供麦克风接口，请在支持录音的浏览器中直接打开此页面。";
+    }
+    return "";
+  }
+
+  function showMicIssue(message) {
+    micNotice.textContent = message;
+    micNotice.hidden = !message;
+    chkBrowserAsr.disabled = !!message;
+    btnMuteMic.textContent = message ? "麦克风不可用" : "麦克风未连接";
+  }
 
   function addLog(msg, cls = "") {
     const el = document.createElement("div");
@@ -226,12 +244,16 @@
     }
   }
 
-  async function connect() {
-    btnConnect.disabled = true;
-    btnConnect.textContent = "正在连接 WebRTC...";
+  async function requestMicrophone() {
+    const issue = micAccessIssue();
+    if (issue) {
+      showMicIssue(issue);
+      return null;
+    }
+    showMicIssue("");
     try {
-      addLog("正在请求麦克风权限 (强制开启 AEC/NS/AGC)...", "info");
-      localStream = await navigator.mediaDevices.getUserMedia({
+      addLog("正在请求麦克风权限 (AEC/NS/AGC)...", "info");
+      return await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           sampleRate: 48000,
@@ -240,10 +262,27 @@
           autoGainControl: true,
         },
       });
-      addLog("麦克风已就绪 (AEC 已启用)", "info");
     } catch (err) {
-      addLog(`麦克风不可用 (${err.message})，改用无麦数据通道模式连接`, "rb");
-      localStream = null;
+      const reasons = {
+        NotAllowedError: "麦克风访问被拒绝，请检查浏览器的网站权限和系统录音权限，允许后重新连接。",
+        NotFoundError: "未找到麦克风，请连接音频输入设备后重新连接。",
+        NotReadableError: "无法读取麦克风，请检查系统输入设备及其他程序的占用情况后重新连接。",
+      };
+      showMicIssue(reasons[err.name] || `无法启用麦克风（${err.message}）。`);
+      return null;
+    }
+  }
+
+  async function connect() {
+    btnConnect.disabled = true;
+    btnConnect.textContent = "正在连接 WebRTC...";
+    micMuted = false;
+    localStream = await requestMicrophone();
+    if (localStream) {
+      btnMuteMic.textContent = "麦克风: 开";
+      addLog("麦克风已就绪", "info");
+    } else {
+      addLog(`${micNotice.textContent} 将使用文字输入。`, "rb");
     }
 
     pc = new RTCPeerConnection({ iceServers: [] });
@@ -264,9 +303,9 @@
     dc = pc.createDataChannel("duplex-control");
     dc.onopen = () => {
       setConnectedUi(true);
-      btnConnect.textContent = "通话中 (WebRTC)";
-      addLog("WebRTC DataChannel 已就绪，可以开始语音或文字对话！", "info");
-      if (chkBrowserAsr.checked) startBrowserAsr();
+      btnConnect.textContent = localStream ? "通话中 (WebRTC)" : "已连接（文字输入）";
+      addLog(localStream ? "WebRTC 已就绪，可以使用语音或文字输入。" : "WebRTC 已就绪，仅支持文字输入。", "info");
+      if (localStream && chkBrowserAsr.checked) startBrowserAsr();
     };
     dc.onclose = () => {
       addLog("DataChannel 已关闭", "rb");
@@ -336,6 +375,7 @@
     if (localStream) {
       localStream.getTracks().forEach((t) => t.stop());
       localStream = null;
+      btnMuteMic.textContent = "麦克风未连接";
     }
     if (sessionId) {
       fetch(`/api/sessions/${sessionId}`, { method: "DELETE" }).catch(() => {});
@@ -405,13 +445,15 @@
   });
 
   chkBrowserAsr.addEventListener("change", () => {
-    if (chkBrowserAsr.checked && pc) startBrowserAsr();
+    if (chkBrowserAsr.checked && pc && localStream) startBrowserAsr();
     else stopBrowserAsr();
   });
 
   btnClearLog.addEventListener("click", () => {
     $("eventLog").innerHTML = "";
   });
+
+  showMicIssue(micAccessIssue());
 
   // Initial backend health check
   fetch("/api/health")
