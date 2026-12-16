@@ -526,9 +526,9 @@ class StateRingBuffer(Protocol):
 
 ---
 
-## 10. 实际落地实现与真卡基线实测（RWKV-Infer4CUDA）
+## 10. 原项目的真卡基线实测
 
-实际工程已将推理后端直接对接本地 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)**（通过 `native/rwkv_duplex_bridge.dll` C ABI 直连 `rwkv_infer_core.lib`），无需额外 PyTorch 推理显存开销，并在 **RTX 5070 Ti Laptop GPU（12 GB GDDR7, `sm_120`, CUDA 13.0）+ `rwkv7-g1m-2.9b-w8a16.rwkvq`** 上完成 M1 + M2 全量验证：
+Fusion 的原生桥接库通过 C ABI 调用 [rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda) 子模块的 `rwkv::backend`。下面保留[原项目](https://github.com/Nice0o0/RWKV-Full-Duplex)更换后端前的测试数据。原项目在 **RTX 5070 Ti Laptop GPU（12 GB GDDR7, `sm_120`, CUDA 13.0）+ `rwkv7-g1m-2.9b-w8a16.rwkvq`** 上完成 M1 + M2 全量验证：
 
 | 验证项 | 实测结果 | 备注 |
 | :--- | :--- | :--- |

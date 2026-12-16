@@ -3,7 +3,7 @@
 # gitignored local overrides (`configs/local.yaml` & `configs/default.local.yaml`).
 
 rwkv:
-  backend: "native"  # "native" (RWKV-Infer4CUDA .dll/.so) or "mock"
+  backend: "native"  # "native" (rwkv_lightning_cuda .dll/.so) or "mock"
   dll_path: "${RWKV_BRIDGE_LIB:-auto}"
   model_path: "${RWKV_MODEL_PATH:-models/rwkv7-2.9b-w8a16.rwkvq}"
   vocab_path: "${RWKV_VOCAB_PATH:-assets/rwkv_vocab_v20230424.txt}"

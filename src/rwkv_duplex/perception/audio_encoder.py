@@ -5,8 +5,8 @@ aligned to `TimeSliceSpec` (SenseVoiceSmall 360ms -> 6 raw frames -> 3 audio tok
 for zero-copy feeding into `RWKVBackend.forward_embeds_f16` / `forward_embeds_device_ptr`.
 
 Provides a zero-PyTorch local runtime (`KaldiLfrFrontend` + `onnxruntime` SenseVoiceSmall
-encoder + `NumpyCausalAudioProjector`) so RTX 5070 Ti runs Phase 2 L2 natively alongside
-`RWKV-Infer4CUDA` W8A16 with <15ms CPU frontend latency and 0 MB extra GPU VRAM.
+encoder + `NumpyCausalAudioProjector`) for CPU feature extraction alongside
+`rwkv_lightning_cuda` W8A16 inference.
 """
 
 from __future__ import annotations

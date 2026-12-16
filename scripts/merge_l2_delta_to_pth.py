@@ -238,7 +238,7 @@ def merge_delta_into_pth(base_pth: Path, delta_npz: Path, out_pth: Path, temp_di
                     pass
 
     print(
-        f"[merge] Done! Saved RWKV-Infer4CUDA compatible .pth -> {out_pth} "
+        f"[merge] Done! Saved rwkv_lightning_cuda compatible .pth -> {out_pth} "
         f"({out_pth.stat().st_size / (1024**3):.2f} GB)",
         flush=True,
     )

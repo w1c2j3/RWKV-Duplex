@@ -1,4 +1,4 @@
-"""RWKV-7 inference backend abstractions and RWKV-Infer4CUDA native ctypes bridge."""
+"""RWKV-7 inference backend abstractions and rwkv_lightning_cuda native ctypes bridge."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class _CRwkvSampleParams(ctypes.Structure):
 
 
 class RWKVBackendError(RuntimeError):
-    """Raised when the native RWKV-Infer4CUDA bridge returns an error."""
+    """Raised when the native rwkv_lightning_cuda bridge returns an error."""
 
 
 class RWKVBackend(Protocol):
@@ -155,10 +155,10 @@ def _collect_windows_dll_dirs(dll_path: Path) -> list[Path]:
         if rt_env:
             candidates.append(Path(rt_env))
 
-    infer_env = os.environ.get("RWKV_INFER_ROOT", "").strip()
-    if infer_env:
+    lightning_env = os.environ.get("RWKV_LIGHTNING_ROOT", "").strip()
+    if lightning_env:
         for sub in ("build/Release", "build_sm120/Release"):
-            candidates.append(Path(infer_env) / sub)
+            candidates.append(Path(lightning_env) / sub)
 
     seen: set[Path] = set()
     existing: list[Path] = []
@@ -171,7 +171,7 @@ def _collect_windows_dll_dirs(dll_path: Path) -> list[Path]:
 
 
 class NativeRWKVBackend:
-    """Direct in-process ctypes bridge to RWKV-Infer4CUDA (`.dll` / `.so` / `.dylib`)."""
+    """Direct in-process ctypes bridge to rwkv_lightning_cuda (`.dll` / `.so` / `.dylib`)."""
 
     def __init__(self, config: RWKVConfig) -> None:
         self._config = config
@@ -362,7 +362,7 @@ class NativeRWKVBackend:
 
     @property
     def name(self) -> str:
-        return f"RWKV-Infer4CUDA ({self._model_name})"
+        return f"rwkv_lightning_cuda ({self._model_name})"
 
     @property
     def info(self) -> ModelInfo:

@@ -67,6 +67,7 @@ def run_check(config_path: str) -> bool:
         (kokoro.exists(), False, "Kokoro Local TTS (opt)", f"{kokoro} (fallback: Edge-TTS)"),
     ]
 
+    missing_l2_bundle = False
     if cfg.duplex.phase == 1:
         rows.append(
             (sherpa.exists(), False, "Sherpa Zipformer ASR (opt)", f"{sherpa} (fallback: Browser ASR)")
@@ -77,6 +78,9 @@ def run_check(config_path: str) -> bool:
         fe_ok = (bundle / "sensevoice_frontend.npz").exists()
         proj_ok = (bundle / "audio_projector.npz").exists()
         ctc_ok = (bundle / "sensevoice_ctc.npz").exists()
+        missing_l2_bundle = not (enc_ok and fe_ok and proj_ok) or (
+            cfg.duplex.phase2_mode == "hybrid" and not ctc_ok
+        )
         rows.extend(
             [
                 (enc_ok, True, "L2 SenseVoice Encoder ONNX", str(bundle / "sensevoice_encoder.onnx")),
@@ -107,14 +111,16 @@ def run_check(config_path: str) -> bool:
     else:
         print("Missing required items marked [MISS!!]. Quick fixes:")
         if not bridge.exists():
-            print("  - Build native bridge: cmake -S native -B native/build -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA && cmake --build native/build --config Release")
-        if not model.exists():
+            print(
+                "  - Build native bridge: git submodule update --init --recursive && "
+                "cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release "
+                "-DCMAKE_CUDA_ARCHITECTURES=native && cmake --build native/build --config Release"
+            )
+        if cfg.duplex.phase == 2 and (not model.exists() or missing_l2_bundle):
+            print("  - Download the matching L2 checkpoint and audio bundle (see README.md, step 3).")
+        elif not model.exists():
             print("  - Put any RWKV-7 .rwkvq/.pth into models/ (auto-detected) OR run:")
             print(f"      python scripts/setup.py --config {config_path} --model /path/to/your_model.rwkvq")
-        if cfg.duplex.phase == 2:
-            bundle = resolve_bundle_dir(cfg.duplex.phase2_bundle_dir)
-            if not (bundle / "sensevoice_ctc.npz").exists():
-                print(f"  - Extract SenseVoice CTC head (25MB): python scripts/extract_sensevoice_ctc.py --out-npz \"{bundle / 'sensevoice_ctc.npz'}\"")
         print("  - Or preview the WebRTC UI right now without GPU/models: python -m rwkv_duplex.server.app --mock")
     return all_required_ok
 
@@ -178,7 +184,7 @@ def main() -> None:
         )
     elif args.download_vad:
         subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts" / "download_speech_models.py"), "--only", "vad"],
+            [sys.executable, str(REPO_ROOT / "scripts" / "download_speech_models.py"), "--only", "silero"],
             check=True,
         )
 

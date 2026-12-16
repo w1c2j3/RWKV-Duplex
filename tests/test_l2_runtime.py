@@ -304,6 +304,23 @@ def test_portable_config_env_expansion_and_local_override(tmp_path: Path, monkey
     )
 
 
+def test_lightning_vocab_fallback(tmp_path: Path, monkeypatch) -> None:
+    import rwkv_duplex.config as cfg_mod
+
+    monkeypatch.setattr(cfg_mod, "repo_root", lambda: tmp_path)
+    monkeypatch.delenv("RWKV_VOCAB_PATH", raising=False)
+    monkeypatch.delenv("RWKV_LIGHTNING_ROOT", raising=False)
+    vocab = Path("assets/rwkv_vocab_v20230424.txt")
+    submodule = tmp_path / "rwkv-lightning" / vocab
+    external = tmp_path / "external" / vocab
+    for path in (submodule, external):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    assert cfg_mod.resolve_vocab_path() == submodule
+    monkeypatch.setenv("RWKV_LIGHTNING_ROOT", str(tmp_path / "external"))
+    assert cfg_mod.resolve_vocab_path() == external
+
+
 def test_resolve_model_path_auto_discovery_and_explicit_typo(tmp_path: Path, monkeypatch) -> None:
     """Auto-discovers dropped `.rwkvq` in models/ for defaults, but fails loudly on explicit typos."""
     import rwkv_duplex.config as cfg_mod

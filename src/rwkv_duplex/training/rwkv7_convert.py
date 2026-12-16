@@ -1,7 +1,7 @@
 """Bidirectional BlinkDL RWKV-7 `.pth` <-> `fla` (Flash Linear Attention) weight converter.
 
 Allows training RWKV-7 G1m/G1n on Colab L4 using `fla`'s fast Triton chunked WKV7 kernels
-and exporting merged weights cleanly back into BlinkDL `.pth` format for `RWKV-Infer4CUDA`
+and exporting merged weights cleanly back into BlinkDL `.pth` format for `rwkv_lightning_cuda`
 and `rwkv_quantize.exe` (W8A16 `.rwkvq`).
 """
 

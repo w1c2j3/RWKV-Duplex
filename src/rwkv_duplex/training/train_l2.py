@@ -3,7 +3,7 @@
 Trains a CausalAudioProjector (SenseVoiceSmall 512d @ 16.67Hz -> RWKV-7 @ 8.33Hz),
 reserved control token rows (65530..65535 inside existing 65536 vocab), and
 RWKV-7 LoRA with weighted control-token CE loss + differentiable L_PID silence
-identity regularization. Exports directly back to BlinkDL `.pth` for RWKV-Infer4CUDA.
+identity regularization. Exports directly back to BlinkDL `.pth` for rwkv_lightning_cuda.
 """
 
 from __future__ import annotations
@@ -772,13 +772,13 @@ def run_training(cfg: TrainL2Config) -> dict[str, Any]:
     for h in grad_mask_handles:
         h.remove()
 
-    # 3. Export final artifacts (AudioProjector + merged BlinkDL `.pth` for RWKV-Infer4CUDA!)
+    # 3. Export final artifacts (AudioProjector + merged BlinkDL `.pth` for rwkv_lightning_cuda!)
     final_dir = out_path / "final"
     final_dir.mkdir(parents=True, exist_ok=True)
     projector.save_checkpoint(final_dir / "audio_projector.pt", extra=results)
 
     if cfg.export_merged_pth:
-        print("[export] Merging LoRA and converting back to BlinkDL .pth for RWKV-Infer4CUDA ...")
+        print("[export] Merging LoRA and converting back to BlinkDL .pth for rwkv_lightning_cuda ...")
         merged_model = rwkv_model.merge_and_unload() if hasattr(rwkv_model, "merge_and_unload") else rwkv_model
         merged_pth = export_fla_to_blinkdl_pth(
             merged_model,
@@ -787,7 +787,7 @@ def run_training(cfg: TrainL2Config) -> dict[str, Any]:
             dtype=torch.bfloat16,
         )
         results["merged_pth"] = str(merged_pth)
-        print(f"[export] Saved RWKV-Infer4CUDA compatible model: {merged_pth}")
+        print(f"[export] Saved rwkv_lightning_cuda compatible model: {merged_pth}")
 
     (final_dir / "summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     return results

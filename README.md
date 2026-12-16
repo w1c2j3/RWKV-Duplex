@@ -1,13 +1,15 @@
-# RWKV-Full-Duplex
+# RWKV-Duplex · Fusion
 
-基于 **RWKV-7 ("Goose")** 与 **[RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)** 的单卡消费级 GPU 实时全双工语音交互系统（**零 PyTorch 本地推理** + 浏览器 WebRTC 原生 AEC + **Phase 2 L2 原生控制脑 & L2-Hybrid 融合架构**）。
+基于 **RWKV-7 ("Goose")** 与 **[rwkv_lightning_cuda](https://github.com/Alic-Li/rwkv_lightning_cuda)** 的单卡消费级 GPU 实时全双工语音交互系统（**零 PyTorch 本地推理** + 浏览器 WebRTC 原生 AEC + **Phase 2 L2 原生控制脑 & L2-Hybrid 融合架构**）。
 
 ---
+
+> Fusion 使用仓库内的 `rwkv-lightning/` 子模块构建 CUDA 推理后端。下文的 RTX 5070 Ti 跑分来自[原项目](https://github.com/Nice0o0/RWKV-Full-Duplex)，仅作历史参考。
 
 ## 核心特性
 
 - **原生 C++/CUDA 推理桥接（`native/rwkv_duplex_bridge.dll`）**
-  - 通过 C ABI 直连 `RWKV-Infer4CUDA` 的 `rwkv::backend`，原生支持 **W8A16 `.rwkvq`** 量化权重（RWKV-7 2.9B 权重仅占 **2.92 GB VRAM**）、`RWKV_CUDA_GRAPH=1`、State Tuning `.pth` 加载与 Phase 2 连续音频 Embedding 输入（`forward_embeds_f16` / `lookup_raw_embeds_f16`）。
+  - 通过 C ABI 直连 `rwkv_lightning_cuda` 的 `rwkv::backend`，原生支持 **W8A16 `.rwkvq`** 量化权重（RWKV-7 2.9B 权重仅占 **2.92 GB VRAM**）、`RWKV_CUDA_GRAPH=1`、State Tuning `.pth` 加载与 Phase 2 连续音频 Embedding 输入（`forward_embeds_f16` / `lookup_raw_embeds_f16`）。
   - 本地推理端 **零 PyTorch 依赖**，单卡 RTX 5070 Ti Laptop GPU（12 GB VRAM）实测整卡显存仅 **~5.3 GB**。
 - **Phase 2 L2 原生 360ms 时间片控制脑 + L2-Hybrid 双状态融合**
   - 在真实双声道中文全双工数据集 **SmoothConv（40h 双视角）** 上完成三阶段微调（Stage 2.1 投影层对齐 → Stage 2.2 LoRA `r=32` 全双工控制与回复 → Stage 2.3 `L_PID` 静音稳定正则）。
@@ -78,7 +80,8 @@ flowchart LR
 ## 目录结构
 
 ```text
-RWKV-Full-Duplex/
+RWKV-Duplex/
+├── rwkv-lightning/                   # Alic-Li/rwkv_lightning_cuda 子模块
 ├── assets/
 │   └── rwkv_vocab_v20230424.txt      # 内置 RWKV World 词表（开箱即用）
 ├── configs/
@@ -88,7 +91,7 @@ RWKV-Full-Duplex/
 ├── docs/
 │   ├── ARCHITECTURE.md               # 系统架构设计、双阶段协议与真卡实测基线
 │   └── PHASE2_L2_GUIDE.md            # Phase 2 L2 云端训练、零 PyTorch 合并量化与本地部署手册
-├── native/                           # 链接 RWKV-Infer4CUDA 的 C++/CUDA 动态库
+├── native/                           # 链接 rwkv_lightning_cuda 的 C++/CUDA 动态库
 │   ├── CMakeLists.txt
 │   ├── rwkv_duplex_bridge.h
 │   └── rwkv_duplex_bridge.cpp
@@ -123,46 +126,58 @@ RWKV-Full-Duplex/
 > **只想先看 WebRTC 界面和全双工状态机（无需 GPU / 无需模型）？**
 > 安装依赖后直接运行 `python -m rwkv_duplex.server.app --mock`，打开 `http://127.0.0.1:8765` 即可体验。
 
-### 第 1 步：克隆仓库并安装 Python 依赖（本地零 PyTorch）
+### 第 1 步：初始化子模块并安装 Python 依赖（本地零 PyTorch）
 
 ```bash
-git clone https://github.com/Nice0o0/RWKV-Full-Duplex.git
-cd RWKV-Full-Duplex
+# 在 RWKV-Duplex 仓库根目录执行
+git switch Fusion
+git submodule update --init --recursive
 python -m venv .venv
 
 # Windows
 .\.venv\Scripts\pip.exe install -e ".[dev,speech]"
 # Linux
 ./.venv/bin/pip install -e ".[dev,speech]"
+source .venv/bin/activate
 ```
 
 ### 第 2 步：编译原生 C++/CUDA 推理桥接库
 
-先克隆你的底层推理引擎 [RWKV-Infer4CUDA](https://github.com/Nice0o0/RWKV-Infer4CUDA)，再编译本项目 `native/`（配置文件里 `dll_path: "auto"` 会自动定位生成好的 `.dll` / `.so`）：
+CMake 默认从 `rwkv-lightning/` 构建并链接 `rwkv::backend`。需要 CUDA Toolkit、OpenSSL、SQLite3 和 JsonCpp 的开发文件。若要使用其他 Lightning 源码目录，可在配置时传入 `-DRWKV_LIGHTNING_ROOT=/path/to/rwkv_lightning_cuda`。
 
 ```bash
 # Linux（生成 native/build/librwkv_duplex_bridge.so）
-cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release \
-  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
-cmake --build native/build --parallel
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build native/build --parallel --target rwkv_duplex_bridge
 
 # Windows（生成 native/build/Release/rwkv_duplex_bridge.dll）
-cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 \
-  -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake \
-  -DRWKV_INFER_ROOT=/path/to/RWKV-Infer4CUDA
-cmake --build native/build --config Release --parallel
+cmake -S native -B native/build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=native -DCMAKE_TOOLCHAIN_FILE=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake
+cmake --build native/build --config Release --parallel --target rwkv_duplex_bridge
 ```
 
-### 第 3 步：模型文件放在哪 & 路径怎么配？
+### 第 3 步：下载权重
 
-先看清需要准备哪些文件（**未放可选文件时系统全部自动回退，不会报错**）：
+L2-Hybrid 使用[配套的 G1n 2.9B 全双工模型与音频包](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/tree/main)。在仓库根目录执行以下命令。第一条下载约 3.5 GB，包含主模型及四个音频文件，CTC 已包含在内。
+
+```bash
+hf download Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex rwkv7-g1n-2.9b-l2-w8a16.rwkvq local_bundle/audio_projector.npz local_bundle/sensevoice_encoder.onnx local_bundle/sensevoice_frontend.npz local_bundle/sensevoice_ctc.npz --local-dir checkpoints/g1n-2.9b-l2
+
+# 可选的本地 VAD 和 TTS，下载到 models/
+python scripts/download_speech_models.py --only silero
+python scripts/download_speech_models.py --only kokoro
+
+# 检查 L2-Hybrid 所需文件
+python scripts/setup.py --check --config configs/phase2_l2.yaml
+```
+
+普通 RWKV 权重适用于 Phase 1。Phase 2 需要包含控制 Token 微调的 L2 权重及对应的投影层。自检仅检查文件是否存在。
 
 | 文件 / 目录 | 默认发现位置 | 必选？ | 获取方式 / 未放时的自动回退 |
 | :--- | :--- | :---: | :--- |
-| **RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（任意文件名自动发现）或 `checkpoints/g1n-2.9b-l2/` | **必选** | 从 BlinkDL HuggingFace 下载 `.pth`，或用 `RWKV-Infer4CUDA` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
+| **Phase 1 通用 RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（任意文件名自动发现）或 `checkpoints/g1n-2.9b-l2/` | **必选** | 从 BlinkDL HuggingFace 下载 `.pth`，或用 `rwkv_lightning_cuda` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
 | **RWKV 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库自带，无需手动下载或配置 |
 | **Phase 2 音频包**（仅 `phase2_l2.yaml` 需要） | `checkpoints/g1n-2.9b-l2/local_bundle/` 或 `models/l2_bundle/` | Phase 2 必选 | 包含 `sensevoice_encoder.onnx`、`sensevoice_frontend.npz`、`audio_projector.npz`（训练导出，详见 [PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)） |
-| **SenseVoice 本地 CTC 头**（`sensevoice_ctc.npz`, 25 MB） | 同上 `local_bundle/` 内 | L2-Hybrid 必选 | 一键提取：`python scripts/setup.py --config configs/phase2_l2.yaml --download-ctc` |
+| **SenseVoice 本地 CTC 头**（`sensevoice_ctc.npz`, 25 MB） | 同上 `local_bundle/` 内 | L2-Hybrid 必选 | 已随音频包下载。仅在缺失时使用 `python scripts/setup.py --config configs/phase2_l2.yaml --download-ctc` |
 | **Silero VAD / Zipformer / Kokoro TTS** | `models/` | 可选 | 一键下载：`python scripts/setup.py --download-vad`（或 `--download-speech`）；不下载自动回退 `RMS-VAD` + `Edge-TTS` + 浏览器 ASR |
 
 **模型路径配置方式（3 选 1，无需修改仓库里被 Git 跟踪的 YAML）：**
@@ -175,11 +190,10 @@ cmake --build native/build --config Release --parallel
   # Phase 1：指定外部模型路径并检查所有依赖
   python scripts/setup.py --model /path/to/rwkv7-2.9b-w8a16.rwkvq
 
-  # Phase 2 L2-Hybrid：指定 L2 模型与音频包目录，同时自动拉取 25MB SenseVoice CTC 头
+  # Phase 2 L2-Hybrid：指定 L2 模型与完整音频包目录
   python scripts/setup.py --config configs/phase2_l2.yaml \
     --model /path/to/rwkv7-g1n-2.9b-l2-w8a16.rwkvq \
-    --bundle-dir /path/to/local_bundle \
-    --download-ctc
+    --bundle-dir /path/to/local_bundle
 
   # 或者不带参数运行交互式向导 / 仅做体检
   python scripts/setup.py

@@ -14,9 +14,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include "rwkv/inference/sampler.hpp"
-#include "rwkv/inference/tokenizer.hpp"
-#include "rwkv/runtime/model_backend.hpp"
+#include "rwkv/inference/rwkv_sampler.hpp"
+#include "rwkv/inference/rwkv_tokenizer.hpp"
+#include "rwkv/runtime/rwkv_server_backend.hpp"
 
 namespace {
 

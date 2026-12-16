@@ -1,4 +1,4 @@
-"""M1 Real GPU Verification Suite on RWKV-Infer4CUDA + RWKV-7 2.9B W8A16.
+"""M1 Real GPU Verification Suite on rwkv_lightning_cuda + RWKV-7 2.9B W8A16.
 
 Verifies on actual hardware:
 1. Model loading (W8A16 .rwkvq), VRAM budget, and single-token decode latency.
@@ -41,7 +41,7 @@ def _native_artifacts_present() -> bool:
 
 pytestmark = pytest.mark.skipif(
     not _native_artifacts_present(),
-    reason="Native RWKV-Infer4CUDA DLL or RWKV-7 2.9B model not found on disk",
+    reason="Native rwkv_lightning_cuda DLL or RWKV-7 2.9B model not found on disk",
 )
 
 
@@ -256,7 +256,7 @@ def test_m1_pid_60s_silence_memory_preservation(
 
 
 def test_m1_phase2_forward_embeds_parity(native_backend: NativeRWKVBackend) -> None:
-    """Verify RWKV-Infer4CUDA native `forward_embeds_f16` matches `forward_prefill`."""
+    """Verify rwkv_lightning_cuda native `forward_embeds_f16` matches `forward_prefill`."""
     tokens = native_backend.encode("你好，测试全双工连续特征输入。")
     assert len(tokens) >= 4
 

@@ -1,0 +1,4 @@
+[submodule "rwkv-lightning"]
+	path = rwkv-lightning
+	url = https://github.com/Alic-Li/rwkv_lightning_cuda.git
+	branch = main

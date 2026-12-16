@@ -25,7 +25,7 @@ class ControlTokenId(IntEnum):
 
     Using these 6 unused slots + native EOS (0) preserves `vocab_size = 65536` so
     Phase 2 trained models export directly back to BlinkDL `.pth` / W8A16 `.rwkvq`
-    and run inside RWKV-Infer4CUDA with zero kernel changes.
+    and run inside rwkv_lightning_cuda with zero kernel changes.
     """
 
     EOT = 0
@@ -104,7 +104,7 @@ WHISPER_TIMESLICE = TimeSliceSpec(
 class Phase1PromptFormatter:
     """Incremental RWKV-7 G1 prompt formatter for zero-recompute stateful turns.
 
-    Matches RWKV-Infer4CUDA's `format_openai_prompt(..., ThinkType::Fast)` so
+    Matches rwkv_lightning_cuda's `format_openai_prompt(..., ThinkType::Fast)` so
     the recurrent state stays 100% aligned with RWKV-7 G1m/G1n training format.
     """
 

@@ -1,7 +1,7 @@
 """End-to-end local RTX 5070 Ti evaluation for trained Phase 2 L2 RWKV-7 Full-Duplex model.
 
 Tests:
-1. W8A16 `.rwkvq` loading via `RWKV-Infer4CUDA` + zero-PyTorch `OnnxSenseVoiceAudioFrontend`
+1. W8A16 `.rwkvq` loading via `rwkv_lightning_cuda` + zero-PyTorch `OnnxSenseVoiceAudioFrontend`
 2. Per-360ms-slice latency budget (`frontend_ms + rwkv_step_ms << 360ms`) and VRAM footprint
 3. Real WAV (or synthetic silence/speech) native turn-taking (`<|incomplete|>`, `<|ignore|>`, `<|response|>`)
 4. Assistant streaming text emission + interruption detection
@@ -64,7 +64,7 @@ def main() -> None:
             "tune_cache": "",
         }
     )
-    print(f"[test_l2] Loading RWKV-Infer4CUDA model: {args.model}")
+    print(f"[test_l2] Loading rwkv_lightning_cuda model: {args.model}")
     t0 = time.perf_counter()
     backend = NativeRWKVBackend(cfg)
     print(f"[test_l2] Loaded {backend.name} in {time.perf_counter() - t0:.2f}s | info={backend.info}")

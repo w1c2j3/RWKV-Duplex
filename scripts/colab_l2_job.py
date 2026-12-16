@@ -70,12 +70,14 @@ def download_base_assets(model_file: str, work_dir: Path) -> tuple[Path, Path]:
             local_dir=str(models_dir),
         )
     )
-    vocab_path = models_dir / "rwkv_vocab_v20230424.txt"
+    vocab_path = Path(__file__).resolve().parents[1] / "assets" / "rwkv_vocab_v20230424.txt"
+    if not vocab_path.is_file():
+        vocab_path = models_dir / vocab_path.name
     if not vocab_path.exists():
         import urllib.request
 
         urllib.request.urlretrieve(
-            "https://raw.githubusercontent.com/Nice0o0/RWKV-Infer4CUDA/main/assets/rwkv_vocab_v20230424.txt",
+            "https://raw.githubusercontent.com/Alic-Li/rwkv_lightning_cuda/main/assets/rwkv_vocab_v20230424.txt",
             str(vocab_path),
         )
     return pth_path, vocab_path

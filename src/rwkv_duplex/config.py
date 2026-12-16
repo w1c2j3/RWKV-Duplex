@@ -76,7 +76,7 @@ def resolve_path(path_str: str, base_dir: Path | None = None) -> Path:
 
 
 def resolve_bridge_lib_path(configured: str = "") -> Path:
-    """Resolve the native RWKV-Infer4CUDA bridge library across Windows/Linux/macOS."""
+    """Resolve the native rwkv_lightning_cuda bridge library across Windows/Linux/macOS."""
     env_override = os.environ.get("RWKV_BRIDGE_LIB", "").strip()
     raw = env_override or expand_env_vars(configured).strip()
     if raw and raw.lower() != "auto":
@@ -116,10 +116,10 @@ def resolve_vocab_path(configured: str = "") -> Path:
         candidates.append(resolve_path(raw))
     root = repo_root()
     candidates.append(root / "assets" / "rwkv_vocab_v20230424.txt")
-    infer_root = os.environ.get("RWKV_INFER_ROOT", "").strip()
-    if infer_root:
-        candidates.append(Path(infer_root) / "assets" / "rwkv_vocab_v20230424.txt")
-    candidates.append(root.parent / "RWKV-Infer4CUDA" / "assets" / "rwkv_vocab_v20230424.txt")
+    lightning_root = os.environ.get("RWKV_LIGHTNING_ROOT", "").strip()
+    if lightning_root:
+        candidates.append(Path(lightning_root) / "assets" / "rwkv_vocab_v20230424.txt")
+    candidates.append(root / "rwkv-lightning" / "assets" / "rwkv_vocab_v20230424.txt")
 
     for cand in candidates:
         if cand.exists():

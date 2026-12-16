@@ -4,6 +4,8 @@
 
 ---
 
+只运行推理时，按 [README 的下载步骤](../README.md#第-3-步下载权重) 获取成品模型和音频包即可，无需重新训练、合并或量化。
+
 ## 1. 训练架构与时间片协议
 
 Phase 2 L2 使用严格一致的 **360 ms 时间片交错协议**（定义于 `src/rwkv_duplex/protocol/timeslice.py`）：
@@ -69,11 +71,13 @@ python scripts/merge_l2_delta_to_pth.py \
   --delta-npz "checkpoints/g1n-2.9b-l2/l2_delta.npz" \
   --out-pth "checkpoints/g1n-2.9b-l2/rwkv7_l2_duplex_merged.pth"
 
-# 2. 使用 RWKV-Infer4CUDA 量化工具转为 W8A16 .rwkvq（约 2.99 GB）
-/path/to/RWKV-Infer4CUDA/build/rwkv_quantize \
-  --input "checkpoints/g1n-2.9b-l2/rwkv7_l2_duplex_merged.pth" \
-  --output "checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq" \
-  --format w8a16
+# 2. 使用 Fusion 的 Lightning 子模块量化为 W8A16（Linux）
+git submodule update --init --recursive
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build native/build --target rwkv_quantize --parallel
+native/build/lightning/rwkv_quantize \
+  checkpoints/g1n-2.9b-l2/rwkv7_l2_duplex_merged.pth \
+  checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq
 ```
 
 ---

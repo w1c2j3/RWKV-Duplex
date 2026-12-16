@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rwkv-full-duplex"
 version = "0.2.0"
-description = "Real-time Full-Duplex Voice Interaction System powered by RWKV-7 (RWKV-Infer4CUDA)"
+description = "Real-time Full-Duplex Voice Interaction System powered by RWKV-7 (rwkv_lightning_cuda)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

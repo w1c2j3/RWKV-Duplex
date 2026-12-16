@@ -1,4 +1,4 @@
-"""Phase 2 L2 Native Full-Duplex Time-Slice Engine for RWKV-Infer4CUDA.
+"""Phase 2 L2 Native Full-Duplex Time-Slice Engine for rwkv_lightning_cuda.
 
 Executes the exact 360ms interleaved audio/control/text loop trained in Stage 2.1-2.3:
     <|a_start|> [a0, a1, a2] <|a_end|> -> read logits(65532, 65533, 65534)
