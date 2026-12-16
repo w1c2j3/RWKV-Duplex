@@ -96,7 +96,7 @@ RWKV-Duplex/
 │   ├── rwkv_duplex_bridge.h
 │   └── rwkv_duplex_bridge.cpp
 ├── scripts/
-│   ├── setup.py                      # 跨平台配置向导、环境体检（--check）与模型一键拉取
+│   ├── setup.py                      # 本地路径配置与环境自检（--check）
 │   ├── run_server.ps1                # Windows 一键启动脚本（支持 -Config / -Model / -Mock）
 │   ├── run_server.sh                 # Linux 一键启动脚本
 │   ├── extract_sensevoice_ctc.py     # HTTP Range 零 PyTorch 提取 SenseVoiceSmall 25MB CTC 头
@@ -157,28 +157,74 @@ cmake --build native/build --config Release --parallel --target rwkv_duplex_brid
 
 ### 第 3 步：下载权重
 
-L2-Hybrid 使用[配套的 G1n 2.9B 全双工模型与音频包](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/tree/main)。在仓库根目录执行以下命令。第一条下载约 3.5 GB，包含主模型及四个音频文件，CTC 已包含在内。
+以下命令在仓库根目录用 Bash 执行，需要 GNU Wget。Windows 用户可以在 WSL 中执行。`-c` 支持断点续传，`-O` 指定保存路径。已有完整文件时，跳过对应命令即可。RWKV 词表已随仓库提供。
+
+#### L2-Hybrid 主模型和音频包（推荐）
+
+使用 `configs/phase2_l2.yaml` 时，下载[同一版本的主模型和四个音频文件](https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/tree/main)，合计约 3.5 GB。若已有完整的 `local_bundle/`，只需执行下面第一组命令。
 
 ```bash
-hf download Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex rwkv7-g1n-2.9b-l2-w8a16.rwkvq local_bundle/audio_projector.npz local_bundle/sensevoice_encoder.onnx local_bundle/sensevoice_frontend.npz local_bundle/sensevoice_ctc.npz --local-dir checkpoints/g1n-2.9b-l2
-
-# 可选的本地 VAD 和 TTS，下载到 models/
-python scripts/download_speech_models.py --only silero
-python scripts/download_speech_models.py --only kokoro
-
-# 检查 L2-Hybrid 所需文件
-python scripts/setup.py --check --config configs/phase2_l2.yaml
+mkdir -p checkpoints/g1n-2.9b-l2
+wget -c -O checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq \
+  https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/resolve/main/rwkv7-g1n-2.9b-l2-w8a16.rwkvq
 ```
 
-普通 RWKV 权重适用于 Phase 1。Phase 2 需要包含控制 Token 微调的 L2 权重及对应的投影层。自检仅检查文件是否存在。
+```bash
+mkdir -p checkpoints/g1n-2.9b-l2/local_bundle
+wget -c -O checkpoints/g1n-2.9b-l2/local_bundle/audio_projector.npz \
+  https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/resolve/main/local_bundle/audio_projector.npz
+wget -c -O checkpoints/g1n-2.9b-l2/local_bundle/sensevoice_encoder.onnx \
+  https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/resolve/main/local_bundle/sensevoice_encoder.onnx
+wget -c -O checkpoints/g1n-2.9b-l2/local_bundle/sensevoice_frontend.npz \
+  https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/resolve/main/local_bundle/sensevoice_frontend.npz
+wget -c -O checkpoints/g1n-2.9b-l2/local_bundle/sensevoice_ctc.npz \
+  https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/resolve/main/local_bundle/sensevoice_ctc.npz
+```
 
-| 文件 / 目录 | 默认发现位置 | 必选？ | 获取方式 / 未放时的自动回退 |
-| :--- | :--- | :---: | :--- |
-| **Phase 1 通用 RWKV-7 权重**（`.rwkvq` 推荐，或 `.pth`） | `models/`（任意文件名自动发现）或 `checkpoints/g1n-2.9b-l2/` | **必选** | 从 BlinkDL HuggingFace 下载 `.pth`，或用 `rwkv_lightning_cuda` 的 `rwkv_quantize` 转为 W8A16 `.rwkvq` |
-| **RWKV 词表** | `assets/rwkv_vocab_v20230424.txt` | **已内置** | 随仓库自带，无需手动下载或配置 |
-| **Phase 2 音频包**（仅 `phase2_l2.yaml` 需要） | `checkpoints/g1n-2.9b-l2/local_bundle/` 或 `models/l2_bundle/` | Phase 2 必选 | 包含 `sensevoice_encoder.onnx`、`sensevoice_frontend.npz`、`audio_projector.npz`（训练导出，详见 [PHASE2_L2_GUIDE.md](docs/PHASE2_L2_GUIDE.md)） |
-| **SenseVoice 本地 CTC 头**（`sensevoice_ctc.npz`, 25 MB） | 同上 `local_bundle/` 内 | L2-Hybrid 必选 | 已随音频包下载。仅在缺失时使用 `python scripts/setup.py --config configs/phase2_l2.yaml --download-ctc` |
-| **Silero VAD / Zipformer / Kokoro TTS** | `models/` | 可选 | 一键下载：`python scripts/setup.py --download-vad`（或 `--download-speech`）；不下载自动回退 `RMS-VAD` + `Edge-TTS` + 浏览器 ASR |
+L2-Hybrid 用 `sensevoice_ctc.npz` 做本地转写。选择 `pure_l2` 时可跳过最后一条命令。
+
+#### 本地语音检测和语音合成（可选，两个阶段通用）
+
+Silero VAD 和 Kokoro 分别用于检测人声和合成语音。省略时，默认配置可回退到 RMS 检测和在线 Edge-TTS。
+
+```bash
+mkdir -p models
+wget -c -O models/silero_vad.onnx \
+  https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx
+
+mkdir -p models/kokoro-v1.1-zh
+wget -c -O models/kokoro-multi-lang-v1_1.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2
+tar -xjf models/kokoro-multi-lang-v1_1.tar.bz2 --strip-components=1 -C models/kokoro-v1.1-zh
+```
+
+#### Phase 1 通用模型和本地转写（仅使用 `configs/default.yaml` 时需要）
+
+已经选择 L2-Hybrid 的用户可跳过本节。Phase 1 可以复用已有的 RWKV-7 权重，或下载下面的 G1n 2.9B 底座。需要本地中英文转写时再下载 Zipformer。
+
+```bash
+mkdir -p models
+wget -c -O models/rwkv7-g1n-2.9b-20261212-ctx65536.pth \
+  https://huggingface.co/BlinkDL/rwkv7-g1/resolve/main/rwkv7-g1n-2.9b-20261212-ctx65536.pth
+
+mkdir -p models/sherpa-onnx-streaming-zipformer-bilingual-zh-en
+wget -c -O models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2 \
+  https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2
+tar -xjf models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20.tar.bz2 \
+  --strip-components=1 -C models/sherpa-onnx-streaming-zipformer-bilingual-zh-en
+```
+
+#### 检查模型路径
+
+按所选模式执行一条自检命令。自检只检查文件是否存在，不会下载权重。若路径仍指向旧目录，请检查 `configs/*.local.yaml` 和 `RWKV_MODEL_PATH`。
+
+```bash
+# L2-Hybrid
+python scripts/setup.py --check --config configs/phase2_l2.yaml
+
+# Phase 1
+python scripts/setup.py --check --config configs/default.yaml
+```
 
 **模型路径配置方式（3 选 1，无需修改仓库里被 Git 跟踪的 YAML）：**
 

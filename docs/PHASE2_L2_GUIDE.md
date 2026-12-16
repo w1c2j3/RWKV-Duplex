@@ -62,12 +62,20 @@ python scripts/colab_l2_job.py \
 
 ## 3. 零 PyTorch 本地合并与 W8A16 量化
 
-如果本地已有原始底座权重 `rwkv7-g1n-2.9b-*.pth`，无需本地安装 PyTorch，直接运行纯 NumPy Memmap 合并器：
+只在需要自行合并时执行本节。以下命令从仓库根目录下载 G1n 2.9B 底座和作者发布的 L2 增量。已有底座或自己训练的增量时，跳过对应的 `wget` 命令，并在合并时指定实际文件路径。
+
+```bash
+mkdir -p models checkpoints/g1n-2.9b-l2
+wget -c -O models/rwkv7-g1n-2.9b-20261212-ctx65536.pth \
+  https://huggingface.co/BlinkDL/rwkv7-g1/resolve/main/rwkv7-g1n-2.9b-20261212-ctx65536.pth
+wget -c -O checkpoints/g1n-2.9b-l2/l2_delta.npz \
+  https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/resolve/main/l2_delta.npz
+```
 
 ```bash
 # 1. 将云端导出的 90MB l2_delta.npz 精确合并入底座 .pth（误差 < 1e-8）
 python scripts/merge_l2_delta_to_pth.py \
-  --base-pth "/path/to/rwkv7-g1n-2.9b-20261212-ctx65536.pth" \
+  --base-pth "models/rwkv7-g1n-2.9b-20261212-ctx65536.pth" \
   --delta-npz "checkpoints/g1n-2.9b-l2/l2_delta.npz" \
   --out-pth "checkpoints/g1n-2.9b-l2/rwkv7_l2_duplex_merged.pth"
 
@@ -82,16 +90,15 @@ native/build/lightning/rwkv_quantize \
 
 ---
 
-## 4. 提取本地离线 SenseVoiceSmall CTC 识别头（L2-Hybrid 必需）
+## 4. 下载 SenseVoiceSmall CTC 识别头（L2-Hybrid 必需）
 
-`L2-Hybrid` 复用本地已加载的 `sensevoice_encoder.onnx`，只需提取 25.3 MB 的 `embed.weight + ctc_lo + 25,055 BPE 词表`：
+如果已按 README 下载完整音频包，可跳过本节。单独补齐本地转写所需的 CTC 识别头和词表时，在仓库根目录执行以下命令。
 
-```powershell
-.\.venv\Scripts\python.exe scripts\extract_sensevoice_ctc.py `
-  --out-npz "checkpoints\g1n-2.9b-l2\local_bundle\sensevoice_ctc.npz"
+```bash
+mkdir -p checkpoints/g1n-2.9b-l2/local_bundle
+wget -c -O checkpoints/g1n-2.9b-l2/local_bundle/sensevoice_ctc.npz \
+  https://huggingface.co/Nice0o0/RWKV7-G1n-2.9B-L2-FullDuplex/resolve/main/local_bundle/sensevoice_ctc.npz
 ```
-
-该脚本通过 HTTP Range 请求仅拉取 `FunAudioLLM/SenseVoiceSmall/model.pt` 中所需的 3 个小张量（~49 MB），无需下载完整权重，也无需 PyTorch 或 `sentencepiece`。
 
 最终 `checkpoints/g1n-2.9b-l2/local_bundle/` 目录应包含：
 - `sensevoice_encoder.onnx`（INT8 量化，~214 MB）
