@@ -1,0 +1,16 @@
+# Copy to `configs/local.yaml` (shared across all profiles, gitignored) or
+# `configs/<profile>.local.yaml` (e.g. `configs/default.local.yaml`) to store
+# machine-specific model/cache paths without editing tracked YAML files.
+#
+# You can also override any of these via environment variables:
+#   RWKV_MODEL_PATH, RWKV_VOCAB_PATH, RWKV_BRIDGE_LIB,
+#   RWKV_TUNE_CACHE, RWKV_TUNE_CACHE_DIR, RWKV_PHASE2_BUNDLE_DIR
+
+rwkv:
+  # Leave as "auto" to auto-detect native/build/Release/rwkv_duplex_bridge.dll (Windows)
+  # or native/build/librwkv_duplex_bridge.so (Linux).
+  dll_path: "auto"
+  # Example external model path (Windows or Linux):
+  # model_path: "/data/models/rwkv7-2.9b-w8a16.rwkvq"
+  # vocab_path: "assets/rwkv_vocab_v20230424.txt"
+  tune_cache_dir: "cache/tune"

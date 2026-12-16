@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RWKV-Full-Duplex · 实时全双工语音控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="connDot"></span>
+        <h1>RWKV-Full-Duplex</h1>
+        <span class="badge" id="modelBadge">等待连接...</span>
+      </div>
+      <div class="controls">
+        <button id="btnConnect" class="btn primary">开始 WebRTC 通话 (AEC)</button>
+        <button id="btnMuteMic" class="btn ghost" disabled>麦克风: 开</button>
+        <button id="btnDisconnect" class="btn danger" disabled>挂断</button>
+        <button id="btnReset" class="btn ghost" disabled>重置会话 State</button>
+      </div>
+    </header>
+
+    <section class="status-strip">
+      <div class="fsm-box">
+        <span class="label">全双工状态机 (FSM)</span>
+        <div class="fsm-pills" id="fsmPills">
+          <span class="pill active" data-state="IDLE">IDLE</span>
+          <span class="pill" data-state="LISTENING">LISTENING</span>
+          <span class="pill" data-state="SPEAKING">SPEAKING</span>
+          <span class="pill" data-state="ARBITRATING">ARBITRATING</span>
+          <span class="pill" data-state="ROLLING_BACK">ROLLING_BACK</span>
+        </div>
+      </div>
+
+      <div class="pid-box">
+        <span class="label">PID 静音状态冻结 (S_t = S_t-1)</span>
+        <div class="pid-row">
+          <span id="pidStatus" class="pid-badge frozen">FROZEN</span>
+          <span id="pidSkipped" class="mono-dim">skipped 0 frames</span>
+          <label class="toggle">
+            <input type="checkbox" id="chkPidGate" checked />
+            <span>启用门控</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="vad-box">
+        <span class="label">麦克风 & 近场抗旁人门限 (Browser AEC 已强制开启)</span>
+        <div class="meter-row">
+          <div class="meter-track"><div id="vadMeter" class="meter-fill"></div></div>
+          <span id="vadProb" class="mono-dim">0.00</span>
+        </div>
+        <div class="meter-row">
+          <span class="mono-dim">近场门限 RMS:</span>
+          <input type="range" id="rngNearfield" min="0.004" max="0.060" step="0.002" value="0.018" style="flex:1;" />
+          <span id="lblNearfield" class="mono-dim">0.018</span>
+        </div>
+      </div>
+    </section>
+
+    <main class="main-grid">
+      <section class="panel chat-panel">
+        <div class="panel-header">
+          <h2>实时全双工对话流</h2>
+          <div class="legend">
+            <span class="leg-item"><i class="sw committed"></i>已听达 (Committed)</span>
+            <span class="leg-item"><i class="sw spec"></i>超前生成 (Speculative)</span>
+            <span class="leg-item"><i class="sw disc"></i>打断回滚丢弃 (Rolled Back)</span>
+          </div>
+        </div>
+        <div id="transcriptList" class="transcript-list">
+          <div class="empty-hint">点击右上角“开始 WebRTC 通话”即可通过麦克风对话，或在下方直接发送文本 / 模拟打断与附和。</div>
+        </div>
+
+        <div class="input-bar">
+          <label class="toggle small" title="未下载本地 Zipformer ASR 模型时，可使用浏览器自带语音识别辅助实时转写">
+            <input type="checkbox" id="chkBrowserAsr" />
+            <span>浏览器 ASR 辅助</span>
+          </label>
+          <input id="txtInput" type="text" placeholder="输入文本直接对话，或在助手说话中途输入新指令测试打断回滚..." />
+          <button id="btnSendText" class="btn primary" disabled>发送</button>
+          <button id="btnBackchannel" class="btn ghost" disabled title="在助手说话时发送附和，验证不断播、不污染状态">附和 (嗯,对)</button>
+          <button id="btnBargeIn" class="btn warn" disabled title="立即触发打断级联取消与 RWKV State Ring Buffer 回滚">强制打断</button>
+        </div>
+      </section>
+
+      <aside class="side-stack">
+        <section class="panel metrics-panel">
+          <div class="panel-header"><h2>实时性能与 State Ring Buffer</h2></div>
+          <div class="metrics-grid">
+            <div class="metric"><span class="m-label">首声延迟 TTFA</span><strong id="mTtfa">-- ms</strong></div>
+            <div class="metric"><span class="m-label">打断切换 Barge-in</span><strong id="mBargeIn">-- ms</strong></div>
+            <div class="metric"><span class="m-label">RWKV Decode</span><strong id="mDecode">-- ms/tok</strong></div>
+            <div class="metric"><span class="m-label">Ring DMA Capture</span><strong id="mCapture">-- ms</strong></div>
+            <div class="metric"><span class="m-label">Ring DMA Restore</span><strong id="mRestore">-- ms</strong></div>
+            <div class="metric"><span class="m-label">Ring 槽位占用</span><strong id="mRingSlots">0 / 64</strong></div>
+            <div class="metric wide"><span class="m-label">GPU 显存 (VRAM)</span><strong id="mVram">-- MB</strong></div>
+          </div>
+          <div id="stackMeta" class="stack-meta">VAD / ASR / TTS 信息将在连接后显示</div>
+        </section>
+
+        <section class="panel log-panel">
+          <div class="panel-header">
+            <h2>状态转移 & 回滚时序日志</h2>
+            <button id="btnClearLog" class="btn tiny ghost">清空</button>
+          </div>
+          <div id="eventLog" class="event-log"></div>
+        </section>
+      </aside>
+    </main>
+
+    <audio id="remoteAudio" autoplay playsinline></audio>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+# RWKV-Full-Duplex Phase 2 (L2-Hybrid / L2-Pure) Configuration
+# Runs trained RWKV-7 G1n 2.9B W8A16 (.rwkvq) + ONNX SenseVoiceSmall + NumPy Projector & CTC
+# with zero PyTorch dependency. Override local paths via env vars, CLI flags, or
+# gitignored `configs/local.yaml` / `configs/phase2_l2.local.yaml`.
+
+rwkv:
+  backend: "native"
+  dll_path: "${RWKV_BRIDGE_LIB:-auto}"
+  model_path: "${RWKV_MODEL_PATH:-checkpoints/g1n-2.9b-l2/rwkv7-g1n-2.9b-l2-w8a16.rwkvq}"
+  vocab_path: "${RWKV_VOCAB_PATH:-assets/rwkv_vocab_v20230424.txt}"
+  tune_cache: "${RWKV_TUNE_CACHE:-}"
+  tune_cache_dir: "${RWKV_TUNE_CACHE_DIR:-cache/tune}"
+  use_wkv32: false
+  chunk_load: false
+  cmix_sparse: "no-fc"
+  cuda_graph: true
+  initial_state_pth: ""
+  prefill_chunk_size: 128
+
+sampling:
+  temperature: 0.6
+  top_k: 20
+  top_p: 0.5
+  alpha_presence: 0.25
+  alpha_frequency: 0.1
+  alpha_decay: 0.996
+  max_tokens_per_turn: 256
+  stop_tokens: [0]
+
+duplex:
+  phase: 2
+  timeslice_ms: 360
+  ring_buffer_capacity: 64
+  snapshot_interval_chars: 4
+  phase2_bundle_dir: "checkpoints/g1n-2.9b-l2/local_bundle"
+  phase2_mode: "hybrid"
+  phase2_asr_language: "zh"
+  phase2_response_threshold: 0.45
+  phase2_max_tokens_per_slice: 8
+  system_prompt: >-
+    你是一个自然、亲切、反应敏捷的实时全双工语音助手。
+    请始终用口语化、简短精炼的中文直接回答，每次回复控制在1到3句以内，
+    不要输出Markdown格式、列表符号、代码块或思考过程标签。
+
+  pid_gate:
+    enabled: true
+    silence_freeze_ms: 300
+    pre_roll_ms: 160
+
+  turn_taking:
+    vad_speech_threshold: 0.55
+    barge_in_vad_threshold: 0.78
+    rms_speech_threshold: 0.032
+    nearfield_rms_threshold: 0.018
+    end_of_turn_silence_ms: 480
+    browser_endpoint_silence_ms: 750
+    browser_partial_timeout_ms: 1600
+    max_listening_ms: 12000
+    barge_in_min_speech_ms: 180
+    barge_in_confirm_ms: 400
+    playback_jitter_compensation_ms: 60
+
+speech:
+  sample_rate_in: 16000
+  sample_rate_out: 24000
+  vad_backend: "auto"
+  silero_onnx_path: "models/silero_vad.onnx"
+  asr_backend: "auto"
+  sherpa_model_dir: "models/sherpa-onnx-streaming-zipformer-bilingual-zh-en"
+  tts_backend: "auto"
+  kokoro_model_dir: "models/kokoro-v1.1-zh"
+  edge_tts_voice: "zh-CN-XiaoxiaoNeural"
+
+server:
+  host: "127.0.0.1"
+  port: 8765

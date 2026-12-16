@@ -1,36 +1,45 @@
-# Build artifacts
-build/
-cmake-build-*/
-*.o
-*.a
-*.so
-*.ptx
-*.cubin
-
-# Python caches
+# Python & virtual environments
+.venv/
 __pycache__/
 *.pyc
 *.pyo
-
-# Model weights & compiled inference engines
-/models/
-*.pth
-*.safetensors
-*.onnx
-*.engine
-*.plan
-
-# Editor / tool caches
-.cache/
-.vscode/
-.venv/
-.venv-export/
+*.egg-info/
+.pytest_cache/
 dist/
-vault_poc_v2.zip
-third_party/seed-vc/
-third_party/rwkv_lightning/
-pure_rwkv_v2/data_raw/
-*.tar.gz
-*.tgz
-*.wav
+build/
+
+# Native C++/CUDA build outputs & binaries
+native/build/
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.obj
+
+# Machine-local config overrides & runtime caches
+configs/local.yaml
+configs/*.local.yaml
+.env
+cache/
+
+# Large model weights, quantized checkpoints, ONNX & audio artifacts
+checkpoints/
+models/
+logs/
+*.rwkvq
+*.pth
+*.pt
+*.onnx
 *.npz
+*.bin
+*.tune
+*.wav
+*.pcm
+*.mp3
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
