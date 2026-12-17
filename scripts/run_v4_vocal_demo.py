@@ -134,7 +134,6 @@ class Mi250V4Client:
             "--model ~/rwkv-duplex-v4/models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth "
             "--vocab ~/rwkv-duplex-v4/repo/src/rwkv/rwkv_vocab_v20230424.txt "
             "--sensevoice ~/rwkv-duplex-v4/models/sensevoice_encoder_512.safetensors "
-            "--sv-tokens ~/rwkv-duplex-v4/models/sensevoice_tokens.txt "
             f"--ctrl-adapter {ctrl_adapter} "
             f"{miss_flag}{cproj_flag}{cmiss_flag}"
             f"{v2_flags}"
@@ -380,7 +379,8 @@ def main() -> int:
     ap.add_argument("--cmix-sparse", default="no-fc")
     ap.add_argument("--out-prefix", default="v4_stage_b_zero_asr_demo")
     args = ap.parse_args()
-    zero_asr_mode = bool(args.content_proj)
+    if not args.content_proj:
+        raise ValueError("--content-proj is required (Pure Zero-ASR mode)")
 
     # 1. Generate natural male User clips first (on RTX 5070 Ti)
     user_clips = synthesize_user_clips()
@@ -518,53 +518,31 @@ def main() -> int:
             soft_duck_spans.append((duck_active_t0, t_cur, duck_active_gain))
         return None, t_cur - t0, (np.concatenate(streamed) if streamed else np.zeros(0, dtype=np.float32))
 
-    def run_asr_and_content_turn(user_pcm_16k: np.ndarray) -> Tuple[Dict[str, Any], float]:
-        """Runs Stage B True Zero-ASR (`begin_turn_audio`, NO CTC ASR!) or Stage A Hybrid ASR + S_content."""
+    def run_zero_asr_content_turn(user_pcm_16k: np.ndarray) -> Tuple[Dict[str, Any], float]:
+        """Runs Pure Zero-ASR Stage B (`begin_turn_audio`, 0% CTC ASR)."""
         nonlocal t_cur
-        if zero_asr_mode:
-            heard = ""
-            turn = eng.call({
-                "cmd": "begin_turn_audio",
-                "pcm_i16_b64": pcm_f32_to_i16_b64(user_pcm_16k),
-                "max_tokens": 220,
-                "temperature": 0.40,
-            })
-            lat_sec = turn.get("prefill_ms", 0.0) / 1000.0
-            log_event(
-                "STAGE_B_ZERO_ASR_CONTENT_GEN",
-                turn_id=turn["turn_id"],
-                zero_asr=True,
-                audio_tokens=turn.get("audio_tokens", 0),
-                is_tool_call=turn["is_tool_call"],
-                think=turn["think_text"],
-                tool_name=turn.get("tool_name", ""),
-                tool_args=turn.get("tool_args_json", ""),
-                emotion=turn.get("emotion_tag", ""),
-                spoken=turn.get("spoken_text", ""),
-                prefill_ms=round(turn["prefill_ms"], 1),
-                decode_ms=round(turn["decode_ms"], 1),
-                tokens=turn["generated_tokens"],
-            )
-        else:
-            asr = eng.call({"cmd": "asr", "pcm_i16_b64": pcm_f32_to_i16_b64(user_pcm_16k)})
-            heard = asr.get("text", "").strip()
-            log_event("SENSEVOICE_HIP_ASR", text=heard, emotion=asr.get("emotion"), asr_ms=round(asr.get("ms", 0.0), 1))
-
-            turn = eng.call({"cmd": "begin_turn", "user_text": heard, "max_tokens": 220, "temperature": 0.40})
-            lat_sec = (asr.get("ms", 0.0) + turn.get("prefill_ms", 0.0)) / 1000.0
-            log_event(
-                "S_CONTENT_GEN",
-                turn_id=turn["turn_id"],
-                is_tool_call=turn["is_tool_call"],
-                think=turn["think_text"],
-                tool_name=turn.get("tool_name", ""),
-                tool_args=turn.get("tool_args_json", ""),
-                emotion=turn.get("emotion_tag", ""),
-                spoken=turn.get("spoken_text", ""),
-                prefill_ms=round(turn["prefill_ms"], 1),
-                decode_ms=round(turn["decode_ms"], 1),
-                tokens=turn["generated_tokens"],
-            )
+        turn = eng.call({
+            "cmd": "begin_turn_audio",
+            "pcm_i16_b64": pcm_f32_to_i16_b64(user_pcm_16k),
+            "max_tokens": 220,
+            "temperature": 0.40,
+        })
+        lat_sec = turn.get("prefill_ms", 0.0) / 1000.0
+        log_event(
+            "STAGE_B_ZERO_ASR_CONTENT_GEN",
+            turn_id=turn["turn_id"],
+            zero_asr=True,
+            audio_tokens=turn.get("audio_tokens", 0),
+            is_tool_call=turn["is_tool_call"],
+            think=turn["think_text"],
+            tool_name=turn.get("tool_name", ""),
+            tool_args=turn.get("tool_args_json", ""),
+            emotion=turn.get("emotion_tag", ""),
+            spoken=turn.get("spoken_text", ""),
+            prefill_ms=round(turn["prefill_ms"], 1),
+            decode_ms=round(turn["decode_ms"], 1),
+            tokens=turn["generated_tokens"],
+        )
 
         if turn["is_tool_call"]:
             t_tool0 = time.perf_counter()
@@ -572,7 +550,7 @@ def main() -> int:
             targs = json.loads(turn["tool_args_json"] or "{}")
             try:
                 tool_body, ok_tool, _meta = dsh_tools.execute(
-                    tname, targs, ori_question=heard, voice_mode=True
+                    tname, targs, ori_question="", voice_mode=True
                 )
             except Exception as ex:
                 ok_tool, tool_body = False, str(ex)
@@ -665,8 +643,8 @@ def main() -> int:
                     t_tc = t_cur
                     last_tc_lat_ms = max(0.0, (t_tc - t_true_end) * 1000.0)
                     log_event("S_CTRL_TURN_COMPLETE", probs=step_rec["probs"], ctrl_ms=step_rec["ctrl_ms"])
-                    # Speculatively run ASR + S_content while keeping mic LIVE during pre-audio TTFA!
-                    cand_turn, ttfa_sec = run_asr_and_content_turn(np.concatenate(acc))
+                    # Speculatively run Zero-ASR S_content while keeping mic LIVE during pre-audio TTFA!
+                    cand_turn, ttfa_sec = run_zero_asr_content_turn(np.concatenate(acc))
                     guard_sec = min(max(ttfa_sec, 0.48), 2.2)
                     guard_chunks = max(1, int(round(guard_sec / CHUNK_SEC)))
                     voice_chunks = 0
@@ -715,7 +693,7 @@ def main() -> int:
                     last_turn = cand_turn
 
         # Fallback if buffer exhausted without final TC
-        turn_fb, ttfa_fb = run_asr_and_content_turn(np.concatenate(acc))
+        turn_fb, ttfa_fb = run_zero_asr_content_turn(np.concatenate(acc))
         stream_user_audio_and_watch(np.zeros(int(min(max(ttfa_fb, 0.40), 1.6) * SR_AUDIO), dtype=np.float32), agent_speaking=False, record_to_mixer=False)
         return turn_fb, max(0.0, (t_cur - t_true_end) * 1000.0)
 
@@ -933,7 +911,7 @@ def main() -> int:
             {
                 "total_duration_sec": round(total_dur, 2),
                 "sample_rate": SR_AUDIO,
-                "zero_asr_mode": zero_asr_mode,
+                "zero_asr_mode": True,
                 "content_proj": args.content_proj,
                 "content_miss": args.content_miss,
                 "ctrl_adapter": args.ctrl_adapter,

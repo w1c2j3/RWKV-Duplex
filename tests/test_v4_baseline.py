@@ -78,6 +78,24 @@ def test_cmake_targets_and_python_syntax() -> None:
 
     for py_file in list((ROOT / "py_duplex").glob("*.py")) + list((ROOT / "scripts").glob("*.py")):
         py_compile.compile(str(py_file), doraise=True)
+
+    # Ensure vocal demo script is strictly 0-ASR (no CTC ASR branch or token file)
+    demo_src = (ROOT / "scripts/run_v4_vocal_demo.py").read_text(encoding="utf-8")
+    assert '"cmd": "asr"' not in demo_src, "Legacy CTC ASR branch found in run_v4_vocal_demo.py"
+    assert "--sv-tokens" not in demo_src, "Legacy --sv-tokens flag found in run_v4_vocal_demo.py"
+
+    # Ensure markdown docs have zero broken relative links
+    import re
+
+    for md in (ROOT / "README.md", ROOT / "reports/v4_zero_asr_report.md"):
+        assert md.exists(), f"Missing doc: {md}"
+        txt = md.read_text(encoding="utf-8")
+        for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", txt):
+            href = m.group(1)
+            if href.startswith(("http://", "https://", "#")):
+                continue
+            target = (md.parent / href).resolve()
+            assert target.exists(), f"Broken link in {md}: {href} -> {target}"
     print("[PASS] test_cmake_targets_and_python_syntax")
 
 
