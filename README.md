@@ -56,6 +56,21 @@ cmake --build build -j 16 --target duplex_extract_ctrl duplex_train_ctrl duplex_
 
 ## 4. 验收自检与 100% 零 ASR 闭环发声测试
 
+### 浏览器实时通话
+
+完成权重下载和 `duplex_v4_cli` 编译后，使用下方本机演示的 Python 环境，另需 `aiohttp`（已验证 3.14.5）。在仓库根目录执行以下命令。
+
+```bash
+./start_web_voice.sh
+```
+
+等待模型预热完成，打开 [本机控制台](http://127.0.0.1:8765)，点击「开始通话」并允许使用麦克风。可直接发文字，或在助手播放时插话。语音输入显示时长，保持零 ASR。静音时仍可使用文字输入。挂断会清除引擎的会话状态，前台运行时按 Ctrl+C 关闭服务。
+
+- `web/` 是独立的静态前端，无需 Node.js。由 `scripts/run_v4_web.py` 提供同源 WebSocket，按 80 ms 接收 16 kHz 单声道 PCM16，分段返回 24 kHz 语音。浏览器播完一段后才确认这一段，打断会撤销剩余内容。
+- 默认使用 GPU 0 和 Vivian 参考音色。首次运行若没有 `build/v4_inputs/vivian.wav`，会自动调用 CustomVoice 生成测试片段及参考音频。
+- 服务只监听本机，同时支持一个会话。可用 `./start_web_voice.sh --gpu-id 0 --port 8765` 更换显卡和端口。远程访问时在浏览器所在电脑运行 `ssh -N -L 8765:127.0.0.1:8765 用户名@服务器`，然后打开同一本机地址。
+- 默认关闭联网查询。加入 `--search` 会允许模型通过现有工具将搜索词发给外部搜索或天气服务。
+
 ### 本机 NVIDIA 快速复现
 
 在仓库根目录执行。以下编译参数适用于 RTX PRO 6000 Blackwell、CUDA 13.5 和 GCC 15，其他显卡可将 `120` 换为 `native`。已完成上面的编译时可跳过前两条命令。
