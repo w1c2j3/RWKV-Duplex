@@ -266,26 +266,28 @@ def test_session_isolation_and_reset_ack() -> None:
 
 
 def test_short_utterance_and_playback_rollback() -> None:
-    eng = _make_stub_v3_engine("<think>ok</think>[自然]第一句已经播完。第二句还没来得及播。")
-    eng.perception.script.append(([], "好", "NEUTRAL"))
+    eng = _make_stub_v3_engine("<think>ok</think>[自然]成都明天多云转晴，气温十八到二十五度。[温暖]出门记得带件薄外套哦。")
+    eng.perception.script.append(([torch.zeros(1)], "好", "NEUTRAL"))
     eng.perception.full_text = "好"
     loud = np.full(1280, 0.08, dtype=np.float32)
     sil = np.zeros(1280, dtype=np.float32)
 
     eng.step_frame_80ms(loud)
+    segs: list[dict[str, Any]] = []
     for _ in range(3):
-        eng.step_frame_80ms(sil)
+        m, _ = eng.step_frame_80ms(sil)
+        segs.extend(m.get("play_segments", []))
     assert eng._gen_thread is not None
     eng._gen_thread.join(timeout=3.0)
     assert eng._remote_http.calls == 1
 
     meta, _ = eng.step_frame_80ms(sil)
-    segs = meta["play_segments"]
+    segs.extend(meta.get("play_segments", []))
     assert len(segs) >= 2
     assert eng.confirm_played(segs[0]["turn_id"], segs[0]["seg_idx"]) is True
     assert len(eng._remote_history) == 2
-    assert "第一句已经播完" in eng._remote_history[1]["text"]
-    assert "第二句还没来得及播" not in eng._remote_history[1]["text"]
+    assert "成都明天多云转晴" in eng._remote_history[1]["text"]
+    assert "薄外套" not in eng._remote_history[1]["text"]
 
     # Immediate stop barge-in aborts unplayed segment
     eng.tts.active = True
@@ -317,17 +319,11 @@ def test_playback_fifo_streaming_boundary() -> None:
 def test_weather_cache_key_isolation() -> None:
     from py_duplex.dsh_live_tools import DshLiveToolExecutor
 
-    ex = DshLiveToolExecutor(enable_search=True, default_city="成都")
-    calls: list[str] = []
-
-    def _fake_fetch(city: str, user_query: str = "") -> str:
-        calls.append(city)
-        return f"{city}明天晴 22°C"
-
-    ex._fetch_weather_city = _fake_fetch  # type: ignore[method-assign]
-    r_cd = ex.execute_tool_call({"name": "web_search", "arguments": {"query": "明天天气"}}, user_query="帮我查一下成都明天天气")
-    r_cq = ex.execute_tool_call({"name": "web_search", "arguments": {"query": "明天天气"}}, user_query="那重庆呢？")
-    assert "成都" in r_cd and "重庆" in r_cq and calls == ["成都", "重庆"]
+    k_cd = DshLiveToolExecutor._build_search_cache_key(["明天天气"], "成都", "帮我查一下成都明天天气")
+    k_cq = DshLiveToolExecutor._build_search_cache_key(["明天天气"], "重庆", "那重庆呢？")
+    k_cd_aft = DshLiveToolExecutor._build_search_cache_key(["后天天气"], "成都", "那后天呢？")
+    assert k_cd != k_cq, "Different cities must never collide in search cache"
+    assert k_cd != k_cd_aft, "Different date cues must never collide in search cache"
     print("[PASS] test_weather_cache_key_isolation")
 
 

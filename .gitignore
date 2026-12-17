@@ -13,6 +13,7 @@ __pycache__/
 *.pyo
 
 # Model weights & compiled inference engines
+/models
 /models/
 *.pth
 *.safetensors

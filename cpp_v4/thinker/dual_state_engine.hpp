@@ -1,0 +1,158 @@
+#pragma once
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "audio/sensevoice_hip.hpp"
+#include "common/ctrl_shard_format.hpp"
+#include "thinker/ctrl_head_ops.hpp"
+
+namespace v4 {
+
+struct DualStateConfig {
+  std::string model_pth;              // rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth
+  std::string vocab_txt;              // src/rwkv/rwkv_vocab_v20230424.txt
+  std::string sensevoice_st;          // sensevoice_encoder_512.safetensors
+  std::string sv_tokens_txt;          // optional CTC tokens.txt for Stage A Hybrid
+  std::string ctrl_adapter_pth;       // ctrl_adapter_best.pth
+  std::string ctrl_miss_pth;          // optional S_ctrl-only MiSS adapter (.pth)
+  bool use_emo_branch = true;
+  bool use_prosody_branch = true;     // V4.2: explicit 8-dim causal prosody (auto zero-safe for v1 .pth)
+  std::string cmix_sparse = "no-fc";  // MI250 B=1,T=1 sparse FFN acceleration ("off" or "no-fc")
+  int hop_lfr = 6;                    // 6 = 360ms, 4 = 240ms
+  int lookahead_lfr = 0;              // 0 = strict causal, 1 = +60ms
+  float soft_duck_gain = 0.35f;       // V4.2: TTS volume gain during ambiguous 1st-tick barge-in confirm
+  float turn_complete_thresh = 0.55f;
+  // Calibrated arbiter thresholds (tunable via CLI)
+  float bc_prob_mult = 3.5f;
+  float tc_prob_mult = 1.0f;
+  float barge_in_thresh = 0.55f;
+  float backchannel_thresh = 0.45f;
+  float max_pause_timeout_s = 2.0f;
+  float vad_rms_onset = 0.015f;       // fallback RMS gate when Silero ONNX not linked
+  float barge_in_rms = 0.030f;
+  // V4.2 Arbiter settings (calibrated for V4.2 Prosody8d + 5-state + 24-LFR HIP Graph)
+  bool arbiter_v2 = false;
+  int sv_left_ctx_lfr = 24;           // SenseVoice streaming left context (24=1.44s HIP Graph, 58=3.48s legacy)
+  float tc_fast_thresh = 0.54f;       // single-step majority impulse turn-complete threshold
+  float tc_confirm_thresh = 0.42f;    // boundary impulse confirmed by sustained >=0.52s silence
+  float min_tc_silence_s = 0.24f;     // minimum genuine silence before firing TC (prevents comma cut-in)
+  float bc_mult_step1 = 3.5f;         // overlap tick 1 (0..360ms): backchannel guard
+  float bc_mult_step2 = 2.5f;         // overlap tick 2 (720ms): guard 2-word Chinese backchannels ("嗯嗯好的")
+  float bc_mult_step3 = 1.0f;         // overlap tick 3+ (>=1.08s): full barge-in sensitivity
+  int max_history_turns = 8;
+  std::string system_prompt;
+};
+
+struct CtrlDecision {
+  CtrlAction action = kCtrlIdle;
+  float probs[kNumCtrlClasses]{};
+  double ctrl_ms = 0.0;
+  bool triggered_turn_complete = false;
+  bool triggered_barge_in = false;
+  bool ignored_backchannel = false;
+  bool soft_ducking = false;
+  float tts_gain = 1.0f;
+};
+
+struct SpokenSegment {
+  uint64_t turn_id = 0;
+  int seg_idx = 0;
+  std::string emotion = "自然";
+  std::string text;
+};
+
+struct ConfirmedTurn {
+  uint64_t turn_id = 0;
+  std::string user_text;
+  std::string assistant_emotion = "自然";
+  std::string confirmed_assistant_text;
+};
+
+/**
+ * Pure C++/HIP Single-Weight Dual-State Full-Duplex Engine (Zero PyTorch!).
+ *
+ * Shares ONE RWKV-7 2.9B `v3-merged` weight in HBM2e across independent states:
+ *   - `S_ctrl`      : receives continuous 360ms SenseVoice embeddings via `forward_embeds(apply_ln0=true)`,
+ *                     optionally binds `ctrl_miss` adapter (`S_content` NEVER binds it -> 0% v3 degradation!).
+ *   - `S_sys`       : cached System prompt state (~20.3 MiB)
+ *   - `S_confirmed` : confirmed multi-turn history (advanced strictly by contiguous client playback ACK)
+ *   - `S_pre_turn`  : immutable pre-turn snapshot for exact <5ms tokenizer-safe turn commit / rollback
+ *   - `S_content`   : isolated draft state for `<think>`, `<tool_call>`, and streaming spoken reply
+ */
+class DualStateDuplexEngine {
+ public:
+  explicit DualStateDuplexEngine(const DualStateConfig& cfg);
+  ~DualStateDuplexEngine();
+
+  DualStateDuplexEngine(const DualStateDuplexEngine&) = delete;
+  DualStateDuplexEngine& operator=(const DualStateDuplexEngine&) = delete;
+
+  void reset_session();
+
+  // Feeds one 20ms (320-sample) or 80ms (1280-sample) 16kHz mono float PCM chunk.
+  // Advances S_ctrl at hop_lfr cadence (or event-driven on speaking-period voice onset).
+  CtrlDecision push_audio_16k(const float* pcm_16k, size_t num_samples, AgentState agent_state);
+
+  // Generates a spoken reply (and optional DSH tool call) from `S_content` cloned off `S_confirmed`.
+  // `<think>` stays strictly inside `S_content` and never contaminates `S_confirmed`.
+  struct TurnOutput {
+    uint64_t turn_id = 0;
+    std::string raw_output;
+    std::string think_text;
+    std::string emotion_tag = "自然";
+    std::string spoken_text;
+    bool is_tool_call = false;
+    std::string tool_name;
+    std::string tool_args_json;
+    std::vector<SpokenSegment> segments;
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int generated_tokens = 0;
+  };
+
+  TurnOutput run_content_turn(const std::string& user_text,
+                              int max_tokens = 220,
+                              float temperature = 0.55f);
+
+  // Continues an active tool-call turn inside `S_content` after external web_search / web_fetch
+  // completes, using the exact DSH `<tool_response>` + voice post-tool reminder protocol.
+  TurnOutput continue_after_tool(const std::string& tool_name,
+                                 bool ok,
+                                 const std::string& result_text,
+                                 int max_tokens = 220,
+                                 float temperature = 0.55f);
+
+  // Full-utterance Stage A Hybrid CTC ASR via the loaded C++/HIP SenseVoiceHipEncoder.
+  struct AsrResult {
+    std::string text;
+    std::string emotion = "<|NEUTRAL|>";
+    double ms = 0.0;
+  };
+  AsrResult transcribe_pcm_16k(const float* pcm_16k, size_t num_samples);
+
+  // Contiguous-ACK playback confirmation (ignores out-of-order holes until prefix completes).
+  // Replays only the current turn from `S_pre_turn` so longest-match tokenizer boundaries
+  // (`。` + `\n\n`) are 100% bit-exact with full-history rendering!
+  bool confirm_played(uint64_t turn_id, int seg_idx);
+
+  // Finalizes or interrupts the active turn: drops `S_content`, clears sampler/stop state,
+  // commits only contiguous confirmed segments to `S_confirmed`, and increments `turn_epoch`.
+  void finalize_or_abort_turn(bool aborted);
+
+  // Verifies `S_confirmed` matches a fresh full replay from `S_sys` (for exactness tests).
+  float verify_confirmed_state_parity();
+
+  uint64_t current_epoch() const noexcept;
+  const std::vector<ConfirmedTurn>& confirmed_history() const noexcept;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace v4
