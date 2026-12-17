@@ -321,4 +321,104 @@ HIP_VISIBLE_DEVICES=0 HSA_XNACK=0 ~/rwkv-duplex-v4/build/duplex_v4_cli \
 - **V4.2 冠军 MiSS-r8**：[models/v42_ctrl_360ms_miss8/ctrl_adapter_best.pth](../models/v42_ctrl_360ms_miss8/ctrl_adapter_best.pth)（SHA-256 `3b82c371e5fe...`）、[ctrl_miss_best.pth](../models/v42_ctrl_360ms_miss8/ctrl_miss_best.pth)（SHA-256 `2c70120dcb77...`）、[ctrl_gate_best.json](../models/v42_ctrl_360ms_miss8/ctrl_gate_best.json)
 - **V4.2 纯冻结 2.9B 版**：[models/v42_ctrl_360ms_frozen/ctrl_adapter_best.pth](../models/v42_ctrl_360ms_frozen/ctrl_adapter_best.pth)（SHA-256 `3611f3b37b37...`）、[ctrl_gate_best.json](../models/v42_ctrl_360ms_frozen/ctrl_gate_best.json)
 
+---
+
+## 11. Stage B 纯零 ASR 内容态音频直输（Pure Zero-ASR Audio-to-RWKV）
+
+在 V4.2 实现 `S_ctrl` 控制态零 ASR 直输的基础上，**Stage B** 进一步彻底移除了推理链路中的 SenseVoice CTC ASR 转写环节，使 **`S_ctrl`、`S_content`、`S_confirmed` 三大核心状态全部由连续音频 Embedding 直接驱动**——由 RWKV-7 2.9B 自身充当听觉语义解码器、推理思考器与联网工具决策器，全程 **0 PyTorch**、**0 CTC ASR**、`rwkv-lightning-v1.8.20` 子模块保持 100% 纯净未修改。
+
+### 11.1 架构设计与纯 C++/HIP 新增模块
+
+| 模块 | 文件路径 | 核心实现要点 |
+| :--- | :--- | :--- |
+| 声学全序列前端 | [sensevoice_hip.hpp](../cpp_v4/audio/sensevoice_hip.hpp)<br>[sensevoice_hip.hip](../cpp_v4/audio/sensevoice_hip.hip) | 新增 `encode_full_lfr_features` / `encode_batch_lfr_features`（仅跑 70 层 SAN-M 编码器获取连续 `512` 维声学隐态，`valid_mask` 精确掩码对齐，**永不调用 CTC 头**） |
+| Stage B 分片协议 | [content_shard_format.hpp](../cpp_v4/common/content_shard_format.hpp) | `V4CB` 紧凑二进制协议，统一支持 `mode=0`（Phase B1 零态听写）与 `mode=1`（Phase B2 `S_sys` 多轮对话 + `<tool_response>` 纯文本轮），支持低内存流式索引 |
+| 内容态音频投影器 | [content_audio_ops.hpp](../cpp_v4/thinker/content_audio_ops.hpp)<br>[content_audio_ops.hip](../cpp_v4/thinker/content_audio_ops.hip) | FP32 `ContentAudioProjector`（**精确 14,691,840 参数，单文件 57 MB `.pth`**）：连续 2 帧 LFR（`120ms/token`, `8.33 Hz`）拼接 `LN512‖LN512 [1024] → Linear 4096 → SiLU → Linear 2560` + 可学习边界符 `aud_bos[2560], aud_eos[2560]`，支持 One-Shot RMS 标定、紧凑音频槽 scatter/gather 与 `forward_utterance_f16` |
+| 离线特征提取与训练 | [duplex_extract_content.cpp](../cpp_v4/train/duplex_extract_content.cpp)<br>[duplex_train_content.cpp](../cpp_v4/train/duplex_train_content.cpp) | MI250 纯 C++/HIP 批量特征提取与长桶批训练器；内置 G0-B 全量自检、分块 `S_sys` 预填、冻结 2.9B / 可选 `S_content` MiSS 消融与原子化保存 |
+| 零 ASR 双态回滚推理 | [dual_state_engine.hpp](../cpp_v4/thinker/dual_state_engine.hpp)<br>[dual_state_engine.cpp](../cpp_v4/thinker/dual_state_engine.cpp)<br>[duplex_v4_cli.cpp](../cpp_v4/thinker/duplex_v4_cli.cpp) | 新增 `run_content_turn_audio`、`dictate_zero_asr_from_features`、`ConfirmedTurn::user_audio_embeds_f16` 音频记忆精确重放（`max_abs_diff = 0.00000000`）；CLI 新增 `--content-proj`、`begin_turn_audio`、`cer-eval`、`ood-audio`、`golden-audio`、`teacher-gen` |
+
+### 11.2 G0-B 底层数学与训推一致门禁（100% PASS）
+
+在 `mi250-1` 上运行 `duplex_train_content --self-test-only`（全部 5 项全通过）：
+- **G0-B.0 独立 `ContentAudioProjector` 有限差分梯度校验**：6/6 参数分片全部通过（`w1=0.46%`、`b1=0.57%`、`w2=0.037%`、`b2=0.008%`、`aud_bos=0.12%`、`aud_eos=0.091%`）。
+- **G0-B.1 端到端 32 层 RWKV-7 2.9B + `blocks.0.ln0` + `ln_out` + 65k BF16 交叉熵多方向 FD 检验**：6/6 全通（`cos = 0.911–0.986`）。
+- **G0-B.1b 纯冻结 2.9B 40 步 AdamW 过拟合验证**：`loss 3.9360 → 0.0085` PASS。
+- **G0-B.3 `S_sys` 分块预填一致性**：`cos_sim = 0.999994` PASS。
+- **G0-B.2 混排 `[Text ‖ Audio ‖ Text]` BF16 训练 vs FP16 推理（`ModelBackend::forward_embeds(T=8, apply_ln0=true)`）65k Logits 一致性**：**`cos_sim = 0.999996`**、`argmax (63 == 63)` PASS。
+
+### 11.3 两阶段训练配方与全量消融矩阵（MI250，零 PyTorch）
+
+- **Phase B1（听觉语义对齐，`mode=0`）**：全量官方 `AISHELL-1 train`（120,098 条真人普通话，~150h）+ `SmoothConv train`（16,383 条真人自然口语，11.69h），严格留出 `aishell_dev_00000001`（4,326 条）+ `smoothconv_b1_val`（2,179 条）做验证，**官方 `AISHELL-1 test`（7,176 条 / 9.98h）全程严格隔离未见**。
+- **Phase B2（零 ASR 对话 + 思考 + 工具 + 多轮 + 回放，`mode=1 + mode=0`）**：3,111 条由纯净 `v3-merged` 生成标准目标的多轮语音对话（710 条实时 `web_search`、527 条闲聊/情绪/设备边界拒答、318 条工具后总结、321 条跨轮指代与半句打断回滚、1,398 条 SmoothConv 真人语音，合成侧采用 5 说话人 `dylan/vivian/serena/uncle_fu/eric` 多音色）+ **1,200 条（28%）Phase B1 真人听写防遗忘回放**；评测使用**严格未见说话人 `ryan`** 合成的 20 题 OOD 语音集与 3 轮黄金音频回滚集。
+
+| 实验名称 | 阶段 | 2.9B 主干 | 训练数据 | 验证集 CE / PPL ↓ | `AISHELL-1 test` 零 ASR CER ↓ (500 句 / **全量 7,176 句**) | 未见人 `ryan` 20 题语音 OOD | 20 题纯文本 OOD | 3 轮音频回滚 | 单句耗时 |
+| :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `exp_stageb_b1_miss16_w1` | B1 | MiSS-r16 冷启动 | 36.4k | `3.2903 / 26.85` (停滞) | — | — | — | — | — |
+| `exp_stageb_b1_frozen_w1` (Ep 1) | B1 | 100% Frozen | 36.4k | `0.4346 / 1.544` | `12.88%` (200u) | `19/20` (零样本!) | `20/20` | — | ~150 ms |
+| `exp_stageb_b1_frozen_w1` (Ep 2) | B1 | 100% Frozen | 36.4k | `0.2939 / 1.342` | `7.06%` (exact 57.0%) | — | `20/20` | — | 150.2 ms |
+| `exp_stageb_b1_frozen_w2` | B1 | 100% Frozen | 66.4k | `0.2641 / 1.302` | `5.24%` (exact 64.8%) | — | `20/20` | — | 151.0 ms |
+| **`exp_stageb_b1_frozen_w3` 🏆 (B1 最优)** | **B1** | **100% Frozen** | **116.4k** | **`0.2564 / 1.292`** | `4.66%` / **`4.28%`** *(exact **69.2%**, 4,967/7,176)* | — | **`20/20`** | — | **151.2 ms** |
+| `exp_stageb_b1_frozen_full` | B1 | 100% Frozen | 56.5k (高口语比) | `0.2612 / 1.298` | `4.87%` (exact 66.0%) | — | `20/20` | — | 149.1 ms |
+| `exp_stageb_b1_warm_miss16_w2` | B1 | Warm MiSS-r16 | 56.4k | `0.2369 / 1.267` | `4.35%` (exact 68.2%) | — | `10/20` (严重遗忘) | — | 177.1 ms |
+| `exp_stageb_b1_warm_miss16_w3` | B1 | Warm MiSS-r16 | 116.4k | **`0.2289 / 1.257`** | **`3.77%`** *(exact **70.6%**)* | — | `10/20` (洁净 `2/10`) | — | 174.0 ms |
+| `exp_stageb_b2_pilot` (0% 回放) | B2 | 100% Frozen | 3.1k B2 | `0.4690 / 1.598` | `266.68%` (听写遗忘) | `20/20` / `20/20` | `20/20` | PASS (`0.0`) | ~150 ms |
+| `exp_stageb_b2_replay_w1` (28% 回放) | B2 | 100% Frozen | 3.1k B2 + 1.2k B1 | `0.4649 / 1.592` | `7.98%` (exact 52.2%) | `20/20` / `20/20` | `20/20` | PASS (`0.0`) | 151.4 ms |
+| `exp_stageb_b2_miss16_w2` (MiSS 恢复) | B2 | Warm MiSS-r16 | 3.1k B2 + 1.2k B1 | `0.5346 / 1.707` | `5.28%` (exact 62.2%) | `20/20` (实体漂移/串轮) | `20/20` | CHECK | 173.3 ms |
+| **`exp_stageb_b2_champion_w3` 🏆 (最终晋级)** | **B2** | **100% Frozen** | **3.1k B2 + 1.2k B1** | **`0.4579 / 1.581`** | `5.41%` / **`5.09%`** *(exact **65.2%**, 4,681/7,176)* | **`20/20` / `20/20`** | **`20/20` (0% 遗忘)** | **PASS (`0.00000000`)** | **151.4 ms** |
+
+#### 核心科学发现
+1. **100% 冻结 RWKV-7 2.9B + 57 MB 投影器是全双工助手的绝对最优解**：
+   - 冷启动 MiSS-r16 彻底停滞（`val_ppl=26.85`），印证必须先冻结主干对齐模态。
+   - Warm-Start `S_content` MiSS-r16 虽能把纯听写 CER 推至惊人的 **`3.77%`**，但会严重破坏 `v3-merged` 原生对话/工具能力（纯文本 OOD 暴跌至 `10/20`、洁净度 `2/10`）；即便后续 B2 恢复训练，其验证集 CE（`0.5346`）仍显著劣于纯冻结版（`0.4579`），且在未见语音上出现实体幻觉（`崩坏星穹铁道→崩坏星空`、`雷峰塔→龙门塔`）、情绪误判及跨轮自问自答，同时解码慢 `15%`。
+   - **100% 冻结 2.9B 冠军版（`adapter=nullptr`）** 在全量 7,176 句官方 `AISHELL-1 test`（`104,765` 字）上取得 **`4.28%`（B1）/ `5.09%`（B2）** 的极低零 ASR CER，数学意义上 **0.00% 文本/知识遗忘**，且部署仅需额外加载 **1 个 57 MB `.pth` 投影文件**。
+2. **零 ASR RWKV-7 2.9B 实测反超 SenseVoice 自身 CTC ASR**：在完全相同的 50 条真实 `AISHELL-1 test` 原始 16kHz WAV（760 字）上：
+   - 离线批量提取 `V4CB` 分片 vs 在线 `batch=1` 原始 WAV 逐条提取：**逐字 100% 比特一致**（同为 **`CER = 5.39%`，`edits = 41/760`，`exact = 32/50`**，0 训推漂移）；
+   - 同一批 50 条原始 WAV 上传统 SenseVoice-Small Greedy CTC ASR 基线为 **`CER = 6.58%`（`50/760`，`exact = 31/50`）**——RWKV-7 2.9B 直接读取连续声学特征并融合 2.9B 中文语言先验，**反超传统 CTC ASR `1.19` 个百分点（相对错误率降低 `18.1%`）**。
+3. **28% Phase B1 真人听写回放缺一不可**：无回放（`exp_stageb_b2_pilot`）会遗忘听写模式（`266.68%` CER，把听写指令当闲聊回复）；混入 28% 真人回放后，不仅完整保住全量 `5.09%` 听写精度，反而将 B2 对话验证 CE 由 `0.4690` 进一步优化至 **`0.4579`**。
+4. **诚实边界说明**：因 Phase B1 训练语料（AISHELL-1 + SmoothConv）几乎全为纯中文普通话，模型对中英混读专词（如未见人 `ryan` 朗读英文 `"Python"`）偶尔出现近音中文/英文漂移，后续只需在 Phase B1 混入 5–10h 中英混读数据即可根治。
+
+### 11.4 100% 零 ASR 全双工闭环发声完整录音与审计
+
+使用 **V4.2 冠军 `S_ctrl`** + **Stage B 冠军 `S_content`（`exp_stageb_b2_champion_w3`，100% 冻结 2.9B）** 在本地 RTX 5070 Ti + 远端 `mi250-1` 实录 77.08s 五幕全双工闭环对话（全程禁用 CTC ASR）：
+- **Stage B 纯零 ASR 混音录音（77.08s）**：[v4_stage_b_zero_asr_demo_mix.wav](../demos/v4_stage_b_zero_asr_demo_mix.wav)
+- **Stage B 纯零 ASR 分轨录音（左=用户 / 右=三月七）**：[v4_stage_b_zero_asr_demo_stereo.wav](../demos/v4_stage_b_zero_asr_demo_stereo.wav)
+- **Stage B 纯零 ASR 毫秒级全链路轨迹 JSON**：[v4_stage_b_zero_asr_demo_timeline.json](../demos/v4_stage_b_zero_asr_demo_timeline.json)
+
+实测波形与事件审计（全部门禁 PASS）：
+- **零 ASR 硬验证**：`SENSEVOICE_HIP_ASR = 0` 次、`STAGE_B_ZERO_ASR_CONTENT_GEN = 5` 轮，5 轮 `S_confirmed` 音频记忆回滚校验全部精确为 **`parity_diff = 0.00000000`**（历史记录直接存 `<audio:42tok>`、`<audio:30tok>` 等连续音频嵌入）。
+- **流式实时与双轨波形**：210 步在线 `S_ctrl` 实测 **`p50 = 16.60 ms / p95 = 17.07 ms`**；User 峰值 `0.920` / Agent 峰值 `0.629`（零削波）；全 77.08s 仅存在两处有意全双工重叠——场景 2 多词附和「嗯嗯，好的。」（`8.6–9.9s`，触发 `160ms` 柔和 `Soft Volume Ducking 0.35×` 后平滑恢复、零误断）与场景 3 实质抢话（`27.2–27.5s`，`240.0ms` 触发 `P(BI)=0.998` + `20ms` 余弦淡出），**全程零非预期抢话重叠**。
+- **跨轮纯音频语义贯通**：第 1 轮稳住 `850ms` 句中停顿，直接从 42 个音频 token 触发 `web_search` 实查 Open-Meteo 成都小雨 `4.5–7.7°C`；第 2 轮直接记住下雨天并建议改逛宽窄巷子，被抢话打断后精确回滚未播第 2 句；第 3 轮直接听懂改去重庆并推荐洪崖洞/南山森林公园；第 4 轮问「这几个里面哪个最适合傍晚拍照」直接从音频记忆零泄漏指代洪崖洞；第 5 轮倾诉加班疲惫自动切换 `[关切]` 三月七温柔安慰。
+
+### 11.5 本地同步晋级权重（SHA-256 双端一致）与标准复现命令
+
+| 晋级权重 | 本地路径 | 体积 | SHA-256（前 16 位） | 定位 |
+| :--- | :--- | :---: | :---: | :--- |
+| **Stage B 生产助手冠军 🏆** | [models/v4_stage_b_content_frozen/content_proj_best.pth](../models/v4_stage_b_content_frozen/content_proj_best.pth) | 56 MiB | `86ccacb1e10b52a1` | 100% 冻结 2.9B；全量 `AISHELL-1 test` `5.09%` CER、`20/20` 语音与文本 OOD、零误差音频回滚 |
+| **Stage B 纯听写 B1 基座** | [models/v4_stage_b_b1_frozen/content_proj_best.pth](../models/v4_stage_b_b1_frozen/content_proj_best.pth) | 56 MiB | `b7652b4f0b859450` | 100% 冻结 2.9B；全量 `AISHELL-1 test` **`4.28%`** 零 ASR CER（反超 SenseVoice CTC） |
+
+```bash
+# 1. 编译 Stage B 全套纯 C++/HIP 二进制
+cmake -S . -B build_hip -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release
+cmake --build build_hip -j 16 --target duplex_extract_content duplex_train_content duplex_v4_cli
+
+# 2. G0-B 数值梯度 / 训推一致 / S_sys 预填自检
+LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH ./build_hip/duplex_train_content \
+  --model models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth --vocab src/rwkv/rwkv_vocab_v20230424.txt --self-test-only
+
+# 3. 运行全量 7,176 句 AISHELL-1 test 零 ASR CER 评测
+LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH ./build_hip/duplex_v4_cli --mode cer-eval \
+  --model models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth --vocab src/rwkv/rwkv_vocab_v20230424.txt \
+  --sensevoice models/sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors \
+  --content-proj models/v4_stage_b_content_frozen/content_proj_best.pth \
+  --shard aishell_test_00000000.v4cb --max-files 7176
+
+# 4. 启动纯零 ASR 闭环发声全双工测试
+.venv-export/bin/python scripts/run_v4_vocal_demo.py --gpu-id 0 \
+  --ctrl-adapter '$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth' \
+  --ctrl-miss '$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth' \
+  --content-proj '$HOME/rwkv-duplex-v4/runs/exp_stageb_b2_champion_w3/content_proj_best.pth' \
+  --out-prefix v4_stage_b_zero_asr_demo
+```
+
+
 

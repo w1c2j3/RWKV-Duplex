@@ -9,6 +9,7 @@
 
 #include "audio/sensevoice_hip.hpp"
 #include "common/ctrl_shard_format.hpp"
+#include "thinker/content_audio_ops.hpp"
 #include "thinker/ctrl_head_ops.hpp"
 
 namespace v4 {
@@ -20,6 +21,11 @@ struct DualStateConfig {
   std::string sv_tokens_txt;          // optional CTC tokens.txt for Stage A Hybrid
   std::string ctrl_adapter_pth;       // ctrl_adapter_best.pth
   std::string ctrl_miss_pth;          // optional S_ctrl-only MiSS adapter (.pth)
+  // Stage B True Zero-ASR Content Branch (Audio -> RWKV-7 2.9B S_content directly, NO CTC ASR!)
+  std::string content_proj_pth;       // content_proj_best.pth (14.69M FP32 projector)
+  std::string content_miss_pth;       // optional S_content MiSS adapter (.pth)
+  int content_stack_k = 2;            // 2x temporal stacking -> 120ms (8.33 Hz) per audio token
+  int content_hidden_dim = 4096;
   bool use_emo_branch = true;
   bool use_prosody_branch = true;     // V4.2: explicit 8-dim causal prosody (auto zero-safe for v1 .pth)
   std::string cmix_sparse = "no-fc";  // MI250 B=1,T=1 sparse FFN acceleration ("off" or "no-fc")
@@ -68,7 +74,9 @@ struct SpokenSegment {
 
 struct ConfirmedTurn {
   uint64_t turn_id = 0;
+  bool is_audio_turn = false;
   std::string user_text;
+  std::vector<uint16_t> user_audio_embeds_f16;  // Stage B: [N_aud * C] pre-LN0 FP16 audio embeddings
   std::string assistant_emotion = "自然";
   std::string confirmed_assistant_text;
 };
@@ -113,11 +121,33 @@ class DualStateDuplexEngine {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     int generated_tokens = 0;
+    int audio_tokens = 0;
+    bool zero_asr = false;
   };
 
   TurnOutput run_content_turn(const std::string& user_text,
                               int max_tokens = 220,
                               float temperature = 0.55f);
+
+  // Stage B True Zero-ASR: runs S_content directly from raw 16kHz PCM audio embeddings (NO CTC ASR!).
+  TurnOutput run_content_turn_audio(const float* pcm_16k,
+                                    size_t num_samples,
+                                    int max_tokens = 220,
+                                    float temperature = 0.45f);
+
+  // Stage B Zero-ASR from pre-extracted SenseVoice [2 + L_ac, 512] BF16 features (for offline V4CB eval).
+  TurnOutput run_content_turn_sv_features(const uint16_t* frames_bf16,
+                                          int total_frames,
+                                          int max_tokens = 220,
+                                          float temperature = 0.45f);
+
+  // Phase B1 Zero-ASR Dictation Decode (greedy, zero state -> B1 system prompt -> audio embeds -> text).
+  // NEVER calls SenseVoice CTC head! Used for official AISHELL-1 test CER% benchmarking.
+  std::string dictate_zero_asr_from_features(const uint16_t* frames_bf16,
+                                             int total_frames,
+                                             int max_tokens = 96);
+
+  bool has_zero_asr_content() const noexcept;
 
   // Continues an active tool-call turn inside `S_content` after external web_search / web_fetch
   // completes, using the exact DSH `<tool_response>` + voice post-tool reminder protocol.

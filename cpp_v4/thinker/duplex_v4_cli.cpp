@@ -1,9 +1,11 @@
 #include "audio/sensevoice_hip.hpp"
+#include "common/content_shard_format.hpp"
 #include "common/ctrl_shard_format.hpp"
 #include "thinker/ctrl_head_ops.hpp"
 #include "thinker/dual_state_engine.hpp"
 
 #include "rwkv/bf16_training/runtime.hpp"
+#include "rwkv/inference/rwkv_tokenizer.hpp"
 #include "rwkv/io/pth_archive.hpp"
 #include "rwkv/io/pth_tensor.hpp"
 #include "rwkv/runtime/rwkv_adapter.hpp"
@@ -869,6 +871,9 @@ Json::Value turn_output_to_json(const v4::DualStateDuplexEngine::TurnOutput& out
   j["prefill_ms"] = out.prefill_ms;
   j["decode_ms"] = out.decode_ms;
   j["generated_tokens"] = out.generated_tokens;
+  j["audio_tokens"] = out.audio_tokens;
+  j["zero_asr"] = out.zero_asr;
+  j["raw_output"] = out.raw_output;
   Json::Value segs(Json::arrayValue);
   for (const auto& s : out.segments) {
     Json::Value sj(Json::objectValue);
@@ -901,6 +906,7 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
     ready["mode"] = "serve-stdio";
     ready["arbiter_v2"] = cfg.arbiter_v2;
     ready["sv_left_ctx_lfr"] = cfg.sv_left_ctx_lfr;
+    ready["zero_asr_content"] = eng.has_zero_asr_content();
     emit(ready);
   }
 
@@ -967,6 +973,15 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
       Json::Value resp = turn_output_to_json(out);
       resp["ok"] = true;
       emit(resp);
+    } else if (cmd == "begin_turn_audio") {
+      // Stage B True Zero-ASR: raw 16kHz PCM -> SenseVoice continuous features -> ContentAudioProjector -> RWKV-7 2.9B S_content!
+      const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString());
+      const int max_tok = req.get("max_tokens", 220).asInt();
+      const float temp = req.get("temperature", 0.45).asFloat();
+      const auto out = eng.run_content_turn_audio(pcm.data(), pcm.size(), max_tok, temp);
+      Json::Value resp = turn_output_to_json(out);
+      resp["ok"] = true;
+      emit(resp);
     } else if (cmd == "tool_result") {
       const std::string tname = req.get("tool_name", "web_search").asString();
       const bool tok = req.get("ok", true).asBool();
@@ -1012,10 +1027,325 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
   return 0;
 }
 
+// UTF-8 codepoint splitter for exact Chinese CER% calculation (strips whitespace & punctuation)
+std::vector<uint32_t> utf8_clean_chars(const std::string& s) {
+  std::vector<uint32_t> out;
+  size_t i = 0;
+  while (i < s.size()) {
+    uint32_t cp = 0;
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) {
+      cp = c;
+      ++i;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+      cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+      cp = ((c & 0x0F) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+      i += 3;
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+      cp = ((c & 0x07) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+           ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+      i += 4;
+    } else {
+      ++i;
+      continue;
+    }
+    // Skip whitespace & common CJK/ASCII punctuation for standard AISHELL-1 CER scoring
+    if (cp <= 0x20 || cp == 0x3000 || cp == 0x3001 || cp == 0x3002 || cp == 0xFF0C ||
+        cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF1A || cp == 0xFF1B || cp == ',' ||
+        cp == '.' || cp == '!' || cp == '?' || cp == ':' || cp == ';' || cp == '"') {
+      continue;
+    }
+    if (cp >= 'A' && cp <= 'Z') cp = cp - 'A' + 'a';
+    out.push_back(cp);
+  }
+  return out;
+}
+
+int levenshtein_cp(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+  const size_t n = a.size(), m = b.size();
+  std::vector<int> prev(m + 1), cur(m + 1);
+  for (size_t j = 0; j <= m; ++j) prev[j] = static_cast<int>(j);
+  for (size_t i = 1; i <= n; ++i) {
+    cur[0] = static_cast<int>(i);
+    for (size_t j = 1; j <= m; ++j) {
+      const int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+      cur[j] = std::min({prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost});
+    }
+    std::swap(prev, cur);
+  }
+  return prev[m];
+}
+
+// Stage B Phase B1 Official Held-Out CER% Evaluation (100% ZERO CTC ASR!)
+int run_cer_eval(const v4::DualStateConfig& cfg, const std::string& shard_path, int max_utts) {
+  std::printf("\n========== [STAGE B ZERO-ASR CER EVAL: %s] ==========\n", shard_path.c_str());
+  rwkv7_server::TrieTokenizer tok;
+  if (tok.load(cfg.vocab_txt) != rwkv7_server::kTokenizerSuccess) {
+    throw std::runtime_error("cer-eval: cannot load vocab " + cfg.vocab_txt);
+  }
+  v4::DualStateDuplexEngine eng(cfg);
+
+  std::vector<v4::ContentSampleIndex> index;
+  v4::index_content_shard(shard_path, 0, index, cfg.content_stack_k);
+  std::ifstream sf(shard_path, std::ios::binary);
+  const size_t N = (max_utts > 0) ? std::min(index.size(), static_cast<size_t>(max_utts)) : index.size();
+  std::printf("[cer-eval] Evaluating %zu / %zu utterances (100%% ZERO CTC ASR, greedy T=0)...\n",
+              N, index.size());
+
+  uint64_t total_edits = 0, total_ref_chars = 0;
+  size_t exact_matches = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+
+  for (size_t i = 0; i < N; ++i) {
+    const auto rec = v4::read_content_sample_at(sf, index[i].byte_offset);
+    if (rec.turns.empty() || rec.turns[0].audio_frames < 2) continue;
+    const auto& tr = rec.turns[0];
+
+    std::string ref_text;
+    for (int32_t tid : tr.target_tokens) {
+      if (tid == 0 || tid == 261) break;
+      ref_text += tok.decode(tid);
+    }
+    const std::string hyp_text = eng.dictate_zero_asr_from_features(
+        tr.audio_bf16.data(), static_cast<int>(tr.audio_frames), 96);
+
+    const auto r_cp = utf8_clean_chars(ref_text);
+    const auto h_cp = utf8_clean_chars(hyp_text);
+    const int ed = levenshtein_cp(r_cp, h_cp);
+    total_edits += static_cast<uint64_t>(ed);
+    total_ref_chars += static_cast<uint64_t>(r_cp.size());
+    if (ed == 0) ++exact_matches;
+
+    if (i < 12) {
+      std::printf("  [%04zu] ed=%2d/%2zu | REF: %s | HYP: %s\n",
+                  i, ed, r_cp.size(), ref_text.c_str(), hyp_text.c_str());
+    }
+    if ((i + 1) % 500 == 0 || i + 1 == N) {
+      const double cer = 100.0 * double(total_edits) / std::max(1.0, double(total_ref_chars));
+      const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::printf("[cer-eval %zu/%zu] running CER=%.2f%% exact=%.1f%% (%.1f ms/utt)\n",
+                  i + 1, N, cer, 100.0 * double(exact_matches) / double(i + 1),
+                  (el * 1000.0) / double(i + 1));
+      std::fflush(stdout);
+    }
+  }
+  const double cer = 100.0 * double(total_edits) / std::max(1.0, double(total_ref_chars));
+  std::printf("========== [STAGE B ZERO-ASR CER RESULT: %.2f%% (edits=%llu / chars=%llu, exact=%zu/%zu)] ==========\n\n",
+              cer, static_cast<unsigned long long>(total_edits),
+              static_cast<unsigned long long>(total_ref_chars), exact_matches, N);
+  return 0;
+}
+
+// Stage B 20-Prompt OOD Spoken Audio Test (100% ZERO CTC ASR!)
+int run_ood_audio(const v4::DualStateConfig& cfg, const std::string& manifest_jsonl) {
+  std::printf("\n========== [STAGE B ZERO-ASR OOD SPOKEN AUDIO TEST] ==========\n");
+  v4::DualStateDuplexEngine eng(cfg);
+  std::ifstream mf(manifest_jsonl);
+  if (!mf) throw std::runtime_error("ood-audio: cannot open " + manifest_jsonl);
+  Json::CharReaderBuilder rb;
+
+  int total = 0, route_ok = 0, clean_ok = 0;
+  std::string line;
+  while (std::getline(mf, line)) {
+    if (line.empty()) continue;
+    Json::Value item;
+    std::string errs;
+    std::istringstream iss(line);
+    if (!Json::parseFromStream(rb, iss, &item, &errs) || !item.isObject()) continue;
+    const std::string wav_p = item.get("wav", "").asString();
+    const bool expect_tool = item.get("expect_tool", false).asBool();
+    const std::string label = item.get("label", wav_p).asString();
+
+    eng.reset_session();
+    const auto wav = load_wav_pcm(wav_p);
+    const auto pcm = resample_to_16k(wav.ch_pcm[0], wav.sample_rate);
+    const auto out = eng.run_content_turn_audio(pcm.data(), pcm.size(), 200, 0.25f);
+
+    ++total;
+    const bool r_ok = (out.is_tool_call == expect_tool) &&
+                      (!expect_tool || out.tool_name == "web_search");
+    const bool has_leak = (out.spoken_text.find("<think") != std::string::npos) ||
+                          (out.spoken_text.find("<tool_call") != std::string::npos);
+    const bool c_ok = !has_leak && (out.is_tool_call || !out.spoken_text.empty());
+    if (r_ok) ++route_ok;
+    if (c_ok) ++clean_ok;
+    std::printf("  [%02d] %-14s exp_tool=%d got_tool=%d (%s) aud_tok=%d pre=%.0fms dec=%.0fms | %s\n",
+                total, label.c_str(), expect_tool ? 1 : 0, out.is_tool_call ? 1 : 0,
+                r_ok ? "OK" : "MISS", out.audio_tokens, out.prefill_ms, out.decode_ms,
+                out.is_tool_call ? (out.tool_name + " " + out.tool_args_json).c_str()
+                                 : ("[" + out.emotion_tag + "] " + out.spoken_text).c_str());
+    std::fflush(stdout);
+  }
+  std::printf("========== [STAGE B ZERO-ASR OOD RESULT: route=%d/%d clean=%d/%d] ==========\n\n",
+              route_ok, total, clean_ok, total);
+  return (route_ok == total && clean_ok == total) ? 0 : 1;
+}
+
+// Stage B Zero-ASR Multi-Turn Audio-Embedding Rollback Golden Test
+int run_golden_audio(const v4::DualStateConfig& cfg, const std::string& manifest_jsonl) {
+  std::printf("\n========== [STAGE B ZERO-ASR GOLDEN AUDIO E2E TEST] ==========\n");
+  v4::DualStateDuplexEngine eng(cfg);
+  std::ifstream mf(manifest_jsonl);
+  if (!mf) throw std::runtime_error("golden-audio: cannot open " + manifest_jsonl);
+  Json::CharReaderBuilder rb;
+  std::vector<std::string> wavs;
+  std::string line;
+  while (std::getline(mf, line)) {
+    if (line.empty()) continue;
+    Json::Value item;
+    std::string errs;
+    std::istringstream iss(line);
+    if (Json::parseFromStream(rb, iss, &item, &errs) && item.isObject()) {
+      wavs.push_back(item.get("wav", "").asString());
+    }
+  }
+  if (wavs.size() < 3) throw std::runtime_error("golden-audio needs >= 3 WAV paths in JSONL");
+
+  auto run_wav = [&](const std::string& wp, int max_tok, float temp) {
+    const auto w = load_wav_pcm(wp);
+    const auto pcm = resample_to_16k(w.ch_pcm[0], w.sample_rate);
+    return eng.run_content_turn_audio(pcm.data(), pcm.size(), max_tok, temp);
+  };
+
+  auto t1 = run_wav(wavs[0], 160, 0.2f);
+  std::printf("[Turn 1 Audio] aud_tok=%d pre=%.1fms dec=%.1fms is_tool=%d tool=%s args=%s\n",
+              t1.audio_tokens, t1.prefill_ms, t1.decode_ms,
+              t1.is_tool_call ? 1 : 0, t1.tool_name.c_str(), t1.tool_args_json.c_str());
+  eng.finalize_or_abort_turn(/*aborted=*/true);
+  const float p1 = eng.verify_confirmed_state_parity();
+  std::printf("  [Parity after Turn 1 abort] max_abs_diff=%.8f (confirmed=%zu)\n",
+              p1, eng.confirmed_history().size());
+
+  auto t2 = run_wav(wavs[1], 200, 0.4f);
+  if (t2.is_tool_call) {
+    std::printf("[Turn 2 Audio -> Tool] aud_tok=%d pre=%.1fms dec=%.1fms tool=%s args=%s\n",
+                t2.audio_tokens, t2.prefill_ms, t2.decode_ms,
+                t2.tool_name.c_str(), t2.tool_args_json.c_str());
+    t2 = eng.continue_after_tool(
+        t2.tool_name, true,
+        "重庆夜晚热门去处：洪崖洞民俗风貌区吊脚楼夜景灯光璀璨、南山一棵树观景台俯瞰渝中半岛、解放碑八一好吃街酸辣粉与老火锅、两江夜游游船。",
+        200, 0.4f);
+  }
+  std::printf("[Turn 2 Audio] aud_tok=%d pre=%.1fms dec=%.1fms emo=[%s] segs=%zu\n",
+              t2.audio_tokens, t2.prefill_ms, t2.decode_ms, t2.emotion_tag.c_str(), t2.segments.size());
+  for (const auto& s : t2.segments) std::printf("  seg[%d]: %s\n", s.seg_idx, s.text.c_str());
+  const bool ooo = eng.confirm_played(t2.turn_id, 2);
+  const bool ack0 = eng.confirm_played(t2.turn_id, 0);
+  eng.finalize_or_abort_turn(/*aborted=*/true);
+  const float p2 = eng.verify_confirmed_state_parity();
+  std::printf("  [Parity after Turn 2 partial audio-memory commit] max_abs_diff=%.8f ooo=%d ack0=%d\n",
+              p2, ooo ? 1 : 0, ack0 ? 1 : 0);
+
+  auto t3 = run_wav(wavs[2], 180, 0.4f);
+  std::printf("[Turn 3 Audio] aud_tok=%d pre=%.1fms dec=%.1fms is_tool=%d emo=[%s]\n  spoken: %s\n",
+              t3.audio_tokens, t3.prefill_ms, t3.decode_ms,
+              t3.is_tool_call ? 1 : 0, t3.emotion_tag.c_str(), t3.spoken_text.c_str());
+  for (const auto& s : t3.segments) eng.confirm_played(t3.turn_id, s.seg_idx);
+  eng.finalize_or_abort_turn(/*aborted=*/false);
+  const float p3 = eng.verify_confirmed_state_parity();
+  std::printf("  [Parity after Turn 3 full audio-memory commit] max_abs_diff=%.8f (confirmed=%zu)\n",
+              p3, eng.confirmed_history().size());
+
+  const bool pass = (p1 == 0.0f && p2 == 0.0f && p3 == 0.0f) && (!ooo && ack0) &&
+                    !t3.spoken_text.empty();
+  std::printf("========== [STAGE B GOLDEN AUDIO RESULT: %s] ==========\n\n", pass ? "PASS" : "CHECK");
+  return pass ? 0 : 1;
+}
+
+// Fast native C++/HIP teacher generator using pristine v3-merged for Phase B2 gold targets!
+int run_teacher_gen(const v4::DualStateConfig& cfg,
+                    const std::string& in_jsonl,
+                    const std::string& out_jsonl) {
+  v4::DualStateDuplexEngine eng(cfg);
+  std::ifstream inf(in_jsonl);
+  if (!inf) throw std::runtime_error("teacher-gen: cannot open " + in_jsonl);
+  std::ofstream outf(out_jsonl, std::ios::trunc);
+  if (!outf) throw std::runtime_error("teacher-gen: cannot create " + out_jsonl);
+
+  Json::CharReaderBuilder rb;
+  Json::StreamWriterBuilder wb;
+  wb["indentation"] = "";
+
+  size_t done = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::string line;
+  while (std::getline(inf, line)) {
+    if (line.empty()) continue;
+    Json::Value req;
+    std::string errs;
+    std::istringstream iss(line);
+    if (!Json::parseFromStream(rb, iss, &req, &errs) || !req.isObject()) continue;
+
+    eng.reset_session();
+    Json::Value out_rec = req;
+    Json::Value gen_turns(Json::arrayValue);
+
+    const auto& turns = req["turns"];
+    for (Json::ArrayIndex ti = 0; ti < turns.size(); ++ti) {
+      const auto& t = turns[ti];
+      const std::string kind = t.get("kind", "user").asString();
+      const float temp = t.get("temperature", 0.30).asFloat();
+      const int max_tok = t.get("max_tokens", 200).asInt();
+
+      v4::DualStateDuplexEngine::TurnOutput tout;
+      if (kind == "tool_response") {
+        tout = eng.continue_after_tool(
+            t.get("tool_name", "web_search").asString(),
+            t.get("ok", true).asBool(),
+            t.get("result", "").asString(),
+            max_tok, temp);
+      } else {
+        tout = eng.run_content_turn(t.get("text", "").asString(), max_tok, temp);
+      }
+
+      Json::Value gt = t;
+      gt["raw_output"] = tout.raw_output;
+      gt["think_text"] = tout.think_text;
+      gt["emotion_tag"] = tout.emotion_tag;
+      gt["spoken_text"] = tout.spoken_text;
+      gt["is_tool_call"] = tout.is_tool_call;
+      gt["tool_name"] = tout.tool_name;
+      gt["tool_args_json"] = tout.tool_args_json;
+      Json::Value segs(Json::arrayValue);
+      for (const auto& s : tout.segments) segs.append(s.text);
+      gt["segments"] = segs;
+      gen_turns.append(gt);
+
+      // Commit history if more user turns follow!
+      const bool next_is_tool = (ti + 1 < turns.size()) &&
+                                (turns[ti + 1].get("kind", "user").asString() == "tool_response");
+      if (!next_is_tool) {
+        const int ack_limit = t.get("partial_ack_segs", -1).asInt();
+        const int n_seg = static_cast<int>(tout.segments.size());
+        const int to_ack = (ack_limit >= 0) ? std::min(ack_limit, n_seg) : n_seg;
+        for (int s = 0; s < to_ack; ++s) eng.confirm_played(tout.turn_id, s);
+        eng.finalize_or_abort_turn(/*aborted=*/(ack_limit >= 0));
+      }
+    }
+    out_rec["turns"] = gen_turns;
+    const std::string out_line = Json::writeString(wb, out_rec);
+    outf.write(out_line.data(), static_cast<std::streamsize>(out_line.size()));
+    outf.put('\n');
+    ++done;
+    if (done % 100 == 0) {
+      const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::printf("[teacher-gen] %zu dialogues generated (%.1f/s)\n", done, done / std::max(el, 1e-3));
+      std::fflush(stdout);
+    }
+  }
+  const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("[teacher-gen] COMPLETE: %zu dialogues in %.1fs\n", done, el);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   std::string mode = "golden";
   v4::DualStateConfig cfg;
-  std::string wav_path, json_path, shard_path, data_dir;
+  std::string wav_path, json_path, shard_path, data_dir, out_path;
   double start_sec = 0.0, end_sec = 10.0;
   int channel = 0, max_files = 12;
 
@@ -1032,6 +1362,11 @@ int main(int argc, char** argv) {
     else if (a == "--sv-tokens") cfg.sv_tokens_txt = need("--sv-tokens");
     else if (a == "--ctrl-adapter") cfg.ctrl_adapter_pth = need("--ctrl-adapter");
     else if (a == "--ctrl-miss") cfg.ctrl_miss_pth = need("--ctrl-miss");
+    else if (a == "--content-proj") cfg.content_proj_pth = need("--content-proj");
+    else if (a == "--content-miss") cfg.content_miss_pth = need("--content-miss");
+    else if (a == "--content-stack-k") cfg.content_stack_k = std::stoi(need("--content-stack-k"));
+    else if (a == "--content-hidden-dim") cfg.content_hidden_dim = std::stoi(need("--content-hidden-dim"));
+    else if (a == "--out") out_path = need("--out");
     else if (a == "--hop-lfr") cfg.hop_lfr = std::stoi(need("--hop-lfr"));
     else if (a == "--lookahead-lfr") cfg.lookahead_lfr = std::stoi(need("--lookahead-lfr"));
     else if (a == "--no-emo-branch") cfg.use_emo_branch = false;
@@ -1077,6 +1412,14 @@ int main(int argc, char** argv) {
       return run_wav_eval(cfg, wav_path, json_path);
     } else if (mode == "serve-stdio") {
       return run_serve_stdio(cfg);
+    } else if (mode == "cer-eval") {
+      return run_cer_eval(cfg, shard_path, max_files);
+    } else if (mode == "ood-audio") {
+      return run_ood_audio(cfg, json_path);
+    } else if (mode == "golden-audio") {
+      return run_golden_audio(cfg, json_path);
+    } else if (mode == "teacher-gen") {
+      return run_teacher_gen(cfg, json_path, out_path);
     }
     std::fprintf(stderr, "Unknown mode: %s\n", mode.c_str());
     return 1;

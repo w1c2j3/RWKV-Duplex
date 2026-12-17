@@ -110,6 +110,9 @@ class Mi250V4Client:
         sv_left_ctx: int = 24,
         ctrl_adapter: str = "~/rwkv-duplex-v4/runs/exp_v42_la0_miss8/ctrl_adapter_best.pth",
         ctrl_miss: str = "~/rwkv-duplex-v4/runs/exp_v42_la0_miss8/ctrl_miss_best.pth",
+        content_proj: str = "",
+        content_miss: str = "",
+        cli_bin: str = "~/rwkv-duplex-v4/repo/build_hip/duplex_v4_cli",
         lookahead_lfr: int = 0,
         cmix_sparse: str = "no-fc",
     ) -> None:
@@ -122,17 +125,19 @@ class Mi250V4Client:
             else f"--bc-mult 4.0 --tc-thresh 0.50 --cmix-sparse {cmix_sparse}"
         )
         miss_flag = f"--ctrl-miss {ctrl_miss} " if ctrl_miss else ""
+        cproj_flag = f"--content-proj {content_proj} " if content_proj else ""
+        cmiss_flag = f"--content-miss {content_miss} " if content_miss else ""
         remote_cmd = (
             f'LD_LIBRARY_PATH="/opt/rocm/lib:${{LD_LIBRARY_PATH:-}}" '
             f"HIP_VISIBLE_DEVICES={gpu_id} HSA_XNACK=0 RWKV_HIP_ADAPTER_OPT=1 "
-            "~/rwkv-duplex-v4/build/duplex_v4_cli "
+            f"{cli_bin} "
             "--mode serve-stdio "
             "--model ~/rwkv-duplex-v4/models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth "
-            "--vocab ~/rwkv-duplex-v4/repo/rwkv-lightning-v1.8.20/assets/rwkv_vocab_v20230424.txt "
+            "--vocab ~/rwkv-duplex-v4/repo/src/rwkv/rwkv_vocab_v20230424.txt "
             "--sensevoice ~/rwkv-duplex-v4/models/sensevoice_encoder_512.safetensors "
             "--sv-tokens ~/rwkv-duplex-v4/models/sensevoice_tokens.txt "
             f"--ctrl-adapter {ctrl_adapter} "
-            f"{miss_flag}"
+            f"{miss_flag}{cproj_flag}{cmiss_flag}"
             f"{v2_flags}"
         )
         print(
@@ -368,11 +373,15 @@ def main() -> int:
     ap.add_argument("--gpu-id", type=int, default=0)
     ap.add_argument("--ctrl-adapter", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth")
     ap.add_argument("--ctrl-miss", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth")
+    ap.add_argument("--content-proj", default="")
+    ap.add_argument("--content-miss", default="")
+    ap.add_argument("--cli-bin", default="~/rwkv-duplex-v4/repo/build_hip/duplex_v4_cli")
     ap.add_argument("--lookahead-lfr", type=int, default=0)
     ap.add_argument("--sv-left-ctx", type=int, default=24)
     ap.add_argument("--cmix-sparse", default="no-fc")
     ap.add_argument("--out-prefix", default="v42_live_duplex_demo")
     args = ap.parse_args()
+    zero_asr_mode = bool(args.content_proj)
 
     # 1. Generate natural male User clips first (on RTX 5070 Ti)
     user_clips = synthesize_user_clips()
@@ -390,6 +399,9 @@ def main() -> int:
         sv_left_ctx=args.sv_left_ctx,
         ctrl_adapter=args.ctrl_adapter,
         ctrl_miss=args.ctrl_miss,
+        content_proj=args.content_proj,
+        content_miss=args.content_miss,
+        cli_bin=args.cli_bin,
         lookahead_lfr=args.lookahead_lfr,
         cmix_sparse=args.cmix_sparse,
     )
@@ -508,27 +520,52 @@ def main() -> int:
         return None, t_cur - t0, (np.concatenate(streamed) if streamed else np.zeros(0, dtype=np.float32))
 
     def run_asr_and_content_turn(user_pcm_16k: np.ndarray) -> Tuple[Dict[str, Any], float]:
-        """Runs C++/HIP SenseVoice CTC ASR + S_content generation + optional LIVE web_search tool on mi250-1."""
+        """Runs Stage B True Zero-ASR (`begin_turn_audio`, NO CTC ASR!) or Stage A Hybrid ASR + S_content."""
         nonlocal t_cur
-        asr = eng.call({"cmd": "asr", "pcm_i16_b64": pcm_f32_to_i16_b64(user_pcm_16k)})
-        heard = asr.get("text", "").strip()
-        log_event("SENSEVOICE_HIP_ASR", text=heard, emotion=asr.get("emotion"), asr_ms=round(asr.get("ms", 0.0), 1))
+        if zero_asr_mode:
+            heard = ""
+            turn = eng.call({
+                "cmd": "begin_turn_audio",
+                "pcm_i16_b64": pcm_f32_to_i16_b64(user_pcm_16k),
+                "max_tokens": 220,
+                "temperature": 0.40,
+            })
+            lat_sec = turn.get("prefill_ms", 0.0) / 1000.0
+            log_event(
+                "STAGE_B_ZERO_ASR_CONTENT_GEN",
+                turn_id=turn["turn_id"],
+                zero_asr=True,
+                audio_tokens=turn.get("audio_tokens", 0),
+                is_tool_call=turn["is_tool_call"],
+                think=turn["think_text"],
+                tool_name=turn.get("tool_name", ""),
+                tool_args=turn.get("tool_args_json", ""),
+                emotion=turn.get("emotion_tag", ""),
+                spoken=turn.get("spoken_text", ""),
+                prefill_ms=round(turn["prefill_ms"], 1),
+                decode_ms=round(turn["decode_ms"], 1),
+                tokens=turn["generated_tokens"],
+            )
+        else:
+            asr = eng.call({"cmd": "asr", "pcm_i16_b64": pcm_f32_to_i16_b64(user_pcm_16k)})
+            heard = asr.get("text", "").strip()
+            log_event("SENSEVOICE_HIP_ASR", text=heard, emotion=asr.get("emotion"), asr_ms=round(asr.get("ms", 0.0), 1))
 
-        turn = eng.call({"cmd": "begin_turn", "user_text": heard, "max_tokens": 220, "temperature": 0.40})
-        lat_sec = (asr.get("ms", 0.0) + turn.get("prefill_ms", 0.0)) / 1000.0
-        log_event(
-            "S_CONTENT_GEN",
-            turn_id=turn["turn_id"],
-            is_tool_call=turn["is_tool_call"],
-            think=turn["think_text"],
-            tool_name=turn.get("tool_name", ""),
-            tool_args=turn.get("tool_args_json", ""),
-            emotion=turn.get("emotion_tag", ""),
-            spoken=turn.get("spoken_text", ""),
-            prefill_ms=round(turn["prefill_ms"], 1),
-            decode_ms=round(turn["decode_ms"], 1),
-            tokens=turn["generated_tokens"],
-        )
+            turn = eng.call({"cmd": "begin_turn", "user_text": heard, "max_tokens": 220, "temperature": 0.40})
+            lat_sec = (asr.get("ms", 0.0) + turn.get("prefill_ms", 0.0)) / 1000.0
+            log_event(
+                "S_CONTENT_GEN",
+                turn_id=turn["turn_id"],
+                is_tool_call=turn["is_tool_call"],
+                think=turn["think_text"],
+                tool_name=turn.get("tool_name", ""),
+                tool_args=turn.get("tool_args_json", ""),
+                emotion=turn.get("emotion_tag", ""),
+                spoken=turn.get("spoken_text", ""),
+                prefill_ms=round(turn["prefill_ms"], 1),
+                decode_ms=round(turn["decode_ms"], 1),
+                tokens=turn["generated_tokens"],
+            )
 
         if turn["is_tool_call"]:
             t_tool0 = time.perf_counter()
@@ -897,6 +934,9 @@ def main() -> int:
             {
                 "total_duration_sec": round(total_dur, 2),
                 "sample_rate": SR_AUDIO,
+                "zero_asr_mode": zero_asr_mode,
+                "content_proj": args.content_proj,
+                "content_miss": args.content_miss,
                 "ctrl_adapter": args.ctrl_adapter,
                 "ctrl_miss": args.ctrl_miss,
                 "lookahead_lfr": args.lookahead_lfr,

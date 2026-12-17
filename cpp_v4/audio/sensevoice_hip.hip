@@ -1255,4 +1255,132 @@ std::vector<int32_t> SenseVoiceHipEncoder::decode_full_lfr_ctc_ids(
   return collapsed;
 }
 
+SenseVoiceFullOutput SenseVoiceHipEncoder::encode_full_lfr_features(
+    const std::vector<std::array<float, kSvLfrDim>>& lfr_frames,
+    cudaStream_t stream) {
+  SenseVoiceFullOutput out{};
+  if (lfr_frames.empty()) return out;
+
+  const int n_ac = std::min(static_cast<int>(lfr_frames.size()), kSvMaxSeqLen - kSvPrefixTokens);
+  const int L = kSvPrefixTokens + n_ac;
+  std::vector<bf16> h_in(static_cast<size_t>(L) * kSvLfrDim);
+  for (int pos = 0; pos < L; ++pos) {
+    const float* src_row = (pos < kSvPrefixTokens)
+                               ? (impl_->query_prefix.data() + static_cast<size_t>(pos) * kSvLfrDim)
+                               : lfr_frames[pos - kSvPrefixTokens].data();
+    const float* pe_row = impl_->sinusoidal_pe.data() +
+                          static_cast<size_t>(std::min(pos, impl_->max_pe_len - 1)) * kSvLfrDim;
+    bf16* dst_row = h_in.data() + static_cast<size_t>(pos) * kSvLfrDim;
+    for (int c = 0; c < kSvLfrDim; ++c) {
+      dst_row[c] = to_bf16(src_row[c] * impl_->xscale + pe_row[c]);
+    }
+  }
+
+  // Pure encoder pass: NEVER touches CTC head!
+  impl_->encode_batch_gpu(stream, 1, L, h_in, nullptr);
+
+  std::vector<bf16> h_out(static_cast<size_t>(L) * kSvHiddenDim);
+  gpu_check(cudaMemcpyAsync(h_out.data(), impl_->d_x.p, h_out.size() * sizeof(bf16),
+                            cudaMemcpyDeviceToHost, stream),
+            "sv full feat copy");
+  gpu_check(cudaStreamSynchronize(stream), "sv full feat sync");
+
+  out.num_acoustic = n_ac;
+  out.frames_bf16.resize(static_cast<size_t>(2 + n_ac) * kSvHiddenDim);
+  // Row 0 = x[1] (emotion), Row 1 = x[2] (event)
+  for (int p = 0; p < 2; ++p) {
+    const bf16* src = h_out.data() + static_cast<size_t>(1 + p) * kSvHiddenDim;
+    uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(p) * kSvHiddenDim;
+    for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+  }
+  // Rows 2..2+n_ac-1 = x[4..4+n_ac-1]
+  for (int t = 0; t < n_ac; ++t) {
+    const bf16* src = h_out.data() + static_cast<size_t>(kSvPrefixTokens + t) * kSvHiddenDim;
+    uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(2 + t) * kSvHiddenDim;
+    for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+  }
+  return out;
+}
+
+std::vector<SenseVoiceFullOutput> SenseVoiceHipEncoder::encode_batch_lfr_features(
+    const std::vector<std::vector<std::array<float, kSvLfrDim>>>& batch_lfrs,
+    cudaStream_t stream) {
+  std::vector<SenseVoiceFullOutput> results(batch_lfrs.size());
+  if (batch_lfrs.empty()) return results;
+
+  // Gather non-empty indices so empty utterances never hit GPU
+  std::vector<size_t> active;
+  active.reserve(batch_lfrs.size());
+  for (size_t i = 0; i < batch_lfrs.size(); ++i) {
+    if (!batch_lfrs[i].empty()) active.push_back(i);
+  }
+  const int B_max = std::max(1, impl_->max_batch);
+
+  for (size_t a0 = 0; a0 < active.size(); a0 += static_cast<size_t>(B_max)) {
+    const int B = static_cast<int>(std::min(static_cast<size_t>(B_max), active.size() - a0));
+    int max_L = 0;
+    bool all_same_L = true;
+    for (int bi = 0; bi < B; ++bi) {
+      const auto& lf = batch_lfrs[active[a0 + bi]];
+      const int n_ac = std::min(static_cast<int>(lf.size()), kSvMaxSeqLen - kSvPrefixTokens);
+      const int L_i = kSvPrefixTokens + n_ac;
+      if (bi == 0) {
+        max_L = L_i;
+      } else {
+        if (L_i != max_L) all_same_L = false;
+        if (L_i > max_L) max_L = L_i;
+      }
+    }
+
+    std::vector<bf16> h_in(static_cast<size_t>(B) * max_L * kSvLfrDim, to_bf16(0.0f));
+    std::vector<uint8_t> h_valid(static_cast<size_t>(B) * max_L, 0);
+    for (int bi = 0; bi < B; ++bi) {
+      const auto& lf = batch_lfrs[active[a0 + bi]];
+      const int n_ac = std::min(static_cast<int>(lf.size()), kSvMaxSeqLen - kSvPrefixTokens);
+      const int L_i = kSvPrefixTokens + n_ac;
+      const size_t b_off = static_cast<size_t>(bi) * max_L;
+      for (int pos = 0; pos < L_i; ++pos) {
+        h_valid[b_off + pos] = 1;
+        const float* src_row = (pos < kSvPrefixTokens)
+                                   ? (impl_->query_prefix.data() + static_cast<size_t>(pos) * kSvLfrDim)
+                                   : lf[pos - kSvPrefixTokens].data();
+        const float* pe_row = impl_->sinusoidal_pe.data() +
+                              static_cast<size_t>(std::min(pos, impl_->max_pe_len - 1)) * kSvLfrDim;
+        bf16* dst_row = h_in.data() + (b_off + pos) * kSvLfrDim;
+        for (int c = 0; c < kSvLfrDim; ++c) {
+          dst_row[c] = to_bf16(src_row[c] * impl_->xscale + pe_row[c]);
+        }
+      }
+    }
+
+    impl_->encode_batch_gpu(stream, B, max_L, h_in, all_same_L ? nullptr : &h_valid);
+
+    std::vector<bf16> h_out(static_cast<size_t>(B) * max_L * kSvHiddenDim);
+    gpu_check(cudaMemcpyAsync(h_out.data(), impl_->d_x.p, h_out.size() * sizeof(bf16),
+                              cudaMemcpyDeviceToHost, stream),
+              "sv batch full feat copy");
+    gpu_check(cudaStreamSynchronize(stream), "sv batch full feat sync");
+
+    for (int bi = 0; bi < B; ++bi) {
+      const size_t idx = active[a0 + bi];
+      const int n_ac = std::min(static_cast<int>(batch_lfrs[idx].size()), kSvMaxSeqLen - kSvPrefixTokens);
+      const size_t b_off = static_cast<size_t>(bi) * max_L;
+      auto& out = results[idx];
+      out.num_acoustic = n_ac;
+      out.frames_bf16.resize(static_cast<size_t>(2 + n_ac) * kSvHiddenDim);
+      for (int p = 0; p < 2; ++p) {
+        const bf16* src = h_out.data() + (b_off + 1 + p) * kSvHiddenDim;
+        uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(p) * kSvHiddenDim;
+        for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+      }
+      for (int t = 0; t < n_ac; ++t) {
+        const bf16* src = h_out.data() + (b_off + kSvPrefixTokens + t) * kSvHiddenDim;
+        uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(2 + t) * kSvHiddenDim;
+        for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+      }
+    }
+  }
+  return results;
+}
+
 }  // namespace v4

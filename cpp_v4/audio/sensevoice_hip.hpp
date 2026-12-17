@@ -20,6 +20,16 @@ struct SenseVoiceWindowOutput {
   std::array<uint16_t, kSvHiddenDim * 2> prefix_bf16;   // x[1] emotion + x[2] event
 };
 
+// Stage B Zero-ASR full-utterance continuous SenseVoice features (NO CTC head invoked!).
+// Row layout in `frames_bf16` ([2 + num_acoustic, 512]):
+//   row 0               : x[1] emotion prefix (512-dim BF16)
+//   row 1               : x[2] acoustic event prefix (512-dim BF16)
+//   rows 2..num_acoustic+1 : x[4..4+num_acoustic-1] 60ms LFR acoustic hidden states (512-dim BF16)
+struct SenseVoiceFullOutput {
+  int num_acoustic = 0;
+  std::vector<uint16_t> frames_bf16;
+};
+
 /**
  * Pure C++/HIP/CUDA BF16 SenseVoice-Small (70-layer SAN-M Conformer) Encoder.
  *
@@ -85,6 +95,16 @@ class SenseVoiceHipEncoder {
   std::vector<int32_t> decode_full_lfr_ctc_ids(
       const std::vector<std::array<float, kSvLfrDim>>& lfr_frames,
       int* out_emotion_id = nullptr,
+      cudaStream_t stream = nullptr);
+
+  // Stage B True Zero-ASR: Full-utterance continuous acoustic + emotion/event features (NO CTC head!).
+  // Single utterance (online inference) and batched (offline shard extraction) produce bit-identical math.
+  SenseVoiceFullOutput encode_full_lfr_features(
+      const std::vector<std::array<float, kSvLfrDim>>& lfr_frames,
+      cudaStream_t stream = nullptr);
+
+  std::vector<SenseVoiceFullOutput> encode_batch_lfr_features(
+      const std::vector<std::vector<std::array<float, kSvLfrDim>>>& batch_lfrs,
       cudaStream_t stream = nullptr);
 
   bool has_ctc_head() const noexcept;
