@@ -385,27 +385,18 @@ class ExpressiveQwen3TTS(_Playback):
 
 
 MARCH7TH_REF_DIR = ROOT / "models/datasets/cn_ref_candidates/march7th"
+# Unified single studio-dry Archive anchor (m7_09_442.wav, 3.80s, tightest F0 variance, zero sigh/long pause).
+# Sharing one clean timbre anchor across all emotions eliminates cross-turn voice-bank timbre shifts.
+_MARCH7TH_ANCHOR = (
+    MARCH7TH_REF_DIR / "m7_09_442.wav",
+    "我整理完今天的照片就休息啦，你也别熬夜打游戏哦！",
+)
 MARCH7TH_VOICE_BANK: Dict[str, Tuple[Path, str]] = {
-    "neutral": (
-        MARCH7TH_REF_DIR / "m7_08_370.wav",
-        "下层区的人好像都很匆忙，这里生活节奏太快啦。跟这里比起来，熙熙攘攘的上层区都显得舒适了不少。",
-    ),
-    "warm": (
-        MARCH7TH_REF_DIR / "m7_09_442.wav",
-        "我整理完今天的照片就休息啦，你也别熬夜打游戏哦！",
-    ),
-    "happy": (
-        MARCH7TH_REF_DIR / "m7_09_442.wav",
-        "我整理完今天的照片就休息啦，你也别熬夜打游戏哦！",
-    ),
-    "curious": (
-        MARCH7TH_REF_DIR / "m7_13_606.wav",
-        "要是能得到她的帮助，寻找星核也会方便不少吧。",
-    ),
-    "serious": (
-        MARCH7TH_REF_DIR / "m7_13_606.wav",
-        "要是能得到她的帮助，寻找星核也会方便不少吧。",
-    ),
+    "neutral": _MARCH7TH_ANCHOR,
+    "warm": _MARCH7TH_ANCHOR,
+    "happy": _MARCH7TH_ANCHOR,
+    "curious": _MARCH7TH_ANCHOR,
+    "serious": _MARCH7TH_ANCHOR,
 }
 
 
@@ -437,6 +428,11 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
         self._backend_kind = "faster_qwen3_tts"
         self.chunk_size = 8
         self._voice_prompts: Dict[str, Any] = {}
+        self._anchor_spk_emb: Optional[torch.Tensor] = None
+        self._chain_epoch: int = -1
+        self._chain_prev_wav: Optional[np.ndarray] = None
+        self._chain_prev_text: str = ""
+        self._chain_last_ts: float = 0.0
         self.last_synth_metrics: Dict[str, float] = {}
 
         default_wav, default_txt = self.voice_bank["neutral"]
@@ -455,15 +451,26 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
                     attn_implementation="sdpa",
                     max_seq_len=max_seq_len,
                 )
+                # Lock low-variance acoustic codebook sampling (RVQ 1..15) BEFORE CUDA Graph capture
+                # so timbre, brightness, and formants remain rock-solid across sentences!
+                pg = getattr(self._model, "predictor_graph", None)
+                if pg is not None:
+                    pg.temperature = 0.45
+                    pg.top_k = 20
+                    pg.top_p = 0.85
+                _anc_samples, _anc_sr = _load_wav_resampled(Path(default_wav), OUT_SR)
+                self._anchor_spk_emb = self._model.model.model.extract_speaker_embedding(
+                    np.asarray(_anc_samples, dtype=np.float32), _anc_sr
+                )
                 _w, _sr = self._model.generate_voice_clone(
                     text="嗨，我是三月七。",
                     language=self.language,
                     ref_audio=str(default_wav),
                     ref_text=default_txt,
                     max_new_tokens=40,
-                    temperature=0.65,
-                    top_k=40,
-                    top_p=0.88,
+                    temperature=0.45,
+                    top_k=20,
+                    top_p=0.85,
                     repetition_penalty=1.05,
                 )
                 if torch.cuda.is_available():
@@ -500,6 +507,8 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
                             x_vector_only_mode=False,
                         )
                     self._voice_prompts[emo_key] = seen_refs[rk]
+                if "neutral" in self._voice_prompts and self._voice_prompts["neutral"]:
+                    self._anchor_spk_emb = self._voice_prompts["neutral"][0].ref_spk_embedding
 
             # ROCm/MI250 3-sentence warmup across short/medium/long lengths to compile MIOpen/hipBLAS kernels upfront
             if self._is_rocm:
@@ -556,17 +565,62 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
             active_worker = self._worker_busy and (self._worker_epoch == self._epoch)
             return bool(self._pcm_fifo) or active_worker or (not self._jobs.empty())
 
-    def _synth_once_locked(self, text: str, emo: str, max_toks: int) -> Tuple[Any, int]:
+    def _build_chained_prompt_locked(self, ep: int) -> Tuple[Optional[Any], str]:
+        """Builds an ICL continuation prompt from the previous segment of the same turn while
+        pinning `ref_spk_embedding` strictly to the studio anchor so timbre & prosody never jump."""
+        now = time.perf_counter()
+        if (
+            self._chain_epoch != ep
+            or self._chain_prev_wav is None
+            or not self._chain_prev_text
+            or self._anchor_spk_emb is None
+            or (now - self._chain_last_ts) > 4.0
+        ):
+            return None, ""
+        base = self._model.model if self._backend_kind == "faster_qwen3_tts" else self._model
+        tail_sil = np.zeros(int(0.35 * OUT_SR), dtype=np.float32)
+        ref_arr = np.concatenate([self._chain_prev_wav, tail_sil]).astype(np.float32)
+        p_items = base.create_voice_clone_prompt(
+            ref_audio=(ref_arr, OUT_SR),
+            ref_text=self._chain_prev_text,
+            x_vector_only_mode=False,
+        )
+        p_items[0].ref_spk_embedding = self._anchor_spk_emb
+        return p_items, self._chain_prev_text
+
+    def _synth_once_locked(
+        self,
+        text: str,
+        emo: str,
+        max_toks: int,
+        chained_prompt: Optional[Any] = None,
+        chained_ref_text: str = "",
+    ) -> Tuple[Any, int]:
         if self._backend_kind == "qwen_tts_sdpa":
-            prompt_items = self._voice_prompts.get(emo, self._voice_prompts["neutral"])
+            prompt_items = chained_prompt or self._voice_prompts.get(emo, self._voice_prompts["neutral"])
             return self._model.generate_voice_clone(
                 text=text,
                 language=self.language,
                 voice_clone_prompt=prompt_items,
                 max_new_tokens=max_toks,
-                temperature=0.65,
-                top_k=40,
-                top_p=0.88,
+                temperature=0.45,
+                top_k=20,
+                top_p=0.85,
+                subtalker_temperature=0.45,
+                subtalker_top_k=20,
+                subtalker_top_p=0.85,
+                repetition_penalty=1.05,
+            )
+        if chained_prompt is not None:
+            return self._model.generate_voice_clone(
+                text=text,
+                language=self.language,
+                voice_clone_prompt=chained_prompt,
+                ref_text=chained_ref_text,
+                max_new_tokens=max_toks,
+                temperature=0.45,
+                top_k=20,
+                top_p=0.85,
                 repetition_penalty=1.05,
             )
         ref_wav, ref_txt = self.voice_bank.get(emo, self.voice_bank["neutral"])
@@ -576,9 +630,9 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
             ref_audio=str(ref_wav),
             ref_text=ref_txt,
             max_new_tokens=max_toks,
-            temperature=0.65,
-            top_k=40,
-            top_p=0.88,
+            temperature=0.45,
+            top_k=20,
+            top_p=0.85,
             repetition_penalty=1.05,
         )
 
@@ -603,22 +657,29 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
                 t_syn0 = time.perf_counter()
                 first_chunk_ms: Optional[float] = None
                 total_audio_samples = 0
-                sr_used = OUT_SR
+                raw_chunks: List[np.ndarray] = []
                 if self._backend_kind == "faster_qwen3_tts" and hasattr(self._model, "generate_voice_clone_streaming"):
                     ref_wav, ref_txt = self.voice_bank.get(emo, self.voice_bank["neutral"])
                     with self._gpu_lock:
-                        for chunk, sr, _timing in self._model.generate_voice_clone_streaming(
+                        chained_prompt, chained_ref_text = self._build_chained_prompt_locked(ep)
+                        stream_kw: Dict[str, Any] = dict(
                             text=text,
                             language=self.language,
-                            ref_audio=str(ref_wav),
-                            ref_text=ref_txt,
                             chunk_size=self.chunk_size,
                             max_new_tokens=max_toks,
-                            temperature=0.65,
-                            top_k=40,
-                            top_p=0.88,
+                            temperature=0.45,
+                            top_k=20,
+                            top_p=0.85,
                             repetition_penalty=1.05,
-                        ):
+                        )
+                        if chained_prompt is not None:
+                            stream_kw["voice_clone_prompt"] = chained_prompt
+                            stream_kw["ref_text"] = chained_ref_text
+                        else:
+                            stream_kw["ref_audio"] = str(ref_wav)
+                            stream_kw["ref_text"] = ref_txt
+                        is_first = True
+                        for chunk, sr, _timing in self._model.generate_voice_clone_streaming(**stream_kw):
                             if torch.cuda.is_available():
                                 torch.cuda.synchronize()
                             with self._mtx:
@@ -629,18 +690,30 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
                                 continue
                             if first_chunk_ms is None:
                                 first_chunk_ms = (time.perf_counter() - t_syn0) * 1000.0
-                            sr_used = sr
                             if sr != OUT_SR and w_arr.size > 1:
                                 x_old = np.linspace(0.0, 1.0, w_arr.size, dtype=np.float32)
                                 x_new = np.linspace(0.0, 1.0, int(round(w_arr.size * OUT_SR / sr)), dtype=np.float32)
                                 w_arr = np.interp(x_new, x_old, w_arr).astype(np.float32)
-                            w_arr = np.clip(w_arr * 1.15, -0.95, 0.95)
-                            total_audio_samples += w_arr.size
+                            raw_chunks.append(w_arr.copy())
+                            w_out = np.clip(w_arr * 0.85, -0.94, 0.94)
+                            if is_first and w_out.size > 48:
+                                fn = min(w_out.size // 2, int(0.012 * OUT_SR))
+                                ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
+                                w_out[:fn] *= ramp
+                                is_first = False
+                            total_audio_samples += w_out.size
                             with self._mtx:
                                 if ep == self._epoch:
-                                    self._pcm_fifo.extend(w_arr.tolist())
+                                    self._pcm_fifo.extend(w_out.tolist())
                     synth_ms = (time.perf_counter() - t_syn0) * 1000.0
                     if total_audio_samples > 0:
+                        with self._mtx:
+                            same_ep = (ep == self._epoch)
+                        if same_ep and raw_chunks:
+                            self._chain_epoch = ep
+                            self._chain_prev_wav = np.concatenate(raw_chunks)[-int(6.0 * OUT_SR):]
+                            self._chain_prev_text = text
+                            self._chain_last_ts = time.perf_counter()
                         audio_ms = (total_audio_samples / float(OUT_SR)) * 1000.0
                         self.last_synth_metrics = {
                             "backend": 1.0,
@@ -650,7 +723,8 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
                             "rtf": round(synth_ms / max(1.0, audio_ms), 3),
                             "chars": float(n_chars),
                         }
-                        pad_gap = np.zeros(int(0.065 * OUT_SR), dtype=np.float32).tolist()
+                        # Natural 220ms inter-sentence breath pause (no abrupt 0-65ms hard splice)
+                        pad_gap = np.zeros(int(0.220 * OUT_SR), dtype=np.float32).tolist()
                         with self._mtx:
                             if ep == self._epoch:
                                 self._pcm_fifo.extend(pad_gap, segment)
@@ -659,7 +733,14 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
                         with self._mtx:
                             if ep != self._epoch or self._stop_flag:
                                 continue
-                        wavs, sr = self._synth_once_locked(text, emo, max_toks=max_toks)
+                        chained_prompt, chained_ref_text = self._build_chained_prompt_locked(ep)
+                        wavs, sr = self._synth_once_locked(
+                            text,
+                            emo,
+                            max_toks=max_toks,
+                            chained_prompt=chained_prompt,
+                            chained_ref_text=chained_ref_text,
+                        )
                         if torch.cuda.is_available():
                             torch.cuda.synchronize()
                     synth_ms = (time.perf_counter() - t_syn0) * 1000.0
@@ -679,25 +760,28 @@ class ExpressiveQwen3VoiceCloneTTS(_Playback):
                             x_old = np.linspace(0.0, 1.0, wav.size, dtype=np.float32)
                             x_new = np.linspace(0.0, 1.0, int(round(wav.size * OUT_SR / sr)), dtype=np.float32)
                             wav = np.interp(x_new, x_old, wav).astype(np.float32)
-                        nz = np.where(np.abs(wav) > 0.005)[0]
+                        raw_for_chain = wav.copy()
+                        nz = np.where(np.abs(wav) > 0.004)[0]
                         if len(nz) > 0:
-                            i0 = max(0, int(nz[0]) - int(0.025 * OUT_SR))
-                            i1 = min(len(wav), int(nz[-1]) + int(0.055 * OUT_SR))
+                            i0 = max(0, int(nz[0]) - int(0.060 * OUT_SR))
+                            i1 = min(len(wav), int(nz[-1]) + int(0.065 * OUT_SR))
                             wav = wav[i0:i1]
-                        rms = float(np.sqrt(np.mean(wav * wav))) if wav.size > 0 else 0.0
-                        if rms > 1e-4:
-                            gain = min(1.6, 0.125 / rms)
-                            wav = np.clip(wav * gain, -0.95, 0.95)
-                        fade = min(wav.size // 4, int(0.010 * OUT_SR))
+                        # Fixed calibrated gain (no per-sentence RMS jump) + smooth 12ms cosine fade-in/out
+                        wav = np.clip(wav * 0.85, -0.94, 0.94)
+                        fade = min(wav.size // 4, int(0.012 * OUT_SR))
                         if fade > 4:
-                            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32)))
                             wav[:fade] *= ramp
                             wav[-fade:] *= ramp[::-1]
-                        pad_gap = np.zeros(int(0.075 * OUT_SR), dtype=np.float32)
+                        pad_gap = np.zeros(int(0.220 * OUT_SR), dtype=np.float32)
                         out_list = np.concatenate([wav, pad_gap]).tolist()
                         with self._mtx:
                             if ep == self._epoch:
                                 self._pcm_fifo.extend(out_list, segment)
+                                self._chain_epoch = ep
+                                self._chain_prev_wav = raw_for_chain[-int(6.0 * OUT_SR):]
+                                self._chain_prev_text = text
+                                self._chain_last_ts = time.perf_counter()
             except Exception as exc:
                 print(f"[ExpressiveQwen3VoiceCloneTTS] synth error ({text[:30]}): {exc}", file=sys.stderr, flush=True)
             finally:

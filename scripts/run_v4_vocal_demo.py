@@ -236,10 +236,11 @@ def synthesize_user_clips() -> Dict[str, np.ndarray]:
 
 
 class March7thSynth:
-    """Qwen3-TTS-12Hz-1.7B-Base voice cloner with March 7th multi-emotion voice bank."""
+    """Qwen3-TTS-12Hz-1.7B-Base voice cloner with single studio anchor, low-variance PredictorGraph,
+    cross-segment ICL acoustic tail chaining (pinned x-vector), cosine fades, and natural pauses."""
 
     def __init__(self) -> None:
-        print("[m7-tts] Loading Qwen3-TTS-12Hz-1.7B-Base (March 7th voice bank) on local RTX 5070 Ti...", flush=True)
+        print("[m7-tts] Loading Qwen3-TTS-12Hz-1.7B-Base (March 7th studio anchor + low-var PredictorGraph)...", flush=True)
         from faster_qwen3_tts import FasterQwen3TTS
 
         self.model = FasterQwen3TTS.from_pretrained(
@@ -249,43 +250,108 @@ class March7thSynth:
             attn_implementation="sdpa",
             max_seq_len=512,
         )
-        # Warmup once
+        # Lock low-variance acoustic codebook sampling (RVQ 1..15) BEFORE CUDA Graph capture!
+        pg = getattr(self.model, "predictor_graph", None)
+        if pg is not None:
+            pg.temperature = 0.45
+            pg.top_k = 20
+            pg.top_p = 0.85
+
         rw, rt = MARCH7TH_VOICE_BANK["neutral"]
+        self.anchor_wav = str(rw)
+        self.anchor_txt = rt
+        with wave.open(str(rw), "rb") as wf:
+            ch, sr_a, nf = wf.getnchannels(), wf.getframerate(), wf.getnframes()
+            raw = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float32) / 32768.0
+            if ch > 1:
+                raw = raw[0::ch]
+        anc_24k = resample_linear(raw, sr_a, SR_AUDIO)
+        self.anchor_spk_emb = self.model.model.model.extract_speaker_embedding(anc_24k, SR_AUDIO)
+
+        # Warmup once
         self.model.generate_voice_clone(
             text="嗨，我是三月七。",
             language="Chinese",
-            ref_audio=str(rw),
-            ref_text=rt,
+            ref_audio=self.anchor_wav,
+            ref_text=self.anchor_txt,
             max_new_tokens=40,
-            temperature=0.65,
-            top_k=40,
-            top_p=0.88,
+            temperature=0.45,
+            top_k=20,
+            top_p=0.85,
             repetition_penalty=1.05,
         )
         torch.cuda.synchronize()
         print("[m7-tts] Ready!", flush=True)
 
-    def synth_segment(self, text: str, emo_zh: str) -> np.ndarray:
-        emo_key = EMOTION_MAP.get(emo_zh, "neutral")
-        _, clean_txt = parse_emotion_and_clean(text, default_emotion=emo_key)
-        if not clean_txt.strip():
-            clean_txt = text.strip()
-        rw, rt = MARCH7TH_VOICE_BANK.get(emo_key, MARCH7TH_VOICE_BANK["neutral"])
-        wavs, sr = self.model.generate_voice_clone(
-            text=clean_txt,
-            language="Chinese",
-            ref_audio=str(rw),
-            ref_text=rt,
-            max_new_tokens=220,
-            temperature=0.62,
-            top_k=35,
-            top_p=0.88,
-            repetition_penalty=1.06,
-        )
-        w = np.asarray(wavs[0] if isinstance(wavs, (list, tuple)) else wavs, dtype=np.float32).reshape(-1)
-        w = resample_linear(w, int(sr), SR_AUDIO)
-        w = trim_silence(w, SR_AUDIO, thresh=0.010, pad_ms=30)
-        return normalize_rms(w, target_rms=0.090)
+    @staticmethod
+    def _postprocess(w: np.ndarray, add_tail_pause_s: float = 0.0) -> np.ndarray:
+        w = trim_silence(w, SR_AUDIO, thresh=0.004, pad_ms=65)
+        # Fixed calibrated gain (no per-sentence RMS jump) + smooth 12ms cosine fade-in/out
+        w = np.clip(w * 0.85, -0.94, 0.94).astype(np.float32)
+        fn = min(len(w) // 4, int(0.012 * SR_AUDIO))
+        if fn > 4:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
+            w[:fn] *= ramp
+            w[-fn:] *= ramp[::-1]
+        if add_tail_pause_s > 0.0:
+            w = np.concatenate([w, np.zeros(int(round(add_tail_pause_s * SR_AUDIO)), dtype=np.float32)])
+        return w
+
+    def synth_turn_segments(self, segments: List[Dict[str, Any]]) -> List[np.ndarray]:
+        """Synthesizes all segments of a single turn with cross-segment ICL acoustic tail chaining
+        (pinned March 7th anchor x-vector) + 220ms natural inter-sentence breath pauses."""
+        out_wavs: List[np.ndarray] = []
+        prev_raw: Optional[np.ndarray] = None
+        prev_txt: str = ""
+        n_segs = len(segments)
+        for idx, seg in enumerate(segments):
+            emo_key = EMOTION_MAP.get(seg.get("emotion", "自然"), "neutral")
+            _, clean_txt = parse_emotion_and_clean(seg["text"], default_emotion=emo_key)
+            if not clean_txt.strip():
+                clean_txt = seg["text"].strip()
+            if prev_raw is not None and prev_txt:
+                tail_sil = np.zeros(int(0.35 * SR_AUDIO), dtype=np.float32)
+                ref_arr = np.concatenate([prev_raw[-int(6.0 * SR_AUDIO):], tail_sil]).astype(np.float32)
+                p_items = self.model.model.create_voice_clone_prompt(
+                    ref_audio=(ref_arr, SR_AUDIO),
+                    ref_text=prev_txt,
+                    x_vector_only_mode=False,
+                )
+                p_items[0].ref_spk_embedding = self.anchor_spk_emb
+                wavs, sr = self.model.generate_voice_clone(
+                    text=clean_txt,
+                    language="Chinese",
+                    voice_clone_prompt=p_items,
+                    ref_text=prev_txt,
+                    max_new_tokens=220,
+                    temperature=0.45,
+                    top_k=20,
+                    top_p=0.85,
+                    repetition_penalty=1.05,
+                )
+            else:
+                wavs, sr = self.model.generate_voice_clone(
+                    text=clean_txt,
+                    language="Chinese",
+                    ref_audio=self.anchor_wav,
+                    ref_text=self.anchor_txt,
+                    max_new_tokens=220,
+                    temperature=0.45,
+                    top_k=20,
+                    top_p=0.85,
+                    repetition_penalty=1.05,
+                )
+            raw_24k = resample_linear(
+                np.asarray(wavs[0] if isinstance(wavs, (list, tuple)) else wavs, dtype=np.float32).reshape(-1),
+                int(sr),
+                SR_AUDIO,
+            )
+            prev_raw = raw_24k
+            prev_txt = clean_txt
+            # Append natural 220ms inter-sentence breath pause after every non-final segment
+            tail_pause = 0.22 if idx + 1 < n_segs else 0.0
+            out_wavs.append(self._postprocess(raw_24k, add_tail_pause_s=tail_pause))
+        return out_wavs
 
 
 class TimelineRecorder:
@@ -371,7 +437,7 @@ def main() -> int:
     ap.add_argument("--gpu-id", type=int, default=0)
     ap.add_argument("--ctrl-adapter", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth")
     ap.add_argument("--ctrl-miss", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth")
-    ap.add_argument("--content-proj", default="$HOME/rwkv-duplex-v4/runs/exp_stageb_b2_champion_w3/content_proj_best.pth")
+    ap.add_argument("--content-proj", default="$HOME/rwkv-duplex-v4/runs/exp_stageb_b2_clean_v2_512/content_proj_best.pth")
     ap.add_argument("--content-miss", default="")
     ap.add_argument("--cli-bin", default="~/rwkv-duplex-v4/repo/build_hip/duplex_v4_cli")
     ap.add_argument("--lookahead-lfr", type=int, default=0)
@@ -470,6 +536,10 @@ def main() -> int:
                 duck_active_t0 = t_cur
                 duck_active_gain = tts_gain
                 log_event("SOFT_VOLUME_DUCK_START", tts_gain=round(tts_gain, 2))
+            elif is_duck and duck_active_t0 is not None and abs(tts_gain - duck_active_gain) > 0.05:
+                soft_duck_spans.append((duck_active_t0, t_cur, duck_active_gain))
+                duck_active_t0 = t_cur
+                duck_active_gain = tts_gain
             elif (not is_duck) and duck_active_t0 is not None:
                 soft_duck_spans.append((duck_active_t0, t_cur, duck_active_gain))
                 log_event("SOFT_VOLUME_DUCK_END", dur_ms=round((t_cur - duck_active_t0) * 1000.0, 1))
@@ -728,7 +798,7 @@ def main() -> int:
         log_event("SCENARIO_1_TC_TRIGGERED", tc_latency_ms=round(tc_lat1_ms, 1), triggered=True)
 
         # Synthesize March 7th Turn 1 segments and stream user BACKCHANNEL ("嗯嗯，好的。") right over her speech!
-        seg_wavs_1 = [m7.synth_segment(s["text"], s["emotion"]) for s in turn1["segments"]]
+        seg_wavs_1 = m7.synth_turn_segments(turn1["segments"])
         bc_clip = user_clips["u1_backchannel"]
         bc_injected = False
         bc_false_barge = False
@@ -776,7 +846,7 @@ def main() -> int:
         turn2, tc_lat2_ms = listen_user_turn_zero_cutin(u2_ask, record_to_mixer=True)
         log_event("SCENARIO_3A_TC_TRIGGERED", tc_latency_ms=round(tc_lat2_ms, 1))
 
-        seg_wavs_2 = [m7.synth_segment(s["text"], s["emotion"]) for s in turn2["segments"]]
+        seg_wavs_2 = m7.synth_turn_segments(turn2["segments"])
         turn2_total_dur = sum(len(w) / SR_AUDIO for w in seg_wavs_2)
         turn2_t0 = t_cur
         u2_barge = user_clips["u2_barge"]
@@ -838,7 +908,7 @@ def main() -> int:
 
         assert turn3 is not None
 
-        seg_wavs_3 = [m7.synth_segment(s["text"], s["emotion"]) for s in turn3["segments"]]
+        seg_wavs_3 = m7.synth_turn_segments(turn3["segments"])
         turn3_total_dur = sum(len(w) / SR_AUDIO for w in seg_wavs_3)
         turn3_t0 = t_cur
         for seg, swav in zip(turn3["segments"], seg_wavs_3):
@@ -861,7 +931,7 @@ def main() -> int:
         turn4, tc_lat4_ms = listen_user_turn_zero_cutin(u3, record_to_mixer=True)
         log_event("SCENARIO_4_TC_TRIGGERED", tc_latency_ms=round(tc_lat4_ms, 1))
 
-        seg_wavs_4 = [m7.synth_segment(s["text"], s["emotion"]) for s in turn4["segments"]]
+        seg_wavs_4 = m7.synth_turn_segments(turn4["segments"])
         turn4_total_dur = sum(len(w) / SR_AUDIO for w in seg_wavs_4)
         turn4_t0 = t_cur
         for seg, swav in zip(turn4["segments"], seg_wavs_4):
@@ -883,7 +953,7 @@ def main() -> int:
         turn5, tc_lat5_ms = listen_user_turn_zero_cutin(u4, record_to_mixer=True)
         log_event("SCENARIO_5_TC_TRIGGERED", tc_latency_ms=round(tc_lat5_ms, 1))
 
-        seg_wavs_5 = [m7.synth_segment(s["text"], s["emotion"]) for s in turn5["segments"]]
+        seg_wavs_5 = m7.synth_turn_segments(turn5["segments"])
         turn5_total_dur = sum(len(w) / SR_AUDIO for w in seg_wavs_5)
         turn5_t0 = t_cur
         for seg, swav in zip(turn5["segments"], seg_wavs_5):

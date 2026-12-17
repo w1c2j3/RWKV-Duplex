@@ -97,8 +97,16 @@ std::string extract_tone_tag(const std::string& body, std::string& rest_out) {
   return "自然";
 }
 
+size_t utf8_char_count(const std::string& s) {
+  size_t n = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0u) != 0x80u) ++n;
+  }
+  return n;
+}
+
 std::vector<std::string> split_spoken_sentences(const std::string& text) {
-  std::vector<std::string> segs;
+  std::vector<std::string> raw;
   std::string cur;
   static const char* kDelims[] = {"。", "！", "？", "；", "!", "?", "\n"};
   size_t i = 0;
@@ -109,7 +117,7 @@ std::vector<std::string> split_spoken_sentences(const std::string& text) {
       if (i + dl <= text.size() && text.compare(i, dl, d) == 0) {
         if (d[0] != '\n') cur.append(d, dl);
         const std::string t = trim_str(cur);
-        if (!t.empty()) segs.push_back(t);
+        if (!t.empty()) raw.push_back(t);
         cur.clear();
         i += dl;
         matched = true;
@@ -121,7 +129,18 @@ std::vector<std::string> split_spoken_sentences(const std::string& text) {
     }
   }
   const std::string tail = trim_str(cur);
-  if (!tail.empty()) segs.push_back(tail);
+  if (!tail.empty()) raw.push_back(tail);
+
+  // Merge tiny trailing/adjacent fragments (<=28 chars combined) so TTS avoids micro-cuts
+  // while keeping normal multi-sentence turns granular for Playback ACK & barge-in rollback.
+  std::vector<std::string> segs;
+  for (const auto& s : raw) {
+    if (!segs.empty() && utf8_char_count(segs.back()) + utf8_char_count(s) <= 28) {
+      segs.back() += s;
+    } else {
+      segs.push_back(s);
+    }
+  }
   return segs;
 }
 
@@ -537,6 +556,11 @@ struct DualStateDuplexEngine::Impl {
           dec.action = kCtrlBackchannel;
           dec.ignored_backchannel = true;
           bi_confirm_steps = 0;
+          // Polite volume ducking (0.65x) whenever active user backchannel overlaps agent speech
+          if (step_has_voice) {
+            dec.soft_ducking = true;
+            dec.tts_gain = std::max(cfg.soft_duck_gain, 0.65f);
+          }
         } else if (bi_score >= dyn_bi_thresh && step_has_voice) {
           // Two-tier barge-in confirmation with Soft Volume Ducking:
           // - Ultra-confident barge-in (P(BI)>=0.92 and P(BC)<0.05) triggers immediately (<400ms).

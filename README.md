@@ -8,11 +8,11 @@
 
 - **单权重五状态纯零 ASR 架构（`cpp_v4/`）**：
   - 仅加载 1 份 `RWKV-7 2.9B DSH-ZH v3` 权重，并行维护 5 份独立循环状态（`S_ctrl` / `S_sys` / `S_confirmed` / `S_pre_turn` / `S_content`）。
-  - **控制态 `S_ctrl`（0-ASR）**：纯 C++/HIP BF16 SenseVoice-Small（`24-LFR` 单次 HIP Graph 捕获）+ 8 维因果声学韵律/VAD/F0 基频斜率 + `S_ctrl` 专属 `MiSS-r8`（39.3 MiB）+ 模糊抢话 `Soft Volume Ducking (0.35×)`。
+  - **控制态 `S_ctrl`（0-ASR）**：纯 C++/HIP BF16 SenseVoice-Small（`24-LFR` 单次 HIP Graph 捕获）+ 8 维因果声学韵律/VAD/F0 基频斜率 + `S_ctrl` 专属 `MiSS-r8`（39.3 MiB）+ 附和礼貌压音（`0.65×`）与模糊抢话 `Soft Volume Ducking (0.35×)`。
   - **内容态 `S_content` & 回滚态 `S_confirmed`（0-ASR）**：仅需 **1 个 56.1 MiB `ContentAudioProjector`**（`14.69M` 参数，连续 2 帧 LFR `120ms/token` 直输 **100% 冻结 RWKV-7 2.9B**），原生保留 `<think>`、`<tool_call>` 联网搜索、三月七人设与多轮精确音频记忆回滚，**推理全程永不调用 CTC ASR**。
 - **MI250 全量实测验收**（详见完整报告 [reports/v4_zero_asr_report.md](reports/v4_zero_asr_report.md)）：
-  - **全量官方 7,176 句 `AISHELL-1 test` 零 ASR CER**：B1 基座 **`4.28%`**（整句 `69.2%`）/ **生产助手冠军 `5.09%`**（整句 `65.2%`，单句 `151.4 ms`）；50 条真实原始 16kHz WAV 同测 `5.39%` 反超 SenseVoice 自身 CTC ASR（`6.58%`）**1.19 个百分点**。
-  - **OOD 语义与零遗忘**：未见说话人 `ryan` 20 题纯语音 OOD 路由 **`20/20 (100%)`** / 洁净 **`20/20 (100%)`**；纯文本 OOD **`20/20 (100%)`**（0.00% 遗忘）；3 轮纯音频记忆回滚（`golden-audio`）误差精确 **`0.00000000`**。
+  - **全量官方 7,176 句 `AISHELL-1 test` 零 ASR CER**：B1 基座 **`4.28%`**（整句 `69.2%`）/ **生产助手冠军 `v2_512` `5.38%`**（整句 `63.7%`，单句 `148.5 ms`，B2 验证 **`val_ce = 0.4312 / ppl = 1.539`**）。
+  - **OOD 语义与零遗忘**：未见说话人 `ryan` 20 题纯语音 OOD 路由 **`20/20 (100%)`** / 洁净 **`20/20 (100%)`**（含英文专词 `"Python"` 精准直出）；纯文本 OOD **`20/20 (100%)`**（0.00% 遗忘）；3 轮纯音频记忆回滚（`golden-audio`）误差精确 **`0.00000000`**。
   - **全双工控制（16 路未见真实双声道 WAV）**：附和不误打断 **`100.0% (44/44)`**、句中停顿保持 **`83.1%–97.4%`**、有效打断召回 **`85.7%`**、`S_ctrl` 流式单步延迟 **`15.99–16.05 ms`**。
 
 ---
