@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Closed-Loop Audible Full-Duplex Zero-ASR Vocal Test against LIVE MI250 C++/HIP V4.2 + Stage B Engine.
+"""Closed-Loop Audible Full-Duplex Zero-ASR Vocal Test against the native CUDA/HIP V4.2 + Stage B Engine.
 
 Runs a 100% genuine, frame-by-frame closed-loop vocal conversation (ZERO CTC ASR):
   - User voice: Qwen3-TTS-12Hz-1.7B-CustomVoice (speaker="dylan", natural Mandarin male)
-  - Assistant voice: Qwen3-TTS-12Hz-1.7B-Base (March 7th / 三月七 voice clone bank)
-  - Full-Duplex Brain: LIVE pure C++/HIP `duplex_v4_cli --mode serve-stdio` on `mi250-1`
+  - Assistant voice: Qwen3-TTS-12Hz-1.7B-Base (March 7th reference bank or synthetic Vivian reference)
+  - Full-Duplex Brain: local `duplex_v4_cli --mode serve-stdio` or remote HIP via SSH
       * S_ctrl: 360ms SenseVoice 24-LFR HIP Graph + 8d Prosody/F0 + EmoEvtProj + RWKV-7 2.9B + S_ctrl MiSS-r8
       * S_content: 100% ZERO-ASR 57MB ContentAudioProjector + 100% Frozen RWKV-7 2.9B (adapter=nullptr) + DSH tools + S_confirmed audio-memory rollback
   - Live Tools: Open-Meteo live weather & search via `py_duplex/dsh_live_tools.py`
@@ -19,6 +19,7 @@ import gc
 import json
 import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -99,55 +100,77 @@ def save_wav(path: Path, audio: np.ndarray, sr: int) -> None:
         wf.writeframes(i16.tobytes())
 
 
-class Mi250V4Client:
-    """Persistent SSH stdio client to pure C++/HIP `duplex_v4_cli --mode serve-stdio` on mi250-1."""
+def engine_command(args: argparse.Namespace) -> list[str]:
+    """Resolve local README paths, keeping the original MI250 layout opt-in."""
+    if args.ssh_host:
+        root = "~/rwkv-duplex-v4"
+        repo = f"{root}/repo"
+        defaults = [
+            f"{repo}/build_hip/duplex_v4_cli",
+            f"{root}/models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth",
+            f"{repo}/src/rwkv/rwkv_vocab_v20230424.txt",
+            f"{root}/models/sensevoice_encoder_512.safetensors",
+            f"{root}/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth",
+            f"{root}/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth",
+            f"{root}/runs/exp_stageb_b2_clean_v2_512/content_proj_best.pth",
+        ]
+    else:
+        models = args.models_dir
+        defaults = [
+            ROOT / "build/duplex_v4_cli",
+            models / "rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth",
+            ROOT / "src/rwkv/rwkv_vocab_v20230424.txt",
+            models / "sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors",
+            models / "v42_ctrl_360ms_miss8/ctrl_adapter_best.pth",
+            models / "v42_ctrl_360ms_miss8/ctrl_miss_best.pth",
+            models / "v4_stage_b_content_frozen/content_proj_best.pth",
+        ]
+    keys = ("cli_bin", "model", "vocab", "sensevoice", "ctrl_adapter", "ctrl_miss", "content_proj")
+    for key, default in zip(keys, defaults):
+        if getattr(args, key) is None:
+            setattr(args, key, str(default))
+    if not args.content_proj:
+        raise ValueError("--content-proj is required (Pure Zero-ASR mode)")
+    if not args.ssh_host:
+        missing = [getattr(args, k) for k in (*keys, "content_miss")
+                   if getattr(args, k) and not Path(getattr(args, k)).is_file()]
+        if missing:
+            raise FileNotFoundError("Missing local engine files:\n" + "\n".join(missing))
+    cmd = [args.cli_bin, "--mode", "serve-stdio"]
+    for key in (*keys[1:], "content_miss"):
+        if getattr(args, key):
+            cmd.extend(["--" + key.replace("_", "-"), getattr(args, key)])
+    cmd.extend([
+        "--arbiter-v2", "--sv-left-ctx", str(args.sv_left_ctx),
+        "--lookahead-lfr", str(args.lookahead_lfr), "--cmix-sparse", args.cmix_sparse,
+        "--soft-duck-gain", "0.35", "--tc-fast", "0.54", "--tc-confirm", "0.42",
+        "--min-tc-sil", "0.24", "--bc-s1", "3.5", "--bc-s2", "2.5", "--bc-s3", "1.0",
+    ])
+    if args.ssh_host:
+        def quote_remote(value: str) -> str:
+            for prefix in ("~/", "$HOME/"):
+                if value.startswith(prefix):
+                    return '"$HOME"/' + shlex.quote(value[len(prefix):])
+            return shlex.quote(value)
+        remote = ('LD_LIBRARY_PATH="/opt/rocm/lib:${LD_LIBRARY_PATH:-}" '
+                  f"HIP_VISIBLE_DEVICES={args.gpu_id} HSA_XNACK=0 RWKV_HIP_ADAPTER_OPT=1 "
+                  + " ".join(map(quote_remote, cmd)))
+        return ["ssh", "-o", "BatchMode=yes", "--", args.ssh_host, remote]
+    return cmd
 
-    def __init__(
-        self,
-        gpu_id: int = 0,
-        arbiter_v2: bool = True,
-        sv_left_ctx: int = 24,
-        ctrl_adapter: str = "~/rwkv-duplex-v4/runs/exp_v42_la0_miss8/ctrl_adapter_best.pth",
-        ctrl_miss: str = "~/rwkv-duplex-v4/runs/exp_v42_la0_miss8/ctrl_miss_best.pth",
-        content_proj: str = "",
-        content_miss: str = "",
-        cli_bin: str = "~/rwkv-duplex-v4/repo/build_hip/duplex_v4_cli",
-        lookahead_lfr: int = 0,
-        cmix_sparse: str = "no-fc",
-    ) -> None:
-        v2_flags = (
-            f"--arbiter-v2 --sv-left-ctx {sv_left_ctx} --lookahead-lfr {lookahead_lfr} "
-            f"--cmix-sparse {cmix_sparse} --soft-duck-gain 0.35 "
-            "--tc-fast 0.54 --tc-confirm 0.42 --min-tc-sil 0.24 "
-            "--bc-s1 3.5 --bc-s2 2.5 --bc-s3 1.0"
-            if arbiter_v2
-            else f"--bc-mult 4.0 --tc-thresh 0.50 --cmix-sparse {cmix_sparse}"
-        )
-        miss_flag = f"--ctrl-miss {ctrl_miss} " if ctrl_miss else ""
-        cproj_flag = f"--content-proj {content_proj} " if content_proj else ""
-        cmiss_flag = f"--content-miss {content_miss} " if content_miss else ""
-        remote_cmd = (
-            f'LD_LIBRARY_PATH="/opt/rocm/lib:${{LD_LIBRARY_PATH:-}}" '
-            f"HIP_VISIBLE_DEVICES={gpu_id} HSA_XNACK=0 RWKV_HIP_ADAPTER_OPT=1 "
-            f"{cli_bin} "
-            "--mode serve-stdio "
-            "--model ~/rwkv-duplex-v4/models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth "
-            "--vocab ~/rwkv-duplex-v4/repo/src/rwkv/rwkv_vocab_v20230424.txt "
-            "--sensevoice ~/rwkv-duplex-v4/models/sensevoice_encoder_512.safetensors "
-            f"--ctrl-adapter {ctrl_adapter} "
-            f"{miss_flag}{cproj_flag}{cmiss_flag}"
-            f"{v2_flags}"
-        )
-        print(
-            f"[mi250] Starting pure C++/HIP V4.2 engine on mi250-1 GPU {gpu_id} "
-            f"(arbiter_v2={arbiter_v2}, la={lookahead_lfr}, cmix_sparse={cmix_sparse})...",
-            flush=True,
-        )
+
+class V4Client:
+    """Persistent stdio client to the native engine."""
+
+    def __init__(self, cmd: list[str], gpu_id: int) -> None:
+        print(f"[v4] Starting {cmd[0]} on GPU {gpu_id}", flush=True)
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu_id), HIP_VISIBLE_DEVICES=str(gpu_id),
+                   RWKV_HIP_ADAPTER_OPT="1")
         self.proc = subprocess.Popen(
-            ["ssh", "-o", "BatchMode=yes", "mi250-1", remote_cmd],
+            cmd,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
         )
@@ -155,24 +178,28 @@ class Mi250V4Client:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                err = self.proc.stderr.read() if self.proc.stderr else ""
-                raise RuntimeError(f"mi250 V4 engine exited before ready: {err}")
+                raise RuntimeError(f"V4 engine exited before ready (exit {self.proc.wait()})")
             line = line.strip()
             if line.startswith("{"):
                 obj = json.loads(line)
                 if obj.get("ready"):
-                    print(f"[mi250] READY: {obj}", flush=True)
+                    if not obj.get("zero_asr_content"):
+                        self.close()
+                        raise RuntimeError("Engine started without the Stage B projector")
+                    print(f"[v4] READY: {obj}", flush=True)
                     break
 
     def call(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
         self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise RuntimeError(f"mi250 V4 engine closed unexpectedly: {err}")
-        return json.loads(line)
+        for line in self.proc.stdout:
+            if line.lstrip().startswith("{"):
+                response = json.loads(line)
+                if "error" in response:
+                    raise RuntimeError(response["error"])
+                return response
+        raise RuntimeError(f"V4 engine closed unexpectedly (exit {self.proc.wait()})")
 
     def close(self) -> None:
         try:
@@ -181,18 +208,25 @@ class Mi250V4Client:
             pass
         try:
             self.proc.wait(timeout=5)
-        except Exception:
+        except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait()
 
 
-def synthesize_user_clips() -> Dict[str, np.ndarray]:
+def tts_path(models_dir: Path, variant: str) -> str:
+    name = f"Qwen3-TTS-12Hz-1.7B-{variant}"
+    local = models_dir / name
+    return str(local) if local.is_dir() else f"Qwen/{name}"
+
+
+def synthesize_user_clips(models_dir: Path, device: str, voice: str) -> Dict[str, np.ndarray]:
     """Synthesizes natural Mandarin male user vocal clips (24kHz) via Qwen3-TTS CustomVoice (`dylan`)."""
-    print("[user-tts] Loading Qwen3-TTS-12Hz-1.7B-CustomVoice (speaker=dylan) on local RTX 5070 Ti...", flush=True)
+    print("[user-tts] Loading Qwen3-TTS-12Hz-1.7B-CustomVoice (speaker=dylan)...", flush=True)
     from faster_qwen3_tts import FasterQwen3TTS
 
     model = FasterQwen3TTS.from_pretrained(
-        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-        device="cuda:0",
+        tts_path(models_dir, "CustomVoice"),
+        device=device,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
         max_seq_len=384,
@@ -229,23 +263,38 @@ def synthesize_user_clips() -> Dict[str, np.ndarray]:
         clips[key] = w
         print(f"  [user-tts] {key:15s} dur={len(w)/SR_AUDIO:.2f}s ({(time.perf_counter()-t0)*1000:.0f}ms) | {txt}", flush=True)
 
+    if voice == "vivian":
+        # The weights-only release does not include the original voice bank.
+        ref, text = VIVIAN_REF
+        wavs, sr = model.generate_custom_voice(
+            text=text, speaker="vivian", language="Chinese",
+            instruct="声音明亮亲切，语气自然，像跟朋友聊天。", max_new_tokens=160,
+        )
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        save_wav(ref, np.asarray(wavs[0]).reshape(-1), int(sr))
+
     del model
     gc.collect()
     torch.cuda.empty_cache()
     return clips
 
 
-class March7thSynth:
-    """Qwen3-TTS-12Hz-1.7B-Base voice cloner with single studio anchor, low-variance PredictorGraph,
-    cross-segment ICL acoustic tail chaining (pinned x-vector), cosine fades, and natural pauses."""
+VIVIAN_REF = (ROOT / "build/v4_inputs/vivian.wav", "今天的天气真好，我们一起去江边走走吧，顺便拍几张照片。")
 
-    def __init__(self) -> None:
-        print("[m7-tts] Loading Qwen3-TTS-12Hz-1.7B-Base (March 7th studio anchor + low-var PredictorGraph)...", flush=True)
+
+class AssistantSynth:
+    """Qwen3-TTS-12Hz-1.7B-Base voice cloner with single studio anchor (March 7th or synthetic Vivian),
+    low-variance PredictorGraph, cross-segment ICL acoustic tail chaining (pinned x-vector),
+    cosine fades, and natural inter-sentence breath pauses."""
+
+    def __init__(self, models_dir: Path, device: str, voice: str) -> None:
         from faster_qwen3_tts import FasterQwen3TTS
 
+        self.bank = MARCH7TH_VOICE_BANK if voice == "march7th" else {"neutral": VIVIAN_REF}
+        print(f"[tts] Assistant voice: {voice} (Qwen3-TTS Base, low-var PredictorGraph)", flush=True)
         self.model = FasterQwen3TTS.from_pretrained(
-            "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-            device="cuda:0",
+            tts_path(models_dir, "Base"),
+            device=device,
             dtype=torch.bfloat16,
             attn_implementation="sdpa",
             max_seq_len=512,
@@ -257,7 +306,7 @@ class March7thSynth:
             pg.top_k = 20
             pg.top_p = 0.85
 
-        rw, rt = MARCH7TH_VOICE_BANK["neutral"]
+        rw, rt = self.bank["neutral"]
         self.anchor_wav = str(rw)
         self.anchor_txt = rt
         with wave.open(str(rw), "rb") as wf:
@@ -281,7 +330,7 @@ class March7thSynth:
             repetition_penalty=1.05,
         )
         torch.cuda.synchronize()
-        print("[m7-tts] Ready!", flush=True)
+        print("[tts] Ready!", flush=True)
 
     @staticmethod
     def _postprocess(w: np.ndarray, add_tail_pause_s: float = 0.0) -> np.ndarray:
@@ -299,7 +348,7 @@ class March7thSynth:
 
     def synth_turn_segments(self, segments: List[Dict[str, Any]]) -> List[np.ndarray]:
         """Synthesizes all segments of a single turn with cross-segment ICL acoustic tail chaining
-        (pinned March 7th anchor x-vector) + 220ms natural inter-sentence breath pauses."""
+        (pinned studio anchor x-vector) + 220ms natural inter-sentence breath pauses."""
         out_wavs: List[np.ndarray] = []
         prev_raw: Optional[np.ndarray] = None
         prev_txt: str = ""
@@ -432,45 +481,58 @@ class TimelineRecorder:
         return n / SR_AUDIO
 
 
-def main() -> int:
+def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="V4.2 + Stage B Pure Zero-ASR Live Closed-Loop Full-Duplex Vocal Demo")
     ap.add_argument("--gpu-id", type=int, default=0)
-    ap.add_argument("--ctrl-adapter", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth")
-    ap.add_argument("--ctrl-miss", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth")
-    ap.add_argument("--content-proj", default="$HOME/rwkv-duplex-v4/runs/exp_stageb_b2_clean_v2_512/content_proj_best.pth")
+    ap.add_argument("--models-dir", type=Path, default=ROOT / "models")
+    ap.add_argument("--ssh-host", help="Optional remote HIP engine host, e.g. mi250-1")
+    ap.add_argument("--model")
+    ap.add_argument("--vocab")
+    ap.add_argument("--sensevoice")
+    ap.add_argument("--ctrl-adapter")
+    ap.add_argument("--ctrl-miss")
+    ap.add_argument("--content-proj")
     ap.add_argument("--content-miss", default="")
-    ap.add_argument("--cli-bin", default="~/rwkv-duplex-v4/repo/build_hip/duplex_v4_cli")
+    ap.add_argument("--cli-bin")
+    ap.add_argument("--voice", choices=("auto", "march7th", "vivian"), default="auto")
+    ap.add_argument("--seed", type=int, default=42, help="Torch seed for synthesized audio")
+    ap.add_argument("--prepare-only", action="store_true", help="Write user WAVs and golden_audio_3.jsonl only")
     ap.add_argument("--lookahead-lfr", type=int, default=0)
     ap.add_argument("--sv-left-ctx", type=int, default=24)
-    ap.add_argument("--cmix-sparse", default="no-fc")
-    ap.add_argument("--out-prefix", default="v4_stage_b_zero_asr_demo")
-    args = ap.parse_args()
-    if not args.content_proj:
-        raise ValueError("--content-proj is required (Pure Zero-ASR mode)")
+    ap.add_argument("--cmix-sparse", help="Default: off on CUDA, no-fc on HIP")
+    ap.add_argument("--out-prefix", default="v4_local")
+    args = ap.parse_args(argv)
+    if args.cmix_sparse is None:
+        args.cmix_sparse = "no-fc" if args.ssh_host or torch.version.hip else "off"
+    return args
 
-    # 1. Generate natural male User clips first (on RTX 5070 Ti)
-    user_clips = synthesize_user_clips()
 
-    # 2. Load March 7th Voice Clone TTS (on RTX 5070 Ti)
-    m7 = March7thSynth()
+def main() -> int:
+    args = parse_args()
+    if not args.prepare_only:
+        cmd = engine_command(args)
+    device = f"cuda:{args.gpu_id}"
+    torch.cuda.set_device(args.gpu_id)
+    if args.voice == "auto":
+        has_refs = all(path.is_file() for path, _ in MARCH7TH_VOICE_BANK.values())
+        args.voice = "march7th" if has_refs else "vivian"
+    torch.manual_seed(args.seed)
+    user_clips = synthesize_user_clips(args.models_dir, device, args.voice)
+    if args.prepare_only:
+        clip_dir = ROOT / "build/v4_inputs"
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        for name, clip in user_clips.items():
+            save_wav(clip_dir / f"{name}.wav", clip, SR_AUDIO)
+        manifest = clip_dir / "golden_audio_3.jsonl"
+        with manifest.open("w", encoding="utf-8") as fh:
+            for key in ("u1_part2", "u2_barge", "u3_photo"):
+                fh.write(json.dumps({"wav": str(clip_dir / f"{key}.wav")}) + "\n")
+        print(manifest)
+        return 0
 
-    # 3. Initialize live DSH tool executor (Open-Meteo real weather + fallback search)
+    m7 = AssistantSynth(args.models_dir, device, args.voice)
     dsh_tools = DshLiveToolExecutor()
-
-    # 4. Connect to LIVE pure C++/HIP V4.2 Engine on mi250-1
-    eng = Mi250V4Client(
-        gpu_id=args.gpu_id,
-        arbiter_v2=True,
-        sv_left_ctx=args.sv_left_ctx,
-        ctrl_adapter=args.ctrl_adapter,
-        ctrl_miss=args.ctrl_miss,
-        content_proj=args.content_proj,
-        content_miss=args.content_miss,
-        cli_bin=args.cli_bin,
-        lookahead_lfr=args.lookahead_lfr,
-        cmix_sparse=args.cmix_sparse,
-    )
-    eng.call({"cmd": "reset"})
+    eng = V4Client(cmd, args.gpu_id)
 
     rec = TimelineRecorder(max_sec=120.0)
     timeline: List[Dict[str, Any]] = []
@@ -495,7 +557,7 @@ def main() -> int:
         agent_seg_t0: Optional[float] = None,
         agent_seg_dur: Optional[float] = None,
     ) -> Tuple[Optional[Dict[str, Any]], float, np.ndarray]:
-        """Streams real 16kHz audio in 80ms chunks to LIVE mi250-1 S_ctrl; supports 5-state cues & Soft Volume Ducking."""
+        """Streams real 16kHz audio in 80ms chunks to S_ctrl; supports 5-state cues & Soft Volume Ducking."""
         nonlocal t_cur
         pcm_24k = wav_24k
         if extra_silence_sec > 0.0:
@@ -768,6 +830,7 @@ def main() -> int:
         return turn_fb, max(0.0, (t_cur - t_true_end) * 1000.0)
 
     try:
+        eng.call({"cmd": "reset"})
         # =====================================================================
         # SCENARIO 1: Mid-sentence 850ms hesitation pause -> V4 HOLDS! -> Live Weather Tool -> Backchannel during Reply!
         # =====================================================================
@@ -982,6 +1045,9 @@ def main() -> int:
                 "total_duration_sec": round(total_dur, 2),
                 "sample_rate": SR_AUDIO,
                 "zero_asr_mode": True,
+                "assistant_voice": args.voice,
+                "tts_seed": args.seed,
+                "cmix_sparse": args.cmix_sparse,
                 "content_proj": args.content_proj,
                 "content_miss": args.content_miss,
                 "ctrl_adapter": args.ctrl_adapter,

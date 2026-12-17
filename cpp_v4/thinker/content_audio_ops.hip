@@ -49,6 +49,8 @@ inline cublasStatus_t v4c_sgemm(v4CBlasHandle h, cublasOperation_t ta, cublasOpe
 #include <vector>
 
 namespace v4 {
+static_assert(sizeof(bf16) == sizeof(uint16_t), "Expected 16-bit BF16 storage");
+
 namespace {
 
 using rwkv_bf16_training::AdamConfig;
@@ -417,7 +419,7 @@ int ContentAudioProjector::pack_utterance_stacks(const uint16_t* frames_bf16,
   auto copy_frame = [&](size_t dst_row, int slot_j, int src_frame_idx) {
     bf16* dst = append_dst.data() + base + dst_row * row_elems + static_cast<size_t>(slot_j) * 512;
     const uint16_t* src = frames_bf16 + static_cast<size_t>(src_frame_idx) * 512;
-    for (int c = 0; c < 512; ++c) dst[c].data = src[c];
+    std::memcpy(dst, src, 512 * sizeof(bf16));
   };
 
   // Row 0: emotion x[1] + acoustic event x[2] (edge-clamped if stack_k > 2)

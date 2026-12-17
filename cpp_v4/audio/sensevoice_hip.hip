@@ -17,6 +17,8 @@
 #include <vector>
 
 namespace v4 {
+static_assert(sizeof(bf16) == sizeof(uint16_t), "Expected 16-bit BF16 storage");
+
 namespace {
 
 using rwkv_bf16_training::DeviceBuffer;
@@ -242,7 +244,7 @@ struct SafeTensorsReader {
       std::vector<float> out(raw.size());
       for (size_t k = 0; k < raw.size(); ++k) {
         bf16 b{};
-        b.data = raw[k];
+        std::memcpy(&b, &raw[k], sizeof(b));
         out[k] = to_float(b);
       }
       return out;
@@ -1122,9 +1124,7 @@ std::vector<SenseVoiceWindowOutput> SenseVoiceHipEncoder::encode_lfr_steps(
       // Prefix x[1] (emotion) & x[2] (acoustic event)
       for (int p = 0; p < 2; ++p) {
         const bf16* src_p = h_out.data() + (b_off + 1 + p) * kSvHiddenDim;
-        for (int c = 0; c < kSvHiddenDim; ++c) {
-          res.prefix_bf16[p * kSvHiddenDim + c] = src_p[c].data;
-        }
+        std::memcpy(res.prefix_bf16.data() + p * kSvHiddenDim, src_p, kSvHiddenDim * sizeof(bf16));
       }
       // Mean-pool ONLY the newly matured acoustic rows [pool_lo_rel, pool_hi_rel)
       const int cnt = std::max(1, sp.pool_hi_rel - sp.pool_lo_rel);
@@ -1134,7 +1134,8 @@ std::vector<SenseVoiceWindowOutput> SenseVoiceHipEncoder::encode_lfr_steps(
         for (int pos = sp.pool_lo_rel; pos < sp.pool_hi_rel; ++pos) {
           acc += to_float(h_out[(b_off + pos) * kSvHiddenDim + c]);
         }
-        res.acoustic_bf16[c] = to_bf16(acc * inv_cnt).data;
+        const bf16 pooled = to_bf16(acc * inv_cnt);
+        std::memcpy(&res.acoustic_bf16[c], &pooled, sizeof(pooled));
       }
     }
   }
@@ -1184,9 +1185,7 @@ SenseVoiceWindowOutput SenseVoiceHipEncoder::encode_single_window(
 
   for (int p = 0; p < 2; ++p) {
     const bf16* src_p = h_out.data() + static_cast<size_t>(1 + p) * kSvHiddenDim;
-    for (int c = 0; c < kSvHiddenDim; ++c) {
-      res.prefix_bf16[p * kSvHiddenDim + c] = src_p[c].data;
-    }
+    std::memcpy(res.prefix_bf16.data() + p * kSvHiddenDim, src_p, kSvHiddenDim * sizeof(bf16));
   }
   const int p_hi = std::max(kSvPrefixTokens + 1, L_actual - std::max(0, lookahead_lfr));
   const int p_lo = std::max(kSvPrefixTokens, p_hi - std::max(1, pool_count));
@@ -1196,7 +1195,8 @@ SenseVoiceWindowOutput SenseVoiceHipEncoder::encode_single_window(
     for (int pos = p_lo; pos < p_hi; ++pos) {
       acc += to_float(h_out[static_cast<size_t>(pos) * kSvHiddenDim + c]);
     }
-    res.acoustic_bf16[c] = to_bf16(acc * inv_cnt).data;
+    const bf16 pooled = to_bf16(acc * inv_cnt);
+    std::memcpy(&res.acoustic_bf16[c], &pooled, sizeof(pooled));
   }
   return res;
 }
@@ -1291,13 +1291,13 @@ SenseVoiceFullOutput SenseVoiceHipEncoder::encode_full_lfr_features(
   for (int p = 0; p < 2; ++p) {
     const bf16* src = h_out.data() + static_cast<size_t>(1 + p) * kSvHiddenDim;
     uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(p) * kSvHiddenDim;
-    for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+    std::memcpy(dst, src, kSvHiddenDim * sizeof(bf16));
   }
   // Rows 2..2+n_ac-1 = x[4..4+n_ac-1]
   for (int t = 0; t < n_ac; ++t) {
     const bf16* src = h_out.data() + static_cast<size_t>(kSvPrefixTokens + t) * kSvHiddenDim;
     uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(2 + t) * kSvHiddenDim;
-    for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+    std::memcpy(dst, src, kSvHiddenDim * sizeof(bf16));
   }
   return out;
 }
@@ -1371,12 +1371,12 @@ std::vector<SenseVoiceFullOutput> SenseVoiceHipEncoder::encode_batch_lfr_feature
       for (int p = 0; p < 2; ++p) {
         const bf16* src = h_out.data() + (b_off + 1 + p) * kSvHiddenDim;
         uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(p) * kSvHiddenDim;
-        for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+        std::memcpy(dst, src, kSvHiddenDim * sizeof(bf16));
       }
       for (int t = 0; t < n_ac; ++t) {
         const bf16* src = h_out.data() + (b_off + kSvPrefixTokens + t) * kSvHiddenDim;
         uint16_t* dst = out.frames_bf16.data() + static_cast<size_t>(2 + t) * kSvHiddenDim;
-        for (int c = 0; c < kSvHiddenDim; ++c) dst[c] = src[c].data;
+        std::memcpy(dst, src, kSvHiddenDim * sizeof(bf16));
       }
     }
   }
