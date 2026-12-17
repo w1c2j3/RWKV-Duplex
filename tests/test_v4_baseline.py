@@ -65,6 +65,34 @@ def test_tts_emotion_parser_and_playback_fifo() -> None:
     print("[PASS] test_tts_emotion_parser_and_playback_fifo")
 
 
+def test_vocal_demo_local_engine() -> None:
+    from tempfile import TemporaryDirectory
+    from scripts.run_v4_vocal_demo import engine_command, parse_args
+
+    with TemporaryDirectory(prefix="v4 demo ") as root:
+        models = Path(root)
+        for name in (
+            "duplex_v4_cli",
+            "rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth",
+            "sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors",
+            "v42_ctrl_360ms_miss8/ctrl_adapter_best.pth",
+            "v42_ctrl_360ms_miss8/ctrl_miss_best.pth",
+            "v4_stage_b_content_frozen/content_proj_best.pth",
+        ):
+            path = models / name
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+        cli = str(models / "duplex_v4_cli")
+        args = parse_args(["--models-dir", root, "--cli-bin", cli])
+        cmd = engine_command(args)
+        assert cmd[:3] == [cli, "--mode", "serve-stdio"]
+        for flag in ("--model", "--vocab", "--sensevoice", "--ctrl-adapter", "--ctrl-miss", "--content-proj"):
+            assert Path(cmd[cmd.index(flag) + 1]).is_file()
+        assert "--arbiter-v2" in cmd and "--sv-tokens" not in cmd
+        assert args.out_prefix != "v4_stage_b_zero_asr_demo"
+    print("[PASS] test_vocal_demo_local_engine")
+
+
 def test_cmake_targets_and_python_syntax() -> None:
     cmake_txt = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     for target in (
@@ -103,5 +131,6 @@ if __name__ == "__main__":
     test_stage_b_zero_asr_timeline_audit()
     test_zero_asr_tool_cache_key_isolation()
     test_tts_emotion_parser_and_playback_fifo()
+    test_vocal_demo_local_engine()
     test_cmake_targets_and_python_syntax()
     print("\nALL_V4_STAGE_B_BASELINE_TESTS_PASSED")

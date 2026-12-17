@@ -28,7 +28,12 @@ struct DualStateConfig {
   int content_hidden_dim = 4096;
   bool use_emo_branch = true;
   bool use_prosody_branch = true;     // V4.2: explicit 8-dim causal prosody (auto zero-safe for v1 .pth)
-  std::string cmix_sparse = "no-fc";  // MI250 B=1,T=1 sparse FFN acceleration ("off" or "no-fc")
+#ifdef RWKV_USE_HIP
+  std::string cmix_sparse = "no-fc";  // MI250 sparse FFN acceleration
+#else
+  // The CUDA sparse path can produce different states on identical audio replays.
+  std::string cmix_sparse = "off";
+#endif
   int hop_lfr = 6;                    // 6 = 360ms, 4 = 240ms
   int lookahead_lfr = 0;              // 0 = strict causal, 1 = +60ms
   float soft_duck_gain = 0.35f;       // V4.2: TTS volume gain during ambiguous 1st-tick barge-in confirm

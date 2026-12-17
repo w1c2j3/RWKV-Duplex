@@ -33,6 +33,8 @@
 
 namespace fs = std::filesystem;
 
+static_assert(sizeof(bf16) == sizeof(uint16_t), "Expected 16-bit BF16 storage");
+
 namespace {
 
 using rwkv_bf16_training::BlockBackwardState;
@@ -297,7 +299,7 @@ struct ContentTrainEngine {
         const int32_t tok = std::clamp(sys_tokens[pos + t], 0, V - 1);
         const uint16_t* src = view.cpu_emb_ln0_bf16 + static_cast<size_t>(tok) * C;
         bf16* dst = h_chunk.data() + static_cast<size_t>(t) * C;
-        for (int c = 0; c < C; ++c) dst[c].data = src[c];
+        std::memcpy(dst, src, C * sizeof(bf16));
       }
       gpu_check(cudaMemcpyAsync(d_x0.p, h_chunk.data(),
                                 static_cast<size_t>(T_c) * C * sizeof(bf16),
@@ -372,7 +374,7 @@ struct ContentTrainEngine {
           const int32_t clamped = std::clamp(tid, 0, V - 1);
           const uint16_t* src = view.cpu_emb_ln0_bf16 + static_cast<size_t>(clamped) * C;
           bf16* dst = h_x0.data() + static_cast<size_t>(row) * C;
-          for (int c = 0; c < C; ++c) dst[c].data = src[c];
+          std::memcpy(dst, src, C * sizeof(bf16));
           tok_at_pos.push_back(clamped);
           sup_at_pos.push_back(is_sup ? 1 : 0);
         }
@@ -563,7 +565,10 @@ bool run_g0_b_self_test(const std::string& model_pth,
   const int n_ac = 10;  // 10 raw 60ms frames -> 5 acoustic stacks + 1 emo/evt stack = 6 stacks (+ BOS/EOS = 8 audio slots)
   tr.audio_frames = static_cast<uint32_t>(2 + n_ac);
   tr.audio_bf16.resize(static_cast<size_t>(tr.audio_frames) * 512);
-  for (auto& u : tr.audio_bf16) u = to_bf16(nd(rng)).data;
+  for (auto& u : tr.audio_bf16) {
+    const bf16 sample = to_bf16(nd(rng));
+    std::memcpy(&u, &sample, sizeof(sample));
+  }
   tr.mid_tokens = encode_i32(tok, "\n\nAssistant: <think");
   tr.target_tokens = encode_i32(tok, ">\n</think>\n[轻松]成都今天天气不错呀！\n\n");
   samp.turns.push_back(tr);

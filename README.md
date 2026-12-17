@@ -29,8 +29,10 @@ cd RWKV-Duplex
 全部必要权重托管在 [`RWKV-Agent-Lab/RWKV-Duplex`](https://huggingface.co/RWKV-Agent-Lab/RWKV-Duplex)：
 
 ```bash
-huggingface-cli login
-huggingface-cli download RWKV-Agent-Lab/RWKV-Duplex --local-dir models
+hf auth login
+hf download RWKV-Agent-Lab/RWKV-Duplex --local-dir models
+# 发声演示还需公开的 CustomVoice，用于合成测试输入和可选参考音色
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
 ```
 
 下载完成后 `models/` 目录结构：
@@ -54,6 +56,23 @@ cmake --build build -j 16 --target duplex_extract_ctrl duplex_train_ctrl duplex_
 
 ## 4. 验收自检与 100% 零 ASR 闭环发声测试
 
+### 本机 NVIDIA 快速复现
+
+在仓库根目录执行。以下编译参数适用于 RTX PRO 6000 Blackwell、CUDA 13.5 和 GCC 15，其他显卡可将 `120` 换为 `native`。已完成上面的编译时可跳过前两条命令。
+
+```bash
+cmake -S . -B build -DRWKV_GPU_BACKEND=CUDA -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_CXX_COMPILER=g++-15 -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-15
+cmake --build build -j 12 --target duplex_v4_cli
+.venv/bin/python scripts/run_v4_vocal_demo.py --gpu-id 0
+```
+
+发声脚本使用 Python 3.12、PyTorch 2.9.1、`faster-qwen3-tts==0.3.2`、`qwen-tts==0.1.1`、`numpy` 和 `requests`。核心推理由本机 `build/duplex_v4_cli --mode serve-stdio` 完成。本机 CUDA 默认使用 `--cmix-sparse off`，避免稀疏 FFN 在音频回放时引入状态差异。原来的远端 HIP 配置可用 `--ssh-host mi250-1` 启用。
+
+脚本用合成语音按 80 ms 分块模拟五轮对话，包含联网工具、附和与打断。时间线按音频进度和估算的首音延迟生成，不代表麦克风端到端实测。默认优先使用三月七参考录音，权重包未附带这些录音时自动用 Vivian 合成参考音频，再由 Base 发声。输出为 `demos/v4_local_mix.wav`、`demos/v4_local_stereo.wav`（左用户、右助手）和 `demos/v4_local_timeline.json`。可用 `--out-prefix` 更换前缀。
+
+### 分项自检
+
 ```bash
 # 1. G0 (S_ctrl) & G0-B (S_content) 数值梯度 + 训推一致 + 回滚自检
 LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH ./build/duplex_train_ctrl \
@@ -61,7 +80,8 @@ LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH ./build/duplex_train_ctrl \
 LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH ./build/duplex_train_content \
   --model models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth --vocab src/rwkv/rwkv_vocab_v20230424.txt --self-test-only
 
-# 2. 纯零 ASR 黄金三轮音频记忆回滚验收（S_confirmed 回滚误差 = 0.00000000，0% CTC ASR）
+# 2. 生成三轮合成测试输入，随后用原生 CLI 验证音频记忆回滚
+.venv/bin/python scripts/run_v4_vocal_demo.py --gpu-id 0 --prepare-only
 RWKV_HIP_ADAPTER_OPT=1 LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH ./build/duplex_v4_cli \
   --mode golden-audio \
   --model models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth \
@@ -70,13 +90,13 @@ RWKV_HIP_ADAPTER_OPT=1 LD_LIBRARY_PATH=/opt/rocm/lib:$LD_LIBRARY_PATH ./build/du
   --ctrl-adapter models/v42_ctrl_360ms_miss8/ctrl_adapter_best.pth \
   --ctrl-miss models/v42_ctrl_360ms_miss8/ctrl_miss_best.pth \
   --content-proj models/v4_stage_b_content_frozen/content_proj_best.pth \
-  --json golden_audio_3.jsonl --cmix-sparse no-fc
+  --json build/v4_inputs/golden_audio_3.jsonl
 
 # 3. 运行纯零 ASR 基线验证测试
-python3 tests/test_v4_baseline.py
+.venv/bin/python tests/test_v4_baseline.py
 
 # 4. 运行 100% 零 ASR 全双工闭环发声测试并录制 24kHz WAV
-python3 scripts/run_v4_vocal_demo.py --gpu-id 0
+.venv/bin/python scripts/run_v4_vocal_demo.py --gpu-id 0
 ```
 
 ---
