@@ -215,10 +215,10 @@ HIP_VISIBLE_DEVICES=0 HSA_XNACK=0 ~/rwkv-duplex-v4/build/duplex_v4_cli \
 
 通过新增的纯 C++/HIP `--mode serve-stdio` 实时接口（[duplex_v4_cli.cpp](../cpp_v4/thinker/duplex_v4_cli.cpp)）与闭环测试脚本 [run_v4_vocal_demo.py](../scripts/run_v4_vocal_demo.py)，用自然男声（`Qwen3-TTS-CustomVoice dylan`）与三月七音色克隆（`Qwen3-TTS-Base`）在 `mi250-1` 上完成 5 幕全双工闭环发声测试，导出 24kHz 可听录音：
 
-- **最终零抢话混音录音（70.06s）**：[v4_live_duplex_demo_mix.wav](../demos/v4_live_duplex_demo_mix.wav)
-- **分轨双声道录音（左=用户 / 右=三月七）**：[v4_live_duplex_demo_stereo.wav](../demos/v4_live_duplex_demo_stereo.wav)
-- **优化前抢话对照录音（V4.1c，66.40s）**：[v4_live_duplex_demo_v41c_before_mix.wav](../demos/v4_live_duplex_demo_v41c_before_mix.wav)
-- **毫秒级全链路事件与概率轨迹**：[v4_live_duplex_demo_timeline.json](../demos/v4_live_duplex_demo_timeline.json)
+- **最终零抢话混音录音（70.06s）**：`demos/v4_live_duplex_demo_mix.wav`（本地音频，未入库）
+- **分轨双声道录音（左=用户 / 右=三月七）**：`demos/v4_live_duplex_demo_stereo.wav`（本地音频，未入库）
+- **优化前抢话对照录音（V4.1c，66.40s）**：`demos/v4_live_duplex_demo_v41c_before_mix.wav`（本地音频，未入库）
+- **毫秒级全链路事件与概率轨迹**：`demos/v4_live_duplex_demo_timeline.json`（已归档于标签 `archive/v3-and-v4-hybrid-20261217`）
 
 关键实测表现：
 - **第 1 轮（`0.4s–15.7s`）**：句中 `850ms` 犹豫停顿 `S_ctrl` 100% 忍住（`P(KL)=0.999–1.000`）；问完后 `350.7ms` 触发 `P(TC)=0.995`，真实联网 Open-Meteo 查出成都小雨 `2.6–9.3°C` 并口语播报。
@@ -312,9 +312,9 @@ HIP_VISIBLE_DEVICES=0 HSA_XNACK=0 ~/rwkv-duplex-v4/build/duplex_v4_cli \
 ### 10.4 V4.2 升级版真发声全双工完整录音与本地权重归档
 
 使用 V4.2 冠军权重 + Soft Volume Ducking + 5 态上下文在本地 RTX 5070 Ti + 远端 `mi250-1` 实录 68.45s 闭环对话：
-- **V4.2 最终混音录音（68.45s）**：[v42_live_duplex_demo_mix.wav](../demos/v42_live_duplex_demo_mix.wav)
-- **V4.2 分轨双声道录音**：[v42_live_duplex_demo_stereo.wav](../demos/v42_live_duplex_demo_stereo.wav)
-- **V4.2 毫秒级轨迹 JSON**：[v42_live_duplex_demo_timeline.json](../demos/v42_live_duplex_demo_timeline.json)
+- **V4.2 最终混音录音（68.45s）**：`demos/v42_live_duplex_demo_mix.wav`（本地音频，未入库）
+- **V4.2 分轨双声道录音**：`demos/v42_live_duplex_demo_stereo.wav`（本地音频，未入库）
+- **V4.2 毫秒级轨迹 JSON**：`demos/v42_live_duplex_demo_timeline.json`（已归档于标签 `archive/v3-and-v4-hybrid-20261217`）
 - **实测波形审计**：峰值 `0.8415`（零削波）、**全程零非预期抢话重叠**、5/5 轮回滚误差 `0.0`、实时 `S_ctrl` 单步延迟 **`p50 = 16.58 ms`**；场景 1 稳住 `850ms` 犹豫停顿并真联网查成都小雨；场景 2 对 **`1.15s` 多词附和「嗯嗯，好的。」** 在 `9.76s–10.16s` 触发柔和 **Soft Volume Ducking（`0.35 → 1.0`）** 且全程不误断；场景 3 实质抢话 `P(BI)=0.991` 触发 `20ms` 余弦淡出与状态回滚；场景 5 两段加班吐槽触发 `SPECULATIVE_TC_CANCELLED`（`parity_diff=0.0`）后 `615.9ms` 精准接话 `[关切]` 回复。
 
 **本地同步并完成 SHA-256 比特一致校验的 V4.2 晋级权重**：

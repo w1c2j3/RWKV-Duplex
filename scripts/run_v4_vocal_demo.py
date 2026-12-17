@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Closed-Loop Audible Full-Duplex Vocal Test against LIVE MI250 C++/HIP V4 Engine.
+"""Closed-Loop Audible Full-Duplex Zero-ASR Vocal Test against LIVE MI250 C++/HIP V4.2 + Stage B Engine.
 
-Runs a 100% genuine, frame-by-frame closed-loop vocal conversation:
+Runs a 100% genuine, frame-by-frame closed-loop vocal conversation (ZERO CTC ASR):
   - User voice: Qwen3-TTS-12Hz-1.7B-CustomVoice (speaker="dylan", natural Mandarin male)
   - Assistant voice: Qwen3-TTS-12Hz-1.7B-Base (March 7th / 三月七 voice clone bank)
   - Full-Duplex Brain: LIVE pure C++/HIP `duplex_v4_cli --mode serve-stdio` on `mi250-1`
-      * S_ctrl: 360ms SenseVoice BF16 + AudioAdapter + EmoEvtProj + RWKV-7 2.9B + S_ctrl-only MiSS-r8
-      * ASR: C++/HIP SenseVoice-Small Greedy CTC
-      * S_content: 100% pristine v3-merged RWKV-7 2.9B (adapter=nullptr) + DSH tools + S_confirmed rollback
+      * S_ctrl: 360ms SenseVoice 24-LFR HIP Graph + 8d Prosody/F0 + EmoEvtProj + RWKV-7 2.9B + S_ctrl MiSS-r8
+      * S_content: 100% ZERO-ASR 57MB ContentAudioProjector + 100% Frozen RWKV-7 2.9B (adapter=nullptr) + DSH tools + S_confirmed audio-memory rollback
   - Live Tools: Open-Meteo live weather & search via `py_duplex/dsh_live_tools.py`
 
 Outputs playable 24kHz WAV recordings + millisecond-accurate JSON timeline in `demos/`.
@@ -369,17 +368,17 @@ class TimelineRecorder:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="V4.2 Live Closed-Loop Full-Duplex Vocal Demo")
+    ap = argparse.ArgumentParser(description="V4.2 + Stage B Pure Zero-ASR Live Closed-Loop Full-Duplex Vocal Demo")
     ap.add_argument("--gpu-id", type=int, default=0)
     ap.add_argument("--ctrl-adapter", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth")
     ap.add_argument("--ctrl-miss", default="$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth")
-    ap.add_argument("--content-proj", default="")
+    ap.add_argument("--content-proj", default="$HOME/rwkv-duplex-v4/runs/exp_stageb_b2_champion_w3/content_proj_best.pth")
     ap.add_argument("--content-miss", default="")
     ap.add_argument("--cli-bin", default="~/rwkv-duplex-v4/repo/build_hip/duplex_v4_cli")
     ap.add_argument("--lookahead-lfr", type=int, default=0)
     ap.add_argument("--sv-left-ctx", type=int, default=24)
     ap.add_argument("--cmix-sparse", default="no-fc")
-    ap.add_argument("--out-prefix", default="v42_live_duplex_demo")
+    ap.add_argument("--out-prefix", default="v4_stage_b_zero_asr_demo")
     args = ap.parse_args()
     zero_asr_mode = bool(args.content_proj)
 
