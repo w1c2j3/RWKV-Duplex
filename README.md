@@ -20,17 +20,16 @@
 ## 1. 下载代码与子模块
 
 ```bash
-git clone --recurse-submodules git@github.com:w1c2j3/RWKV-Duplex.git
+git clone --recurse-submodules https://github.com/w1c2j3/RWKV-Duplex.git
 cd RWKV-Duplex
 ```
 
-## 2. 下载必要权重（HuggingFace 私有仓库，仅权重、无数据集）
+## 2. 下载必要权重（HuggingFace 开源仓库，仅权重、无数据集）
 
-全部必要权重托管在 [`RWKV-Agent-Lab/RWKV-Duplex`](https://huggingface.co/RWKV-Agent-Lab/RWKV-Duplex)：
+全部必要权重托管在 [`RWKV-Agent-Lab/RWKV-Duplex-OpenSource`](https://huggingface.co/RWKV-Agent-Lab/RWKV-Duplex-OpenSource)：
 
 ```bash
-hf auth login
-hf download RWKV-Agent-Lab/RWKV-Duplex --local-dir models
+hf download RWKV-Agent-Lab/RWKV-Duplex-OpenSource --local-dir models
 # 发声演示还需公开的 CustomVoice，用于合成测试输入和可选参考音色
 hf download Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --local-dir models/Qwen3-TTS-12Hz-1.7B-CustomVoice
 ```

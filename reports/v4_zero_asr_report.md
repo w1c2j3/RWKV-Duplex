@@ -83,7 +83,7 @@
 
 ---
 
-## 6. HuggingFace 晋级必要权重（`RWKV-Agent-Lab/RWKV-Duplex`）与复现命令
+## 6. HuggingFace 晋级必要权重（`RWKV-Agent-Lab/RWKV-Duplex-OpenSource`）与复现命令
 
 | 权重路径 | 体积 | SHA-256（前 16 位） | 用途 |
 | :--- | :---: | :---: | :--- |
@@ -95,7 +95,7 @@
 
 ```bash
 # 1. 下载全部必要权重（无任何训练数据）
-huggingface-cli download RWKV-Agent-Lab/RWKV-Duplex --local-dir models
+hf download RWKV-Agent-Lab/RWKV-Duplex-OpenSource --local-dir models
 
 # 2. 编译纯 C++/HIP (或 -DRWKV_GPU_BACKEND=CUDA) 零 PyTorch 二进制
 cmake -S . -B build -DRWKV_GPU_BACKEND=HIP -DCMAKE_BUILD_TYPE=Release
