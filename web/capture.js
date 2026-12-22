@@ -17,7 +17,7 @@ class Capture extends AudioWorkletProcessor {
       this.samples[this.index++] = Math.max(-1, Math.min(1, this.sum / this.count)) * 32767;
       this.sum = this.count = 0;
       if (this.index === this.samples.length) {
-        this.port.postMessage(this.samples);
+        this.port.postMessage(new Int16Array(this.samples));
         this.index = 0;
       }
     }
