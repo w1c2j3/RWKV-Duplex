@@ -35,3 +35,11 @@ pure_rwkv_v2/data_raw/
 *.tgz
 *.wav
 *.npz
+
+# Flutter mobile app caches & local build artifacts
+mobile_app/.dart_tool/
+mobile_app/.flutter-plugins-dependencies
+mobile_app/build/
+mobile_app/android/.gradle/
+mobile_app/android/local.properties
+mobile_app/packages/rwkv_mobile_flutter/
