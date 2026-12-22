@@ -554,6 +554,25 @@ __global__ void sv_ctc_argmax_bf16_kernel(
   if (tid == 0) out_ids[row] = s_idx[0];
 }
 
+// Extracts x[1:3] -> d_prefix_out[1024] and mean-pools x[p_lo..p_hi) -> d_acoustic_out[512] on GPU.
+__global__ void sv_extract_window_pool_bf16_kernel(
+    const bf16* __restrict__ d_x,
+    int p_lo,
+    int p_hi,
+    bf16* __restrict__ d_acoustic_out,
+    bf16* __restrict__ d_prefix_out) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= kSvHiddenDim) return;
+  d_prefix_out[c] = d_x[static_cast<size_t>(1) * kSvHiddenDim + c];
+  d_prefix_out[kSvHiddenDim + c] = d_x[static_cast<size_t>(2) * kSvHiddenDim + c];
+  const int cnt = (p_hi > p_lo) ? (p_hi - p_lo) : 1;
+  float acc = 0.0f;
+  for (int pos = p_lo; pos < p_hi; ++pos) {
+    acc += to_float(d_x[static_cast<size_t>(pos) * kSvHiddenDim + c]);
+  }
+  d_acoustic_out[c] = to_bf16(acc / static_cast<float>(cnt));
+}
+
 template <typename T>
 void upload_vec(DeviceBuffer<T>& dst, const std::vector<T>& src, const char* lbl) {
   dst.resize(src.size(), lbl);
@@ -660,7 +679,8 @@ struct SenseVoiceHipEncoder::Impl {
 
   ~Impl() { destroy_single_graph(); }
 
-  explicit Impl(const std::string& st_path_in, int max_b) : max_batch(std::max(1, max_b)) {
+  explicit Impl(const std::string& st_path_in, int max_b, bool load_ctc, bool load_tp_encoders)
+      : max_batch(std::max(1, max_b)) {
     std::string st_path = st_path_in;
     if (std::filesystem::is_directory(st_path)) {
       st_path = (std::filesystem::path(st_path) / "sensevoice_encoder_512.safetensors").string();
@@ -690,14 +710,16 @@ struct SenseVoiceHipEncoder::Impl {
     upload_vec(after_norm_w, st.load_f32("encoder.after_norm.weight"), "sv after_norm_w");
     upload_vec(after_norm_b, st.load_f32("encoder.after_norm.bias"), "sv after_norm_b");
 
-    tp_encoders.resize(num_tp);
-    for (int i = 0; i < num_tp; ++i) {
-      tp_encoders[i].load(st, "encoder.tp_encoders." + std::to_string(i) + ".", kSvHiddenDim);
+    if (load_tp_encoders && num_tp > 0) {
+      tp_encoders.resize(num_tp);
+      for (int i = 0; i < num_tp; ++i) {
+        tp_encoders[i].load(st, "encoder.tp_encoders." + std::to_string(i) + ".", kSvHiddenDim);
+      }
+      upload_vec(tp_norm_w, st.load_f32("encoder.tp_norm.weight"), "sv tp_norm_w");
+      upload_vec(tp_norm_b, st.load_f32("encoder.tp_norm.bias"), "sv tp_norm_b");
     }
-    upload_vec(tp_norm_w, st.load_f32("encoder.tp_norm.weight"), "sv tp_norm_w");
-    upload_vec(tp_norm_b, st.load_f32("encoder.tp_norm.bias"), "sv tp_norm_b");
 
-    if (st.has("ctc.weight") && st.has("ctc.bias")) {
+    if (load_ctc && st.has("ctc.weight") && st.has("ctc.bias")) {
       auto cb = st.load_f32("ctc.bias");
       auto cw = st.load_bf16("ctc.weight");
       ctc_vocab = static_cast<int>(cb.size());
@@ -774,10 +796,12 @@ struct SenseVoiceHipEncoder::Impl {
       run_block(stream, B, L, blk, d_x.p, true, vmask, d_x.p);
     }
     sv_ln_bf16_kernel<<<rows, 256, 0, stream>>>(d_x.p, after_norm_w.p, after_norm_b.p, d_x.p, kSvHiddenDim);
-    for (const auto& blk : tp_encoders) {
-      run_block(stream, B, L, blk, d_x.p, true, vmask, d_x.p);
+    if (!tp_encoders.empty()) {
+      for (const auto& blk : tp_encoders) {
+        run_block(stream, B, L, blk, d_x.p, true, vmask, d_x.p);
+      }
+      sv_ln_bf16_kernel<<<rows, 256, 0, stream>>>(d_x.p, tp_norm_w.p, tp_norm_b.p, d_x.p, kSvHiddenDim);
     }
-    sv_ln_bf16_kernel<<<rows, 256, 0, stream>>>(d_x.p, tp_norm_w.p, tp_norm_b.p, d_x.p, kSvHiddenDim);
   }
 
   // Runs full 70-layer SAN-M encoder on host batch `h_in [B, L, 560]` with `h_valid [B, L]`.
@@ -901,8 +925,9 @@ struct SenseVoiceHipEncoder::Impl {
   }
 };
 
-SenseVoiceHipEncoder::SenseVoiceHipEncoder(const std::string& safetensors_path, int max_batch)
-    : impl_(std::make_unique<Impl>(safetensors_path, max_batch)) {}
+SenseVoiceHipEncoder::SenseVoiceHipEncoder(
+    const std::string& safetensors_path, int max_batch, bool load_ctc, bool load_tp_encoders)
+    : impl_(std::make_unique<Impl>(safetensors_path, max_batch, load_ctc, load_tp_encoders)) {}
 
 SenseVoiceHipEncoder::~SenseVoiceHipEncoder() = default;
 
@@ -1199,6 +1224,49 @@ SenseVoiceWindowOutput SenseVoiceHipEncoder::encode_single_window(
     std::memcpy(&res.acoustic_bf16[c], &pooled, sizeof(pooled));
   }
   return res;
+}
+
+void SenseVoiceHipEncoder::encode_single_window_to_device(
+    const std::array<float, kSvLfrDim>* lfr_ptr,
+    int num_lfr,
+    int pool_count,
+    int lookahead_lfr,
+    bf16* d_acoustic_out,
+    bf16* d_prefix_out,
+    cudaStream_t stream) {
+  if (!lfr_ptr || num_lfr <= 0) {
+    gpu_check(cudaMemsetAsync(d_acoustic_out, 0, kSvHiddenDim * sizeof(bf16), stream), "sv zero ac");
+    gpu_check(cudaMemsetAsync(d_prefix_out, 0, kSvHiddenDim * 2 * sizeof(bf16), stream), "sv zero pr");
+    return;
+  }
+
+  const int L_actual = std::min(kSvMaxSeqLen, kSvPrefixTokens + num_lfr);
+  const int L_pad = (L_actual <= 28) ? 28 : ((L_actual <= 62) ? 62 : L_actual);
+  std::vector<bf16> h_in(static_cast<size_t>(L_pad) * kSvLfrDim, to_bf16(0.0f));
+  std::vector<uint8_t> h_valid(static_cast<size_t>(L_pad), 0);
+  for (int pos = 0; pos < L_actual; ++pos) {
+    h_valid[pos] = 1;
+    const float* src_row = (pos < kSvPrefixTokens)
+                               ? (impl_->query_prefix.data() + static_cast<size_t>(pos) * kSvLfrDim)
+                               : lfr_ptr[pos - kSvPrefixTokens].data();
+    const float* pe_row = impl_->sinusoidal_pe.data() +
+                          static_cast<size_t>(std::min(pos, impl_->max_pe_len - 1)) * kSvLfrDim;
+    bf16* dst_row = h_in.data() + static_cast<size_t>(pos) * kSvLfrDim;
+    for (int c = 0; c < kSvLfrDim; ++c) {
+      dst_row[c] = to_bf16(src_row[c] * impl_->xscale + pe_row[c]);
+    }
+  }
+
+  if (L_pad <= 62) {
+    impl_->encode_single_graph_gpu(stream, L_pad, h_in, h_valid);
+  } else {
+    impl_->encode_batch_gpu(stream, 1, L_actual, h_in, &h_valid);
+  }
+
+  const int p_hi = std::max(kSvPrefixTokens + 1, L_actual - std::max(0, lookahead_lfr));
+  const int p_lo = std::max(kSvPrefixTokens, p_hi - std::max(1, pool_count));
+  sv_extract_window_pool_bf16_kernel<<<(kSvHiddenDim + 255) / 256, 256, 0, stream>>>(
+      impl_->d_x.p, p_lo, p_hi, d_acoustic_out, d_prefix_out);
 }
 
 std::vector<int32_t> SenseVoiceHipEncoder::decode_full_lfr_ctc_ids(

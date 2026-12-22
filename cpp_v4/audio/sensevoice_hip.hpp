@@ -41,7 +41,9 @@ struct SenseVoiceFullOutput {
 class SenseVoiceHipEncoder {
  public:
   explicit SenseVoiceHipEncoder(const std::string& safetensors_path,
-                                int max_batch = 64);
+                                int max_batch = 64,
+                                bool load_ctc = true,
+                                bool load_tp_encoders = true);
   ~SenseVoiceHipEncoder();
 
   SenseVoiceHipEncoder(const SenseVoiceHipEncoder&) = delete;
@@ -88,6 +90,17 @@ class SenseVoiceHipEncoder {
       int num_lfr,
       int pool_count,
       int lookahead_lfr,
+      cudaStream_t stream = nullptr);
+
+  // Same math as `encode_single_window`, but pools and writes directly into GPU buffers
+  // (`d_acoustic_out[512]` and `d_prefix_out[1024]`) without any D2H/CPU/H2D roundtrip or sync!
+  void encode_single_window_to_device(
+      const std::array<float, kSvLfrDim>* lfr_ptr,
+      int num_lfr,
+      int pool_count,
+      int lookahead_lfr,
+      bf16* d_acoustic_out,
+      bf16* d_prefix_out,
       cudaStream_t stream = nullptr);
 
   // Full-utterance single-pass GPU encoding + greedy CTC token IDs (Stage A Hybrid content text, ~6ms).

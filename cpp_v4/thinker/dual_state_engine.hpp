@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -21,13 +22,18 @@ struct DualStateConfig {
   std::string sv_tokens_txt;          // optional CTC tokens.txt for Stage A Hybrid
   std::string ctrl_adapter_pth;       // ctrl_adapter_best.pth
   std::string ctrl_miss_pth;          // optional S_ctrl-only MiSS adapter (.pth)
-  // Stage B True Zero-ASR Content Branch (Audio -> RWKV-7 2.9B S_content directly, NO CTC ASR!)
-  std::string content_proj_pth;       // content_proj_best.pth (14.69M FP32 projector)
-  std::string content_miss_pth;       // optional S_content MiSS adapter (.pth)
-  int content_stack_k = 2;            // 2x temporal stacking -> 120ms (8.33 Hz) per audio token
-  int content_hidden_dim = 4096;
+  // Stage B True Zero-ASR Content Branch (Audio -> RWKV-7 S_content directly, NO CTC ASR!)
+  std::string content_proj_pth;       // content_proj_best.pth
+  std::string content_miss_pth;       // optional S_content MiSS/NoRA adapter (.pth)
+  int content_stack_k = 0;            // 0 = auto-detect from content_proj_pth (default 2 -> 120ms/tok)
+  int content_hidden_dim = 0;         // 0 = auto-detect from content_proj_pth (4096 for 2.9B, 2048 for 1.5B)
+  int ctrl_hidden_dim = 0;            // 0 = auto-detect from ctrl_adapter_pth (2048 for 2.9B, 1024 for 1.5B)
   bool use_emo_branch = true;
   bool use_prosody_branch = true;     // V4.2: explicit 8-dim causal prosody (auto zero-safe for v1 .pth)
+  bool use_wkv32 = true;              // false = FP16 WKV state (halves state VRAM)
+  bool gpu_embedding = false;         // false = keep emb+ln0 on CPU RAM (saves 256-320 MiB VRAM at B=1)
+  bool offload_snapshot_states = true;// keep read-only S_sys & S_pre_turn snapshots in host RAM (-24..40 MiB VRAM)
+  bool load_sv_tp_encoders = true;    // false = skip SenseVoice 20-layer tp_encoders (-121 MiB, for 50L ablation)
 #ifdef RWKV_USE_HIP
   std::string cmix_sparse = "no-fc";  // MI250 sparse FFN acceleration
 #else
@@ -107,6 +113,9 @@ class DualStateDuplexEngine {
 
   void reset_session();
 
+  // Updates S_sys with a new character/persona system prompt (~15ms) and resets session cleanly.
+  void set_system_prompt(const std::string& system_prompt);
+
   // Feeds one 20ms (320-sample) or 80ms (1280-sample) 16kHz mono float PCM chunk.
   // Advances S_ctrl at hop_lfr cadence (or event-driven on speaking-period voice onset).
   CtrlDecision push_audio_16k(const float* pcm_16k, size_t num_samples, AgentState agent_state);
@@ -125,26 +134,34 @@ class DualStateDuplexEngine {
     std::vector<SpokenSegment> segments;
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
+    double first_segment_ms = 0.0;
     int generated_tokens = 0;
     int audio_tokens = 0;
     bool zero_asr = false;
   };
 
+  // Optional callback invoked immediately whenever a complete spoken clause/sentence is decoded.
+  // Return false to abort remaining token decoding early.
+  using SegmentCallback = std::function<bool(const SpokenSegment&)>;
+
   TurnOutput run_content_turn(const std::string& user_text,
                               int max_tokens = 220,
-                              float temperature = 0.55f);
+                              float temperature = 0.55f,
+                              SegmentCallback on_segment = nullptr);
 
   // Stage B True Zero-ASR: runs S_content directly from raw 16kHz PCM audio embeddings (NO CTC ASR!).
   TurnOutput run_content_turn_audio(const float* pcm_16k,
                                     size_t num_samples,
                                     int max_tokens = 220,
-                                    float temperature = 0.45f);
+                                    float temperature = 0.45f,
+                                    SegmentCallback on_segment = nullptr);
 
   // Stage B Zero-ASR from pre-extracted SenseVoice [2 + L_ac, 512] BF16 features (for offline V4CB eval).
   TurnOutput run_content_turn_sv_features(const uint16_t* frames_bf16,
                                           int total_frames,
                                           int max_tokens = 220,
-                                          float temperature = 0.45f);
+                                          float temperature = 0.45f,
+                                          SegmentCallback on_segment = nullptr);
 
   // Phase B1 Zero-ASR Dictation Decode (greedy, zero state -> B1 system prompt -> audio embeds -> text).
   // NEVER calls SenseVoice CTC head! Used for official AISHELL-1 test CER% benchmarking.
@@ -160,7 +177,8 @@ class DualStateDuplexEngine {
                                  bool ok,
                                  const std::string& result_text,
                                  int max_tokens = 220,
-                                 float temperature = 0.55f);
+                                 float temperature = 0.55f,
+                                 SegmentCallback on_segment = nullptr);
 
   // Full-utterance Stage A Hybrid CTC ASR via the loaded C++/HIP SenseVoiceHipEncoder.
   struct AsrResult {
@@ -184,6 +202,9 @@ class DualStateDuplexEngine {
 
   uint64_t current_epoch() const noexcept;
   const std::vector<ConfirmedTurn>& confirmed_history() const noexcept;
+  int model_layers() const noexcept;
+  int model_hidden_size() const noexcept;
+  double gpu_vram_used_mib() const noexcept;
 
  private:
   struct Impl;

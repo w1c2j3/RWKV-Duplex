@@ -618,6 +618,7 @@ int main(int argc, char** argv) {
   int max_files = 0;      // 0 = all
   int val_pct = 10;       // 10% held-out sessions
   bool add_hard_negs = true;
+  bool load_tp_encoders = true;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -634,6 +635,7 @@ int main(int argc, char** argv) {
     else if (a == "--max-files") max_files = std::stoi(need("--max-files"));
     else if (a == "--val-pct") val_pct = std::stoi(need("--val-pct"));
     else if (a == "--no-hard-negs") add_hard_negs = false;
+    else if (a == "--no-sv-tp") load_tp_encoders = false;
   }
   if (sv_path.empty() || data_dir.empty() || out_dir.empty()) {
     std::cerr << "Usage: duplex_extract_ctrl --sensevoice <st> --data-dir <smoothconv> --out-dir <dir> "
@@ -657,7 +659,7 @@ int main(int argc, char** argv) {
   std::printf("[extract] Found %zu paired WAV+JSON files | hop_lfr=%d (%dms) lookahead=%d sv_left_ctx=%d\n",
               wav_files.size(), hop_lfr, hop_lfr * 60, lookahead_lfr, sv_left_ctx);
 
-  v4::SenseVoiceHipEncoder sv(sv_path, /*max_batch=*/64);
+  v4::SenseVoiceHipEncoder sv(sv_path, /*max_batch=*/64, /*load_ctc=*/false, load_tp_encoders);
   sv.set_left_ctx_lfr(sv_left_ctx);
 
   std::vector<uint32_t> tr_lens, va_lens;

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -158,6 +159,72 @@ std::string render_confirmed_turn_block(const ConfirmedTurn& turn) {
          "\n\nAssistant: <think></think>" + ans + "\n\n";
 }
 
+struct HostStateSnapshot {
+  bool valid = false;
+  bool advanced = false;
+  bool wkv32 = false;
+  std::string effective_key;
+  std::string adapter_identity;
+  std::string initial_state_identity = "zero";
+  std::vector<uint16_t> shift;
+  std::vector<uint16_t> wkv_state;
+  std::vector<float> wkv_state32;
+  std::vector<int> elapsed;
+
+  void capture(const rwkv7_server::GenerationState& src) {
+    valid = true;
+    advanced = src.advanced;
+    wkv32 = src.wkv32;
+    effective_key = src.effective_key;
+    adapter_identity = src.adapter_identity;
+    initial_state_identity = src.initial_state_identity;
+    shift.resize(src.shift.n);
+    if (!shift.empty()) {
+      gpu_check(cudaMemcpy(shift.data(), src.shift.p, shift.size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost), "snap cap shift");
+    }
+    wkv_state.resize(src.wkv_state.n);
+    if (!wkv_state.empty()) {
+      gpu_check(cudaMemcpy(wkv_state.data(), src.wkv_state.p, wkv_state.size() * sizeof(uint16_t),
+                           cudaMemcpyDeviceToHost), "snap cap wkv16");
+    }
+    wkv_state32.resize(src.wkv_state32.n);
+    if (!wkv_state32.empty()) {
+      gpu_check(cudaMemcpy(wkv_state32.data(), src.wkv_state32.p, wkv_state32.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost), "snap cap wkv32");
+    }
+    elapsed.resize(src.elapsed.n);
+    if (!elapsed.empty()) {
+      gpu_check(cudaMemcpy(elapsed.data(), src.elapsed.p, elapsed.size() * sizeof(int),
+                           cudaMemcpyDeviceToHost), "snap cap elapsed");
+    }
+  }
+
+  void restore(rwkv7_server::GenerationState& dst) const {
+    if (!valid) return;
+    if (!shift.empty()) {
+      gpu_check(cudaMemcpy(dst.shift.p, shift.data(), shift.size() * sizeof(uint16_t),
+                           cudaMemcpyHostToDevice), "snap res shift");
+    }
+    if (!wkv_state.empty()) {
+      gpu_check(cudaMemcpy(dst.wkv_state.p, wkv_state.data(), wkv_state.size() * sizeof(uint16_t),
+                           cudaMemcpyHostToDevice), "snap res wkv16");
+    }
+    if (!wkv_state32.empty()) {
+      gpu_check(cudaMemcpy(dst.wkv_state32.p, wkv_state32.data(), wkv_state32.size() * sizeof(float),
+                           cudaMemcpyHostToDevice), "snap res wkv32");
+    }
+    if (!elapsed.empty()) {
+      gpu_check(cudaMemcpy(dst.elapsed.p, elapsed.data(), elapsed.size() * sizeof(int),
+                           cudaMemcpyHostToDevice), "snap res elapsed");
+    }
+    dst.advanced = advanced;
+    dst.effective_key = effective_key;
+    dst.adapter_identity = adapter_identity;
+    dst.initial_state_identity = initial_state_identity;
+  }
+};
+
 }  // namespace
 
 struct DualStateDuplexEngine::Impl {
@@ -181,13 +248,15 @@ struct DualStateDuplexEngine::Impl {
   // SenseVoice CTC tokens table (optional Stage A Hybrid ASR)
   std::vector<std::string> sv_tokens;
 
-  // 5 independent recurrent states sharing ONE 2.9B v3-merged weight!
+  // Recurrent states sharing ONE RWKV-7 backbone weight (read-only snapshots offloaded to RAM when enabled).
   rwkv7_server::GenerationState s_ctrl;
   rwkv7_server::GenerationState s_sys;
   rwkv7_server::GenerationState s_confirmed;
   rwkv7_server::GenerationState s_pre_turn;
   rwkv7_server::GenerationState s_content;
-  rwkv7_server::DeviceLogits logits_ctrl;
+  HostStateSnapshot s_sys_host;
+  HostStateSnapshot s_pre_turn_host;
+  // Single shared DeviceLogits (reuses one HalfArena + cublasLt workspace across S_ctrl & S_content!)
   rwkv7_server::DeviceLogits logits_content;
   rwkv7_server::SamplerPenaltyState sampler_state;
 
@@ -239,9 +308,12 @@ struct DualStateDuplexEngine::Impl {
       throw std::runtime_error("DualStateDuplexEngine: failed to load vocab " + cfg.vocab_txt);
     }
 
-    // 2. Load SenseVoice C++/HIP BF16 Encoder
+    // 2. Load SenseVoice C++/HIP BF16 Encoder (skip unused 25 MiB CTC head in pure Zero-ASR mode)
     if (!cfg.sensevoice_st.empty()) {
-      sensevoice = std::make_unique<SenseVoiceHipEncoder>(cfg.sensevoice_st, /*max_batch=*/8);
+      const bool need_ctc = !cfg.sv_tokens_txt.empty();
+      sensevoice = std::make_unique<SenseVoiceHipEncoder>(
+          cfg.sensevoice_st, /*max_batch=*/8, /*load_ctc=*/need_ctc,
+          /*load_tp_encoders=*/cfg.load_sv_tp_encoders);
       sensevoice->set_left_ctx_lfr(cfg.sv_left_ctx_lfr);
     }
 
@@ -261,32 +333,48 @@ struct DualStateDuplexEngine::Impl {
       }
     }
 
-    // 3. Load SINGLE RWKV-7 2.9B v3-merged backend (shared across ALL states!)
+    // 3. Load SINGLE RWKV-7 backend (shared across ALL states!).
+    // Keep emb+ln0 on CPU RAM by default at B=1 (saves 256-320 MiB VRAM with <0.02ms/tok H2D).
+#ifndef _WIN32
+    if (cfg.gpu_embedding) {
+      setenv("RWKV_GPU_EMBEDDING", "1", 1);
+      setenv("RWKV_HIP_GPU_EMB", "1", 1);
+    } else {
+      setenv("RWKV_GPU_EMBEDDING", "0", 0);
+      setenv("RWKV_HIP_GPU_EMB", "0", 0);
+    }
+#endif
     backend = std::make_unique<rwkv7_server::ModelBackend>(
-        cfg.model_pth, /*use_wkv32=*/true, /*chunk_load=*/true, cfg.cmix_sparse);
+        cfg.model_pth, /*use_wkv32=*/cfg.use_wkv32, /*chunk_load=*/true, cfg.cmix_sparse);
 
-    // 4. Load Control Branch weights (`AudioAdapter + EmoEvtProj + ProsodyProj + AgentStateEmb + TurnHead`)
+    // 4. Load Control Branch weights in inference-only BF16 mode (zero grads/AdamW/cuBLAS handle)
     CtrlHeadConfig hcfg{};
+    if (!cfg.ctrl_adapter_pth.empty()) {
+      hcfg = CtrlBranchModule::peek_pth_config(cfg.ctrl_adapter_pth);
+    }
     hcfg.model_dim = backend->hidden_size();
+    if (cfg.ctrl_hidden_dim > 0) hcfg.hidden_dim = cfg.ctrl_hidden_dim;
     hcfg.use_emo_branch = cfg.use_emo_branch;
-    hcfg.use_prosody_branch = cfg.use_prosody_branch;
+    hcfg.use_prosody_branch = cfg.use_prosody_branch && hcfg.use_prosody_branch;
+    hcfg.training_mode = false;
     ctrl = std::make_unique<CtrlBranchModule>(hcfg, 12345);
     if (!cfg.ctrl_adapter_pth.empty()) {
       ctrl->load_pth(cfg.ctrl_adapter_pth);
     }
 
-    // 5. Optional S_ctrl-only MiSS adapter (NEVER bound to S_content / S_confirmed / S_sys!)
+    // 5. Optional S_ctrl-only MiSS/NoRA adapter (NEVER bound to S_content / S_confirmed / S_sys!)
     if (!cfg.ctrl_miss_pth.empty()) {
       auto pkg = rwkv7_miss::load_package(cfg.ctrl_miss_pth);
       ctrl_miss_handle = std::make_shared<rwkv7_miss::AdapterHandle>(pkg, pkg->scale);
     }
 
-    // 5b. Stage B Zero-ASR ContentAudioProjector + optional S_content MiSS adapter
+    // 5b. Stage B Zero-ASR ContentAudioProjector (inference-only BF16 mode) + optional S_content adapter
     if (!cfg.content_proj_pth.empty()) {
-      ContentProjectorConfig pcfg{};
-      pcfg.stack_k = cfg.content_stack_k;
-      pcfg.hidden_dim = cfg.content_hidden_dim;
+      ContentProjectorConfig pcfg = ContentAudioProjector::peek_pth_config(cfg.content_proj_pth);
+      if (cfg.content_stack_k > 0) pcfg.stack_k = cfg.content_stack_k;
+      if (cfg.content_hidden_dim > 0) pcfg.hidden_dim = cfg.content_hidden_dim;
       pcfg.model_dim = backend->hidden_size();
+      pcfg.training_mode = false;
       content_proj = std::make_unique<ContentAudioProjector>(pcfg, 20261217);
       content_proj->load_pth(cfg.content_proj_pth);
     }
@@ -307,31 +395,93 @@ struct DualStateDuplexEngine::Impl {
     sampler_state = rwkv7_server::make_sampler_penalties(backend->vocab_size(), 1);
 
     // 6. Initialize & prefill immutable System state `S_sys` (binds content_miss_handle if configured)
-    s_sys = backend->create_state(1);
+    s_ctrl = backend->create_state(1);
+    s_confirmed = backend->create_state(1);
+    s_content = backend->create_state(1);
+    if (!cfg.offload_snapshot_states) {
+      s_sys = backend->create_state(1);
+      s_pre_turn = backend->create_state(1);
+    }
     if (content_miss_handle) {
-      rwkv7_server::bind_adapter(s_sys, content_miss_handle);
-      backend->prepare_adapter(s_sys);
+      rwkv7_server::bind_adapter(s_confirmed, content_miss_handle);
+      backend->prepare_adapter(s_confirmed);
+      rwkv7_server::bind_adapter(s_content, content_miss_handle);
+      backend->prepare_adapter(s_content);
+      if (!cfg.offload_snapshot_states) {
+        rwkv7_server::bind_adapter(s_sys, content_miss_handle);
+        backend->prepare_adapter(s_sys);
+        rwkv7_server::bind_adapter(s_pre_turn, content_miss_handle);
+        backend->prepare_adapter(s_pre_turn);
+      }
     }
     const std::string sys_block = "System: " + clean_chat_text(cfg.system_prompt) + "\n\n";
     const auto sys_toks = encode_i64(tokenizer, sys_block);
-    backend->forward_prefill({sys_toks}, s_sys, logits_content);
-
-    s_ctrl = backend->create_state(1);
-    s_confirmed = backend->create_state(1);
-    s_pre_turn = backend->create_state(1);
-    s_content = backend->create_state(1);
-    if (content_miss_handle) {
-      for (auto* stp : {&s_confirmed, &s_pre_turn, &s_content}) {
-        rwkv7_server::bind_adapter(*stp, content_miss_handle);
-        backend->prepare_adapter(*stp);
-      }
+    if (cfg.offload_snapshot_states) {
+      backend->forward_prefill({sys_toks}, s_confirmed, logits_content);
+      s_sys_host.capture(s_confirmed);
+    } else {
+      backend->forward_prefill({sys_toks}, s_sys, logits_content);
     }
 
     reset_session();
   }
 
+  void restore_sys_to(rwkv7_server::GenerationState& dst) {
+    if (cfg.offload_snapshot_states) {
+      s_sys_host.restore(dst);
+    } else {
+      backend->copy_state_slice(s_sys, 0, dst, 0, 1);
+      dst.advanced = s_sys.advanced;
+    }
+  }
+
+  void save_pre_turn_from(const rwkv7_server::GenerationState& src) {
+    if (cfg.offload_snapshot_states) {
+      s_pre_turn_host.capture(src);
+    } else {
+      backend->copy_state_slice(src, 0, s_pre_turn, 0, 1);
+      s_pre_turn.advanced = src.advanced;
+    }
+  }
+
+  void restore_pre_turn_to(rwkv7_server::GenerationState& dst) {
+    if (cfg.offload_snapshot_states) {
+      s_pre_turn_host.restore(dst);
+    } else {
+      backend->copy_state_slice(s_pre_turn, 0, dst, 0, 1);
+      dst.advanced = s_pre_turn.advanced;
+    }
+  }
+
   ~Impl() {
     if (stream) (void)cudaStreamDestroy(stream);
+  }
+
+  void prefill_system_state(const std::string& prompt) {
+    cfg.system_prompt = prompt.empty() ? default_march7th_system_prompt() : prompt;
+    const std::string sys_block = "System: " + clean_chat_text(cfg.system_prompt) + "\n\n";
+    const auto sys_toks = encode_i64(tokenizer, sys_block);
+    if (cfg.offload_snapshot_states) {
+      s_confirmed = backend->create_state(1);
+      if (content_miss_handle) {
+        rwkv7_server::bind_adapter(s_confirmed, content_miss_handle);
+        backend->prepare_adapter(s_confirmed);
+      }
+      backend->forward_prefill({sys_toks}, s_confirmed, logits_content);
+      s_sys_host.capture(s_confirmed);
+    } else {
+      s_sys = backend->create_state(1);
+      if (content_miss_handle) {
+        rwkv7_server::bind_adapter(s_sys, content_miss_handle);
+        backend->prepare_adapter(s_sys);
+      }
+      backend->forward_prefill({sys_toks}, s_sys, logits_content);
+    }
+  }
+
+  void set_system_prompt(const std::string& prompt) {
+    prefill_system_state(prompt);
+    reset_session();
   }
 
   void reset_session() {
@@ -340,12 +490,10 @@ struct DualStateDuplexEngine::Impl {
       rwkv7_server::bind_adapter(s_ctrl, ctrl_miss_handle);
       backend->prepare_adapter(s_ctrl);
     }
-    backend->copy_state_slice(s_sys, 0, s_confirmed, 0, 1);
-    backend->copy_state_slice(s_sys, 0, s_pre_turn, 0, 1);
-    backend->copy_state_slice(s_sys, 0, s_content, 0, 1);
-    s_confirmed.advanced = s_sys.advanced;
-    s_pre_turn.advanced = s_sys.advanced;
-    s_content.advanced = s_sys.advanced;
+    restore_sys_to(s_confirmed);
+    save_pre_turn_from(s_confirmed);
+    backend->copy_state_slice(s_confirmed, 0, s_content, 0, 1);
+    s_content.advanced = s_confirmed.advanced;
 
     stream_lfr_state.reset();
     prosody_state.reset();
@@ -471,15 +619,12 @@ struct DualStateDuplexEngine::Impl {
       pcm_step_buf.erase(pcm_step_buf.begin(), pcm_step_buf.begin() + static_cast<ptrdiff_t>(step_samp));
     }
 
-    const auto sv_out = sensevoice->encode_single_window(
-        lfr_buffer.data() + win_lo, win_len, pool_cnt, cfg.lookahead_lfr, stream);
+    sensevoice->encode_single_window_to_device(
+        lfr_buffer.data() + win_lo, win_len, pool_cnt, cfg.lookahead_lfr,
+        d_ac.p, d_pr.p, stream);
     last_ctrl_lfr = total_lfr_pushed - cfg.lookahead_lfr;
 
-    // Upload single step features -> AudioAdapter + EmoEvtProj + ProsodyProj + AgentStateEmb -> forward_embeds -> TurnHead
-    gpu_check(cudaMemcpyAsync(d_ac.p, sv_out.acoustic_bf16.data(), kSvAcousticDim * sizeof(bf16),
-                              cudaMemcpyHostToDevice, stream), "ds cp ac");
-    gpu_check(cudaMemcpyAsync(d_pr.p, sv_out.prefix_bf16.data(), kSvPrefixDim * sizeof(bf16),
-                              cudaMemcpyHostToDevice, stream), "ds cp pr");
+    // Upload prosody + agent_state -> CtrlBranch -> forward_embeds -> TurnHead (zero mid-step GPU<->CPU roundtrip!)
     gpu_check(cudaMemcpyAsync(d_pros.p, pros8.data(), kCtrlProsodyDim * sizeof(float),
                               cudaMemcpyHostToDevice, stream), "ds cp pros");
     const uint8_t ag_byte = static_cast<uint8_t>(eff_ag);
@@ -487,7 +632,7 @@ struct DualStateDuplexEngine::Impl {
 
     ctrl->forward_inputs_f16(stream, d_ac.p, d_pr.p, d_ag.p, 1, d_z_f16.p,
                              false, false, d_pros.p);
-    backend->forward_embeds(d_z_f16.p, 1, 1, /*apply_ln0=*/true, s_ctrl, logits_ctrl, d_h_f16.p, stream);
+    backend->forward_embeds(d_z_f16.p, 1, 1, /*apply_ln0=*/true, s_ctrl, logits_content, d_h_f16.p, stream);
     ctrl->forward_head_from_f16(stream, d_h_f16.p, 1, d_logits5.p);
 
     float h_l5[kNumCtrlClasses]{};
@@ -631,7 +776,10 @@ struct DualStateDuplexEngine::Impl {
     return dec;
   }
 
-  TurnOutput run_content_turn(const std::string& user_text, int max_tokens, float temperature) {
+  TurnOutput run_content_turn(const std::string& user_text,
+                              int max_tokens,
+                              float temperature,
+                              SegmentCallback on_segment = nullptr) {
     if (turn_active) {
       finalize_or_abort_turn(/*aborted=*/false);
     }
@@ -647,10 +795,9 @@ struct DualStateDuplexEngine::Impl {
     acked_segments.clear();
     contiguous_acked = 0;
 
-    // 1. Snapshot S_confirmed -> S_pre_turn & S_content (<0.2ms)
-    backend->copy_state_slice(s_confirmed, 0, s_pre_turn, 0, 1);
+    // 1. Snapshot S_confirmed -> S_pre_turn & S_content (<1ms)
+    save_pre_turn_from(s_confirmed);
     backend->copy_state_slice(s_confirmed, 0, s_content, 0, 1);
-    s_pre_turn.advanced = s_confirmed.advanced;
     s_content.advanced = s_confirmed.advanced;
 
     // Reset sampler repetition penalty history cleanly for new turn
@@ -664,7 +811,8 @@ struct DualStateDuplexEngine::Impl {
     backend->forward_prefill({prompt_ids}, s_content, logits_content);
     const double prefill_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return decode_after_prefill(prefill_ms, 0, /*zero_asr=*/false, max_tokens, temperature);
+    return decode_after_prefill(prefill_ms, 0, /*zero_asr=*/false, max_tokens, temperature,
+                                std::move(on_segment));
   }
 
   // Projects SenseVoice [2 + L_ac, 512] BF16 features into pre-LN0 FP16 embeddings `[N_aud, C]` on GPU!
@@ -696,7 +844,8 @@ struct DualStateDuplexEngine::Impl {
                                           int total_frames,
                                           int max_tokens,
                                           float temperature,
-                                          double extra_enc_ms = 0.0) {
+                                          double extra_enc_ms = 0.0,
+                                          SegmentCallback on_segment = nullptr) {
     if (turn_active) {
       finalize_or_abort_turn(/*aborted=*/false);
     }
@@ -704,7 +853,7 @@ struct DualStateDuplexEngine::Impl {
     const auto t0 = std::chrono::steady_clock::now();
     const int n_aud = project_sv_features_to_f16(frames_bf16, total_frames);
     if (n_aud <= 0) {
-      return run_content_turn("嗯", max_tokens, temperature);
+      return run_content_turn("嗯", max_tokens, temperature, std::move(on_segment));
     }
 
     ++turn_epoch;
@@ -722,9 +871,8 @@ struct DualStateDuplexEngine::Impl {
     acked_segments.clear();
     contiguous_acked = 0;
 
-    backend->copy_state_slice(s_confirmed, 0, s_pre_turn, 0, 1);
+    save_pre_turn_from(s_confirmed);
     backend->copy_state_slice(s_confirmed, 0, s_content, 0, 1);
-    s_pre_turn.advanced = s_confirmed.advanced;
     s_content.advanced = s_confirmed.advanced;
 
     sampler_state = rwkv7_server::make_sampler_penalties(backend->vocab_size(), 1);
@@ -740,13 +888,15 @@ struct DualStateDuplexEngine::Impl {
     const double prefill_ms =
         extra_enc_ms +
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return decode_after_prefill(prefill_ms, n_aud, /*zero_asr=*/true, max_tokens, temperature);
+    return decode_after_prefill(prefill_ms, n_aud, /*zero_asr=*/true, max_tokens, temperature,
+                                std::move(on_segment));
   }
 
   TurnOutput run_content_turn_audio(const float* pcm_16k,
                                     size_t num_samples,
                                     int max_tokens,
-                                    float temperature) {
+                                    float temperature,
+                                    SegmentCallback on_segment = nullptr) {
     if (!sensevoice || !pcm_16k || num_samples == 0) {
       throw std::runtime_error("run_content_turn_audio: missing SenseVoice encoder or empty PCM");
     }
@@ -757,7 +907,7 @@ struct DualStateDuplexEngine::Impl {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return run_content_turn_sv_features(sv_full.frames_bf16.data(),
                                         2 + sv_full.num_acoustic,
-                                        max_tokens, temperature, enc_ms);
+                                        max_tokens, temperature, enc_ms, std::move(on_segment));
   }
 
   std::string dictate_zero_asr_from_features(const uint16_t* frames_bf16,
@@ -815,7 +965,8 @@ struct DualStateDuplexEngine::Impl {
                                  bool ok,
                                  const std::string& result_text,
                                  int max_tokens,
-                                 float temperature) {
+                                 float temperature,
+                                 SegmentCallback on_segment = nullptr) {
     if (!turn_active) {
       throw std::runtime_error("continue_after_tool called without active turn");
     }
@@ -844,7 +995,8 @@ struct DualStateDuplexEngine::Impl {
     backend->forward_prefill({prompt_ids}, s_content, logits_content);
     const double prefill_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return decode_after_prefill(prefill_ms, 0, active_is_audio_turn, max_tokens, temperature);
+    return decode_after_prefill(prefill_ms, 0, active_is_audio_turn, max_tokens, temperature,
+                                std::move(on_segment));
   }
 
   AsrResult transcribe_pcm_16k(const float* pcm_16k, size_t num_samples) {
@@ -880,7 +1032,8 @@ struct DualStateDuplexEngine::Impl {
                                   int audio_tokens,
                                   bool zero_asr,
                                   int max_tokens,
-                                  float temperature) {
+                                  float temperature,
+                                  SegmentCallback on_segment = nullptr) {
     const auto t1 = std::chrono::steady_clock::now();
 
     rwkv7_server::GenerateOptions opts{};
@@ -896,6 +1049,135 @@ struct DualStateDuplexEngine::Impl {
     std::string raw_gen;
     int gen_cnt = 0;
     static const char* kStops[] = {"</tool_call>", "<EOD>", "✿", "\nUser:", "\nSystem:"};
+
+    // Real-time clause streaming state (active only when `on_segment` is set).
+    // Strictly waits for `</think>`, guards against `<tool_call>` JSON, extracts `[tone]`,
+    // then flushes spoken clauses immediately on sentence/clause boundaries.
+    bool after_think = false;
+    bool tone_parsed = false;
+    bool is_probably_tool = false;
+    bool stream_aborted = false;
+    size_t body_scan_pos = 0;
+    std::string stream_emotion = "自然";
+    std::vector<SpokenSegment> streamed_segs;
+    double first_segment_ms = 0.0;
+
+    auto emit_stream_piece = [&](const std::string& piece) -> bool {
+      if (piece.empty()) return true;
+      SpokenSegment seg;
+      seg.turn_id = active_turn_id;
+      seg.seg_idx = static_cast<int>(streamed_segs.size());
+      seg.emotion = stream_emotion;
+      seg.text = piece;
+      if (streamed_segs.empty()) {
+        first_segment_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+      }
+      streamed_segs.push_back(seg);
+      if (on_segment && !on_segment(seg)) {
+        stream_aborted = true;
+        return false;
+      }
+      return true;
+    };
+
+    auto try_emit_stream_segments = [&]() {
+      if (!on_segment || stream_aborted || is_probably_tool) return;
+      if (!after_think) {
+        const size_t et = raw_gen.find("</think>");
+        if (et == std::string::npos) return;
+        after_think = true;
+        body_scan_pos = et + 8;
+      }
+      if (body_scan_pos > raw_gen.size()) body_scan_pos = raw_gen.size();
+      while (body_scan_pos < raw_gen.size() &&
+             (raw_gen[body_scan_pos] == ' ' || raw_gen[body_scan_pos] == '\t' ||
+              raw_gen[body_scan_pos] == '\r' || raw_gen[body_scan_pos] == '\n')) {
+        ++body_scan_pos;
+      }
+      if (body_scan_pos >= raw_gen.size()) return;
+
+      if (!tone_parsed) {
+        const char ch = raw_gen[body_scan_pos];
+        if (ch == '<') {
+          is_probably_tool = true;
+          return;
+        }
+        if (ch == '[') {
+          const size_t rb = raw_gen.find(']', body_scan_pos + 1);
+          if (rb == std::string::npos) {
+            if (utf8_char_count(raw_gen.substr(body_scan_pos)) <= 6) return;
+            tone_parsed = true;
+          } else {
+            const std::string tag_cand = raw_gen.substr(body_scan_pos, rb - body_scan_pos + 1);
+            std::string dummy_rest;
+            const std::string emo = extract_tone_tag(tag_cand, dummy_rest);
+            if (dummy_rest.empty() && tag_cand == ("[" + emo + "]")) {
+              stream_emotion = emo;
+              body_scan_pos = rb + 1;
+              while (body_scan_pos < raw_gen.size() &&
+                     (raw_gen[body_scan_pos] == ' ' || raw_gen[body_scan_pos] == '\t' ||
+                      raw_gen[body_scan_pos] == '\r' || raw_gen[body_scan_pos] == '\n')) {
+                ++body_scan_pos;
+              }
+            }
+            tone_parsed = true;
+          }
+        } else {
+          tone_parsed = true;
+        }
+      }
+      if (!tone_parsed || body_scan_pos >= raw_gen.size()) return;
+
+      static const char* kStrongDelims[] = {"。", "！", "？", "!", "?"};
+      static const char* kClauseDelims[] = {"，", "；", "：", "、"};
+
+      size_t i = body_scan_pos;
+      while (i < raw_gen.size()) {
+        size_t dl = 0;
+        bool is_strong = false;
+        for (const char* d : kStrongDelims) {
+          const size_t len = std::strlen(d);
+          if (i + len <= raw_gen.size() && raw_gen.compare(i, len, d) == 0) {
+            dl = len;
+            is_strong = true;
+            break;
+          }
+        }
+        if (dl == 0) {
+          for (const char* d : kClauseDelims) {
+            const size_t len = std::strlen(d);
+            if (i + len <= raw_gen.size() && raw_gen.compare(i, len, d) == 0) {
+              dl = len;
+              break;
+            }
+          }
+        }
+        if (dl > 0) {
+          const std::string cand = trim_str(raw_gen.substr(body_scan_pos, (i + dl) - body_scan_pos));
+          const size_t n_chars = utf8_char_count(cand);
+          // Smooth natural prosody: allow an early comma break ONLY on seg 0 (>=10 chars) for low TTFA,
+          // or as a long-runaway safety valve (>=36 chars); for seg 1+, prefer complete sentences (>=6 chars)
+          // so TTS does not drop pitch & re-attack mid-sentence!
+          const size_t min_chars =
+              is_strong ? (streamed_segs.empty() ? 4u : 6u)
+                        : (streamed_segs.empty() ? 10u : 36u);
+          if (n_chars >= min_chars) {
+            if (!emit_stream_piece(cand)) return;
+            body_scan_pos = i + dl;
+            while (body_scan_pos < raw_gen.size() &&
+                   (raw_gen[body_scan_pos] == ' ' || raw_gen[body_scan_pos] == '\t')) {
+              ++body_scan_pos;
+            }
+            i = body_scan_pos;
+            continue;
+          }
+          i += dl;
+        } else {
+          ++i;
+        }
+      }
+    };
 
     for (int step = 0; step < max_tokens; ++step) {
       const int tok = rwkv7_server::sample_repetition_temperature_topk_topp(
@@ -917,7 +1199,8 @@ struct DualStateDuplexEngine::Impl {
           break;
         }
       }
-      if (stopped) break;
+      try_emit_stream_segments();
+      if (stopped || stream_aborted) break;
       backend->forward_decode({static_cast<int64_t>(tok)}, s_content, logits_content);
     }
     const auto t2 = std::chrono::steady_clock::now();
@@ -967,16 +1250,41 @@ struct DualStateDuplexEngine::Impl {
       active_segments.clear();
       acked_segments.clear();
       contiguous_acked = 0;
-      const auto sents = split_spoken_sentences(out.spoken_text);
-      for (size_t i = 0; i < sents.size(); ++i) {
-        SpokenSegment seg;
-        seg.turn_id = active_turn_id;
-        seg.seg_idx = static_cast<int>(i);
-        seg.emotion = out.emotion_tag;
-        seg.text = sents[i];
-        out.segments.push_back(seg);
-        active_segments.push_back(seg);
+      if (on_segment) {
+        if (!stream_aborted) {
+          if (after_think && tone_parsed && !is_probably_tool) {
+            const size_t safe_pos = std::min(body_scan_pos, raw_gen.size());
+            const std::string tail = clean_chat_text(raw_gen.substr(safe_pos));
+            if (!tail.empty()) {
+              (void)emit_stream_piece(tail);
+            }
+          }
+          if (streamed_segs.empty() && !out.spoken_text.empty()) {
+            stream_emotion = out.emotion_tag;
+            const auto sents = split_spoken_sentences(out.spoken_text);
+            for (const auto& s : sents) {
+              if (!emit_stream_piece(s)) break;
+            }
+          }
+        }
+        out.segments = streamed_segs;
+        active_segments = streamed_segs;
+        out.first_segment_ms = (first_segment_ms > 0.0) ? first_segment_ms : out.decode_ms;
+      } else {
+        const auto sents = split_spoken_sentences(out.spoken_text);
+        for (size_t i = 0; i < sents.size(); ++i) {
+          SpokenSegment seg;
+          seg.turn_id = active_turn_id;
+          seg.seg_idx = static_cast<int>(i);
+          seg.emotion = out.emotion_tag;
+          seg.text = sents[i];
+          out.segments.push_back(seg);
+          active_segments.push_back(seg);
+        }
+        out.first_segment_ms = out.decode_ms;
       }
+    } else {
+      out.first_segment_ms = out.decode_ms;
     }
     return out;
   }
@@ -1033,8 +1341,7 @@ struct DualStateDuplexEngine::Impl {
     }
 
     // Restore exact pre-turn state `S_pre_turn` -> `S_confirmed`
-    backend->copy_state_slice(s_pre_turn, 0, s_confirmed, 0, 1);
-    s_confirmed.advanced = s_pre_turn.advanced;
+    restore_pre_turn_to(s_confirmed);
 
     if (!confirmed_text.empty()) {
       ConfirmedTurn ct;
@@ -1052,8 +1359,7 @@ struct DualStateDuplexEngine::Impl {
       // Trim oldest history if over cap (rebuild cleanly from S_sys)
       if (static_cast<int>(history.size()) > cfg.max_history_turns) {
         history.erase(history.begin());
-        backend->copy_state_slice(s_sys, 0, s_confirmed, 0, 1);
-        s_confirmed.advanced = s_sys.advanced;
+        restore_sys_to(s_confirmed);
         for (const auto& h : history) replay_confirmed_turn(h, s_confirmed);
       }
     }
@@ -1080,8 +1386,7 @@ struct DualStateDuplexEngine::Impl {
       rwkv7_server::bind_adapter(s_ref, content_miss_handle);
       backend->prepare_adapter(s_ref);
     }
-    backend->copy_state_slice(s_sys, 0, s_ref, 0, 1);
-    s_ref.advanced = s_sys.advanced;
+    restore_sys_to(s_ref);
 
     bool any_audio = false;
     for (const auto& h : history) {
@@ -1111,6 +1416,15 @@ struct DualStateDuplexEngine::Impl {
       gpu_check(cudaMemcpy(b.data(), s_ref.wkv_state32.p, b.size() * sizeof(float), cudaMemcpyDeviceToHost),
                 "parity wkv32 b");
       for (size_t i = 0; i < a.size(); ++i) max_diff = std::max(max_diff, std::abs(a[i] - b[i]));
+    } else if (!s_confirmed.wkv32 && s_confirmed.wkv_state.n > 0) {
+      std::vector<half> a(s_confirmed.wkv_state.n), b(s_ref.wkv_state.n);
+      gpu_check(cudaMemcpy(a.data(), s_confirmed.wkv_state.p, a.size() * sizeof(half), cudaMemcpyDeviceToHost),
+                "parity wkv16 a");
+      gpu_check(cudaMemcpy(b.data(), s_ref.wkv_state.p, b.size() * sizeof(half), cudaMemcpyDeviceToHost),
+                "parity wkv16 b");
+      for (size_t i = 0; i < a.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs(__half2float(a[i]) - __half2float(b[i])));
+      }
     }
     if (s_confirmed.shift.n > 0) {
       std::vector<half> a(s_confirmed.shift.n), b(s_ref.shift.n);
@@ -1133,24 +1447,38 @@ DualStateDuplexEngine::~DualStateDuplexEngine() = default;
 
 void DualStateDuplexEngine::reset_session() { impl_->reset_session(); }
 
+void DualStateDuplexEngine::set_system_prompt(const std::string& system_prompt) {
+  impl_->set_system_prompt(system_prompt);
+}
+
 CtrlDecision DualStateDuplexEngine::push_audio_16k(
     const float* pcm_16k, size_t num_samples, AgentState agent_state) {
   return impl_->push_audio_16k(pcm_16k, num_samples, agent_state);
 }
 
 DualStateDuplexEngine::TurnOutput DualStateDuplexEngine::run_content_turn(
-    const std::string& user_text, int max_tokens, float temperature) {
-  return impl_->run_content_turn(user_text, max_tokens, temperature);
+    const std::string& user_text, int max_tokens, float temperature, SegmentCallback on_segment) {
+  return impl_->run_content_turn(user_text, max_tokens, temperature, std::move(on_segment));
 }
 
 DualStateDuplexEngine::TurnOutput DualStateDuplexEngine::run_content_turn_audio(
-    const float* pcm_16k, size_t num_samples, int max_tokens, float temperature) {
-  return impl_->run_content_turn_audio(pcm_16k, num_samples, max_tokens, temperature);
+    const float* pcm_16k,
+    size_t num_samples,
+    int max_tokens,
+    float temperature,
+    SegmentCallback on_segment) {
+  return impl_->run_content_turn_audio(pcm_16k, num_samples, max_tokens, temperature,
+                                       std::move(on_segment));
 }
 
 DualStateDuplexEngine::TurnOutput DualStateDuplexEngine::run_content_turn_sv_features(
-    const uint16_t* frames_bf16, int total_frames, int max_tokens, float temperature) {
-  return impl_->run_content_turn_sv_features(frames_bf16, total_frames, max_tokens, temperature);
+    const uint16_t* frames_bf16,
+    int total_frames,
+    int max_tokens,
+    float temperature,
+    SegmentCallback on_segment) {
+  return impl_->run_content_turn_sv_features(frames_bf16, total_frames, max_tokens, temperature,
+                                             0.0, std::move(on_segment));
 }
 
 std::string DualStateDuplexEngine::dictate_zero_asr_from_features(
@@ -1167,8 +1495,10 @@ DualStateDuplexEngine::TurnOutput DualStateDuplexEngine::continue_after_tool(
     bool ok,
     const std::string& result_text,
     int max_tokens,
-    float temperature) {
-  return impl_->continue_after_tool(tool_name, ok, result_text, max_tokens, temperature);
+    float temperature,
+    SegmentCallback on_segment) {
+  return impl_->continue_after_tool(tool_name, ok, result_text, max_tokens, temperature,
+                                    std::move(on_segment));
 }
 
 DualStateDuplexEngine::AsrResult DualStateDuplexEngine::transcribe_pcm_16k(
@@ -1192,6 +1522,22 @@ uint64_t DualStateDuplexEngine::current_epoch() const noexcept { return impl_->t
 
 const std::vector<ConfirmedTurn>& DualStateDuplexEngine::confirmed_history() const noexcept {
   return impl_->history;
+}
+
+int DualStateDuplexEngine::model_layers() const noexcept {
+  return impl_->backend ? impl_->backend->num_layers() : 0;
+}
+
+int DualStateDuplexEngine::model_hidden_size() const noexcept {
+  return impl_->backend ? impl_->backend->hidden_size() : 0;
+}
+
+double DualStateDuplexEngine::gpu_vram_used_mib() const noexcept {
+  size_t free_b = 0, total_b = 0;
+  if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= free_b) {
+    return static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
+  }
+  return 0.0;
 }
 
 }  // namespace v4

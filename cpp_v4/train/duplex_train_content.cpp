@@ -3,6 +3,7 @@
 #include "thinker/ctrl_head_ops.hpp"
 
 #include "rwkv/bf16_training/model.hpp"
+#include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include "rwkv/bf16_training/training.hpp"
@@ -187,6 +188,8 @@ struct ContentTrainEngine {
   DeviceBuffer<bf16> d_gping, d_gpong;
   DeviceBuffer<bf16> d_v_first, d_v_first_grad;
   DeviceBuffer<bf16> d_workspace;
+  DeviceBuffer<bf16> d_nora_input;
+  DeviceBuffer<float> d_nora_ds;
 
   // Dynamic compact audio slot buffers
   DeviceBuffer<bf16> d_stacked_pairs, d_z_body, d_z_compact, d_x0_aud_compact, d_dx0_aud_compact, d_dz_compact;
@@ -263,6 +266,23 @@ struct ContentTrainEngine {
     }
     if (miss_trainer) {
       miss_trainer->bind_tapes(tape_views);
+      size_t nora_in = 0, nora_rank = 0;
+      for (const auto& b : view.blocks) {
+        for (const auto& a : b.miss) {
+          if (a.a) {
+            nora_in = std::max(nora_in, static_cast<size_t>(rows_max) * a.in);
+            nora_rank = std::max(nora_rank, static_cast<size_t>(rows_max) * a.rank);
+          }
+        }
+      }
+      if (nora_in > 0) {
+        d_nora_input.resize(nora_in, "ctr nora_input");
+        d_nora_ds.resize(nora_rank, "ctr nora_ds");
+        for (auto& tv : tape_views) {
+          tv.nora_input = d_nora_input.p;
+          tv.nora_ds = d_nora_ds.p;
+        }
+      }
     }
   }
 
@@ -824,7 +844,7 @@ bool run_g0_b_self_test(const std::string& model_pth,
   std::vector<int64_t> pre64(tr.prefix_tokens.begin(), tr.prefix_tokens.end());
   backend.forward_prefill({pre64}, st, d_l_inf);
 
-  // 2) forward_utterance_f16 -> forward_embeds(T=N_aud, apply_ln0=true)
+  // 2) forward_utterance_f16 (also verify inference-only BF16 mode parity!) -> forward_embeds(T=N_aud, apply_ln0=true)
   std::vector<bf16> h_pairs;
   const int n_st = v4::ContentAudioProjector::pack_utterance_stacks(
       tr.audio_bf16.data(), static_cast<int>(tr.audio_frames), pcfg.stack_k, h_pairs);
@@ -834,7 +854,15 @@ bool run_g0_b_self_test(const std::string& model_pth,
             "g0b inf upload");
   DeviceBuffer<half> d_emb_f16;
   d_emb_f16.resize(static_cast<size_t>(n_st + 2) * view.channels, "g0b emb f16");
-  proj.forward_utterance_f16(stream, d_p_inf.p, n_st, d_emb_f16.p);
+  const std::string tmp_proj = (fs::temp_directory_path() / "g0b_infer_proj_check.pth").string();
+  proj.save_pth(tmp_proj);
+  auto pcfg_inf = v4::ContentAudioProjector::peek_pth_config(tmp_proj);
+  pcfg_inf.training_mode = false;
+  v4::ContentAudioProjector proj_inf(pcfg_inf, 20261217);
+  proj_inf.load_pth(tmp_proj);
+  std::error_code tmp_ec;
+  fs::remove(tmp_proj, tmp_ec);
+  proj_inf.forward_utterance_f16(stream, d_p_inf.p, n_st, d_emb_f16.p);
   gpu_check(cudaStreamSynchronize(stream), "g0b emb sync");
   backend.forward_embeds(d_emb_f16.p, 1, n_st + 2, /*apply_ln0=*/true, st, d_l_inf, nullptr, nullptr);
 
@@ -945,14 +973,21 @@ int main(int argc, char** argv) {
   int epochs = 2;
   int stack_k = 2;
   int hidden_dim = 4096;
+  bool hidden_dim_explicit = false;
   float lr = 3.0e-4f;
   float min_lr = 1.0e-5f;
   float weight_decay = 0.01f;
   float max_grad_norm = 1.0f;
   int warmup_steps = 150;
+  std::string adapter_method = "miss";  // "miss" or "nora" (Ortho-LoRA!)
   int miss_rank = 0;
   float miss_lr = 1.0e-4f;
   std::string miss_targets = "att.receptance.weight,att.key.weight,att.value.weight,att.output.weight";
+  bool targets_explicit = false;
+  std::string lora_init = "ortho";      // "ortho", "scaled", or "paper" (for NoRA)
+  float lr_a_mult = -1.0f;              // <0 = auto (2.0 for ortho/scaled, 1.0 for paper)
+  float adam_eps = -1.0f;               // <0 = auto (1e-10 for ortho/scaled, 1e-8 for paper)
+  bool nora_fast_bf16 = true;
   int sys_refresh_every = 10;
   int eval_every_steps = 500;
   int max_val_batches = 200;
@@ -972,21 +1007,34 @@ int main(int argc, char** argv) {
     else if (a == "--out-dir") out_dir = need("--out-dir");
     else if (a == "--sys-prompt-file") sys_prompt_file = need("--sys-prompt-file");
     else if (a == "--init-projector") init_projector_pth = need("--init-projector");
-    else if (a == "--init-miss") init_miss_pth = need("--init-miss");
+    else if (a == "--init-miss" || a == "--init-adapter") init_miss_pth = need(a.c_str());
     else if (a == "--batch-size") batch_size = std::stoi(need("--batch-size"));
     else if (a == "--max-seq-len") max_seq_len = std::stoi(need("--max-seq-len"));
     else if (a == "--accum-steps") accum_steps = std::stoi(need("--accum-steps"));
     else if (a == "--epochs") epochs = std::stoi(need("--epochs"));
     else if (a == "--stack-k") stack_k = std::stoi(need("--stack-k"));
-    else if (a == "--hidden-dim") hidden_dim = std::stoi(need("--hidden-dim"));
+    else if (a == "--hidden-dim") { hidden_dim = std::stoi(need("--hidden-dim")); hidden_dim_explicit = true; }
     else if (a == "--lr") lr = std::stof(need("--lr"));
     else if (a == "--min-lr") min_lr = std::stof(need("--min-lr"));
     else if (a == "--weight-decay") weight_decay = std::stof(need("--weight-decay"));
     else if (a == "--max-grad-norm") max_grad_norm = std::stof(need("--max-grad-norm"));
     else if (a == "--warmup-steps") warmup_steps = std::stoi(need("--warmup-steps"));
-    else if (a == "--miss-rank") miss_rank = std::stoi(need("--miss-rank"));
-    else if (a == "--miss-lr") miss_lr = std::stof(need("--miss-lr"));
-    else if (a == "--miss-targets") miss_targets = need("--miss-targets");
+    else if (a == "--adapter-method" || a == "--method") adapter_method = need(a.c_str());
+    else if (a == "--nora-rank") {
+      adapter_method = "nora";
+      miss_rank = std::stoi(need("--nora-rank"));
+    }
+    else if (a == "--miss-rank" || a == "--adapter-rank") miss_rank = std::stoi(need(a.c_str()));
+    else if (a == "--miss-lr" || a == "--adapter-lr") miss_lr = std::stof(need(a.c_str()));
+    else if (a == "--miss-targets" || a == "--adapter-targets") {
+      miss_targets = need(a.c_str());
+      targets_explicit = true;
+    }
+    else if (a == "--lora-init") lora_init = need("--lora-init");
+    else if (a == "--lr-a-mult") lr_a_mult = std::stof(need("--lr-a-mult"));
+    else if (a == "--adam-eps") adam_eps = std::stof(need("--adam-eps"));
+    else if (a == "--nora-fast-bf16") nora_fast_bf16 = true;
+    else if (a == "--no-nora-fast-bf16") nora_fast_bf16 = false;
     else if (a == "--sys-refresh-every") sys_refresh_every = std::stoi(need("--sys-refresh-every"));
     else if (a == "--eval-every") eval_every_steps = std::stoi(need("--eval-every"));
     else if (a == "--max-val-batches") max_val_batches = std::stoi(need("--max-val-batches"));
@@ -997,6 +1045,10 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  if (adapter_method == "nora" && !targets_explicit) {
+    // Full 6-target adaptation (att + ffn) by default for NoRA / Ortho-LoRA specialization
+    miss_targets = "all";
+  }
 
   if (model_pth.empty()) {
     std::fprintf(stderr, "Usage: duplex_train_content --model model.pth [--self-test-only] ...\n");
@@ -1006,10 +1058,12 @@ int main(int argc, char** argv) {
   cudaStream_t stream = nullptr;
   gpu_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
 
-  std::printf("[train_content] Loading frozen RWKV-7 2.9B BF16 model: %s\n", model_pth.c_str());
+  std::printf("[train_content] Loading frozen RWKV-7 BF16 model: %s\n", model_pth.c_str());
   rwkv_bf16_training::Model bf16_model(model_pth);
   FrozenModelView view = bf16_model.state_tuning_model_view();
   v4::UnfoldedLn0Params ln0 = v4::load_unfolded_ln0_from_pth(model_pth);
+  std::printf("[train_content] Model shape: L=%d C=%d H=%d V=%d emb_raw_rms=%.6f\n",
+              view.layers, view.channels, view.heads, view.vocab, ln0.emb_raw_centered_rms);
 
   if (self_test_only) {
     const bool ok = run_g0_b_self_test(model_pth, vocab_txt, view, ln0, stream);
@@ -1030,33 +1084,65 @@ int main(int argc, char** argv) {
               train_pool.index.size(), train_pool.paths.size(),
               val_pool.index.size(), val_pool.paths.size());
 
+  if (!init_projector_pth.empty() && !hidden_dim_explicit) {
+    const auto pk = v4::ContentAudioProjector::peek_pth_config(init_projector_pth);
+    if (pk.hidden_dim > 0) hidden_dim = pk.hidden_dim;
+    if (pk.stack_k > 0) stack_k = pk.stack_k;
+  } else if (hidden_dim <= 0) {
+    hidden_dim = view.channels;  // Auto-scale: 2048 for 1.5B, 2560 for 2.9B
+  }
+
   v4::ContentProjectorConfig pcfg{};
   pcfg.stack_k = stack_k;
   pcfg.hidden_dim = hidden_dim;
   pcfg.model_dim = view.channels;
+  pcfg.training_mode = true;
   v4::ContentAudioProjector proj(pcfg, seed);
   if (!init_projector_pth.empty()) {
     proj.load_pth(init_projector_pth);
-    std::printf("[train_content] Loaded initial projector: %s\n", init_projector_pth.c_str());
+    std::printf("[train_content] Loaded initial projector: %s (stack_k=%d, hidden=%d, model_dim=%d)\n",
+                init_projector_pth.c_str(), pcfg.stack_k, pcfg.hidden_dim, pcfg.model_dim);
   }
+
+  const bool is_nora = (adapter_method == "nora");
+  const float eff_lr_a_mult = (lr_a_mult >= 0.0f) ? lr_a_mult : (lora_init == "paper" ? 1.0f : 2.0f);
+  const float eff_adam_eps = (adam_eps > 0.0f) ? adam_eps : (lora_init == "paper" ? 1.0e-8f : 1.0e-10f);
+  const std::string adapter_best_name = is_nora ? "content_nora_best.pth" : "content_miss_best.pth";
+  const std::string adapter_last_name = is_nora ? "content_nora_last.pth" : "content_miss_last.pth";
 
   std::unique_ptr<rwkv_bf16_miss::Trainer> miss_trainer;
   if (miss_rank > 0) {
+    if (is_nora) {
+      rwkv_bf16_nora::set_fast_bf16(nora_fast_bf16);
+    }
     Json::Value mc(Json::objectValue);
-    mc["method"] = "miss";
+    mc["method"] = is_nora ? "nora" : "miss";
     mc["base_fingerprint"] = bf16_model.base_fingerprint();
     mc["seed"] = static_cast<Json::UInt64>(seed);
+    if (is_nora) {
+      mc["initialization"] = "nora_init";
+      mc["lora_init"] = lora_init;
+      mc["lr_a_mult"] = eff_lr_a_mult;
+      mc["adam_eps"] = eff_adam_eps;
+    }
     miss_trainer = std::make_unique<rwkv_bf16_miss::Trainer>(
         view, miss_rank, static_cast<float>(miss_rank), miss_targets,
         batch_size * max_seq_len, mc, stream);
     if (!init_miss_pth.empty()) {
       auto pkg = rwkv7_miss::load_package(init_miss_pth);
       miss_trainer->load_adapter(*pkg);
-      std::printf("[train_content] Loaded initial MiSS adapter: %s\n", init_miss_pth.c_str());
+      std::printf("[train_content] Loaded initial %s adapter: %s\n",
+                  adapter_method.c_str(), init_miss_pth.c_str());
     }
-    std::printf("[train_content] Enabled S_content MiSS adapter: rank=%d targets=%s params=%.2fM\n",
-                miss_rank, miss_targets.c_str(),
+    std::printf("[train_content] Enabled S_content %s adapter: rank=%d targets=%s params=%.2fM",
+                adapter_method.c_str(), miss_rank, miss_targets.c_str(),
                 static_cast<double>(miss_trainer->gradient_size()) / 1e6);
+    if (is_nora) {
+      std::printf(" (lora_init=%s lr_a_mult=%.2f adam_eps=%.1e fast_bf16=%d)",
+                  lora_init.c_str(), eff_lr_a_mult, eff_adam_eps, nora_fast_bf16 ? 1 : 0);
+    }
+    std::printf("\n");
+    if (is_nora) miss_trainer->print_adapter_health("init");
   }
 
   ContentTrainEngine eng(view, ln0, proj, miss_trainer.get(), batch_size, max_seq_len, stream);
@@ -1216,8 +1302,8 @@ int main(int argc, char** argv) {
             proj.save_pth(out_dir + "/content_proj_best.pth", bf16_model.base_fingerprint());
             if (miss_trainer) {
               std::error_code ec;
-              fs::remove(out_dir + "/content_miss_best.pth", ec);
-              miss_trainer->export_adapter(out_dir + "/content_miss_best.pth");
+              fs::remove(out_dir + "/" + adapter_best_name, ec);
+              miss_trainer->export_adapter(out_dir + "/" + adapter_best_name);
             }
           }
           std::printf("[EVAL ep %d step %llu] val_ce=%.4f val_ppl=%.3f best_ce=%.4f%s\n",
@@ -1236,19 +1322,23 @@ int main(int argc, char** argv) {
       proj.save_pth(out_dir + "/content_proj_best.pth", bf16_model.base_fingerprint());
       if (miss_trainer) {
         std::error_code ec;
-        fs::remove(out_dir + "/content_miss_best.pth", ec);
-        miss_trainer->export_adapter(out_dir + "/content_miss_best.pth");
+        fs::remove(out_dir + "/" + adapter_best_name, ec);
+        miss_trainer->export_adapter(out_dir + "/" + adapter_best_name);
       }
     }
     proj.save_pth(out_dir + "/content_proj_last.pth", bf16_model.base_fingerprint());
     if (miss_trainer) {
       std::error_code ec;
-      fs::remove(out_dir + "/content_miss_last.pth", ec);
-      miss_trainer->export_adapter(out_dir + "/content_miss_last.pth");
+      fs::remove(out_dir + "/" + adapter_last_name, ec);
+      miss_trainer->export_adapter(out_dir + "/" + adapter_last_name);
     }
     std::printf("[EPOCH %d DONE] val_ce=%.4f val_ppl=%.3f best_ce=%.4f%s\n",
                 ep, v_ce, v_ppl, best_val_ce, improved ? " *BEST*" : "");
     std::fflush(stdout);
+  }
+
+  if (miss_trainer && is_nora) {
+    miss_trainer->print_adapter_health("final");
   }
 
   // Write metrics summary JSON
@@ -1258,7 +1348,16 @@ int main(int argc, char** argv) {
     m["best_val_ppl"] = std::exp(std::min(best_val_ce, 20.0));
     m["total_opt_steps"] = static_cast<Json::UInt64>(opt_step);
     m["bad_steps"] = static_cast<Json::UInt64>(bad_steps);
+    m["adapter_method"] = adapter_method;
     m["miss_rank"] = miss_rank;
+    m["adapter_targets"] = miss_targets;
+    if (is_nora && miss_rank > 0) {
+      m["lora_init"] = lora_init;
+      m["lr_a_mult"] = eff_lr_a_mult;
+      m["adam_eps"] = eff_adam_eps;
+    }
+    m["model_layers"] = view.layers;
+    m["model_channels"] = view.channels;
     m["stack_k"] = stack_k;
     m["hidden_dim"] = hidden_dim;
     m["train_samples"] = static_cast<Json::UInt64>(train_pool.index.size());

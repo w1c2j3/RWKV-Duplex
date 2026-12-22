@@ -430,11 +430,22 @@ int run_shard_eval(const v4::DualStateConfig& cfg, const std::string& shard_path
   cudaStream_t stream = nullptr;
   rwkv_bf16_training::gpu_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "eval stream");
 
-  rwkv7_server::ModelBackend backend(cfg.model_pth, /*use_wkv32=*/true, /*chunk_load=*/true, cfg.cmix_sparse);
-  v4::CtrlHeadConfig hcfg{};
+#ifndef _WIN32
+  if (cfg.gpu_embedding) {
+    setenv("RWKV_GPU_EMBEDDING", "1", 1);
+    setenv("RWKV_HIP_GPU_EMB", "1", 1);
+  } else {
+    setenv("RWKV_GPU_EMBEDDING", "0", 0);
+    setenv("RWKV_HIP_GPU_EMB", "0", 0);
+  }
+#endif
+  rwkv7_server::ModelBackend backend(cfg.model_pth, /*use_wkv32=*/cfg.use_wkv32, /*chunk_load=*/true, cfg.cmix_sparse);
+  v4::CtrlHeadConfig hcfg = v4::CtrlBranchModule::peek_pth_config(cfg.ctrl_adapter_pth);
   hcfg.model_dim = backend.hidden_size();
+  if (cfg.ctrl_hidden_dim > 0) hcfg.hidden_dim = cfg.ctrl_hidden_dim;
   hcfg.use_emo_branch = cfg.use_emo_branch;
-  hcfg.use_prosody_branch = cfg.use_prosody_branch;
+  hcfg.use_prosody_branch = cfg.use_prosody_branch && hcfg.use_prosody_branch;
+  hcfg.training_mode = false;
   v4::CtrlBranchModule ctrl(hcfg, 12345);
   ctrl.load_pth(cfg.ctrl_adapter_pth);
 
@@ -870,6 +881,7 @@ Json::Value turn_output_to_json(const v4::DualStateDuplexEngine::TurnOutput& out
   j["tool_args_json"] = out.tool_args_json;
   j["prefill_ms"] = out.prefill_ms;
   j["decode_ms"] = out.decode_ms;
+  j["first_segment_ms"] = out.first_segment_ms;
   j["generated_tokens"] = out.generated_tokens;
   j["audio_tokens"] = out.audio_tokens;
   j["zero_asr"] = out.zero_asr;
@@ -907,6 +919,17 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
     ready["arbiter_v2"] = cfg.arbiter_v2;
     ready["sv_left_ctx_lfr"] = cfg.sv_left_ctx_lfr;
     ready["zero_asr_content"] = eng.has_zero_asr_content();
+    ready["model_layers"] = eng.model_layers();
+    ready["model_hidden_size"] = eng.model_hidden_size();
+    const size_t sl = cfg.model_pth.find_last_of("/\\");
+    const std::string mname = (sl == std::string::npos) ? cfg.model_pth : cfg.model_pth.substr(sl + 1);
+    ready["model_name"] = mname;
+    ready["quantized"] = (mname.size() >= 6 && mname.compare(mname.size() - 6, 6, ".rwkvq") == 0);
+    ready["streaming_segments"] = true;
+    ready["supports_system_prompt"] = true;
+    ready["vram_used_mib"] = std::round(eng.gpu_vram_used_mib() * 10.0) / 10.0;
+    ready["use_wkv32"] = cfg.use_wkv32;
+    ready["offload_snapshot_states"] = cfg.offload_snapshot_states;
     emit(ready);
   }
 
@@ -933,6 +956,16 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
       eng.reset_session();
       Json::Value resp(Json::objectValue);
       resp["ok"] = true;
+      emit(resp);
+    } else if (cmd == "set_system_prompt") {
+      const std::string sp = req.get("system_prompt", "").asString();
+      const auto t0 = std::chrono::steady_clock::now();
+      eng.set_system_prompt(sp);
+      Json::Value resp(Json::objectValue);
+      resp["ok"] = true;
+      resp["ms"] = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
       emit(resp);
     } else if (cmd == "step") {
       const int ag = std::clamp(req.get("agent_state", 0).asInt(), 0, v4::kNumAgentStates - 1);
@@ -969,17 +1002,55 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
       const std::string text = req.get("user_text", "").asString();
       const int max_tok = req.get("max_tokens", 220).asInt();
       const float temp = req.get("temperature", 0.45).asFloat();
-      const auto out = eng.run_content_turn(text, max_tok, temp);
+      const bool stream_mode = req.get("stream", false).asBool();
+      const auto t_req = std::chrono::steady_clock::now();
+      v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
+      if (stream_mode) {
+        cb = [&](const v4::SpokenSegment& seg) -> bool {
+          Json::Value ev(Json::objectValue);
+          ev["event"] = "segment";
+          ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
+          ev["seg_idx"] = seg.seg_idx;
+          ev["emotion"] = seg.emotion;
+          ev["text"] = seg.text;
+          ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t_req)
+                                 .count();
+          emit(ev);
+          return true;
+        };
+      }
+      const auto out = eng.run_content_turn(text, max_tok, temp, std::move(cb));
       Json::Value resp = turn_output_to_json(out);
+      if (stream_mode) resp["event"] = "turn_done";
       resp["ok"] = true;
       emit(resp);
     } else if (cmd == "begin_turn_audio") {
-      // Stage B True Zero-ASR: raw 16kHz PCM -> SenseVoice continuous features -> ContentAudioProjector -> RWKV-7 2.9B S_content!
+      // Stage B True Zero-ASR: raw 16kHz PCM -> SenseVoice continuous features -> ContentAudioProjector -> RWKV-7 S_content!
       const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString());
       const int max_tok = req.get("max_tokens", 220).asInt();
       const float temp = req.get("temperature", 0.45).asFloat();
-      const auto out = eng.run_content_turn_audio(pcm.data(), pcm.size(), max_tok, temp);
+      const bool stream_mode = req.get("stream", false).asBool();
+      const auto t_req = std::chrono::steady_clock::now();
+      v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
+      if (stream_mode) {
+        cb = [&](const v4::SpokenSegment& seg) -> bool {
+          Json::Value ev(Json::objectValue);
+          ev["event"] = "segment";
+          ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
+          ev["seg_idx"] = seg.seg_idx;
+          ev["emotion"] = seg.emotion;
+          ev["text"] = seg.text;
+          ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t_req)
+                                 .count();
+          emit(ev);
+          return true;
+        };
+      }
+      const auto out = eng.run_content_turn_audio(pcm.data(), pcm.size(), max_tok, temp, std::move(cb));
       Json::Value resp = turn_output_to_json(out);
+      if (stream_mode) resp["event"] = "turn_done";
       resp["ok"] = true;
       emit(resp);
     } else if (cmd == "tool_result") {
@@ -988,8 +1059,27 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
       const std::string tres = req.get("result", "").asString();
       const int max_tok = req.get("max_tokens", 220).asInt();
       const float temp = req.get("temperature", 0.45).asFloat();
-      const auto out = eng.continue_after_tool(tname, tok, tres, max_tok, temp);
+      const bool stream_mode = req.get("stream", false).asBool();
+      const auto t_req = std::chrono::steady_clock::now();
+      v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
+      if (stream_mode) {
+        cb = [&](const v4::SpokenSegment& seg) -> bool {
+          Json::Value ev(Json::objectValue);
+          ev["event"] = "segment";
+          ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
+          ev["seg_idx"] = seg.seg_idx;
+          ev["emotion"] = seg.emotion;
+          ev["text"] = seg.text;
+          ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t_req)
+                                 .count();
+          emit(ev);
+          return true;
+        };
+      }
+      const auto out = eng.continue_after_tool(tname, tok, tres, max_tok, temp, std::move(cb));
       Json::Value resp = turn_output_to_json(out);
+      if (stream_mode) resp["event"] = "turn_done";
       resp["ok"] = true;
       emit(resp);
     } else if (cmd == "confirm_played") {
@@ -1089,8 +1179,14 @@ int run_cer_eval(const v4::DualStateConfig& cfg, const std::string& shard_path, 
   }
   v4::DualStateDuplexEngine eng(cfg);
 
+  int stack_k = cfg.content_stack_k;
+  if (stack_k <= 0 && !cfg.content_proj_pth.empty()) {
+    stack_k = v4::ContentAudioProjector::peek_pth_config(cfg.content_proj_pth).stack_k;
+  }
+  if (stack_k <= 0) stack_k = 2;
+
   std::vector<v4::ContentSampleIndex> index;
-  v4::index_content_shard(shard_path, 0, index, cfg.content_stack_k);
+  v4::index_content_shard(shard_path, 0, index, stack_k);
   std::ifstream sf(shard_path, std::ios::binary);
   const size_t N = (max_utts > 0) ? std::min(index.size(), static_cast<size_t>(max_utts)) : index.size();
   std::printf("[cer-eval] Evaluating %zu / %zu utterances (100%% ZERO CTC ASR, greedy T=0)...\n",
@@ -1348,6 +1444,7 @@ int main(int argc, char** argv) {
   std::string wav_path, json_path, shard_path, data_dir, out_path;
   double start_sec = 0.0, end_sec = 10.0;
   int channel = 0, max_files = 12;
+  bool cmix_sparse_explicit = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -1361,18 +1458,30 @@ int main(int argc, char** argv) {
     else if (a == "--sensevoice") cfg.sensevoice_st = need("--sensevoice");
     else if (a == "--sv-tokens") cfg.sv_tokens_txt = need("--sv-tokens");
     else if (a == "--ctrl-adapter") cfg.ctrl_adapter_pth = need("--ctrl-adapter");
-    else if (a == "--ctrl-miss") cfg.ctrl_miss_pth = need("--ctrl-miss");
+    else if (a == "--ctrl-miss" || a == "--ctrl-nora") cfg.ctrl_miss_pth = need(a.c_str());
+    else if (a == "--ctrl-hidden-dim") cfg.ctrl_hidden_dim = std::stoi(need("--ctrl-hidden-dim"));
     else if (a == "--content-proj") cfg.content_proj_pth = need("--content-proj");
-    else if (a == "--content-miss") cfg.content_miss_pth = need("--content-miss");
+    else if (a == "--content-miss" || a == "--content-nora") cfg.content_miss_pth = need(a.c_str());
     else if (a == "--content-stack-k") cfg.content_stack_k = std::stoi(need("--content-stack-k"));
     else if (a == "--content-hidden-dim") cfg.content_hidden_dim = std::stoi(need("--content-hidden-dim"));
+    else if (a == "--wkv16") cfg.use_wkv32 = false;
+    else if (a == "--gpu-embedding") cfg.gpu_embedding = true;
+    else if (a == "--no-offload-snapshots") cfg.offload_snapshot_states = false;
+    else if (a == "--no-sv-tp") cfg.load_sv_tp_encoders = false;
+    else if (a == "--sys-prompt-file") {
+      std::ifstream spf(need("--sys-prompt-file"));
+      if (!spf) throw std::runtime_error("Cannot open --sys-prompt-file");
+      std::ostringstream ss;
+      ss << spf.rdbuf();
+      cfg.system_prompt = ss.str();
+    }
     else if (a == "--out") out_path = need("--out");
     else if (a == "--hop-lfr") cfg.hop_lfr = std::stoi(need("--hop-lfr"));
     else if (a == "--lookahead-lfr") cfg.lookahead_lfr = std::stoi(need("--lookahead-lfr"));
     else if (a == "--no-emo-branch") cfg.use_emo_branch = false;
     else if (a == "--no-prosody") cfg.use_prosody_branch = false;
     else if (a == "--soft-duck-gain") cfg.soft_duck_gain = std::stof(need("--soft-duck-gain"));
-    else if (a == "--cmix-sparse") cfg.cmix_sparse = need("--cmix-sparse");
+    else if (a == "--cmix-sparse") { cfg.cmix_sparse = need("--cmix-sparse"); cmix_sparse_explicit = true; }
     else if (a == "--wav") wav_path = need("--wav");
     else if (a == "--json") json_path = need("--json");
     else if (a == "--shard") shard_path = need("--shard");
@@ -1399,6 +1508,7 @@ int main(int argc, char** argv) {
     if (mode == "ctc-check") {
       return run_ctc_check(cfg.sensevoice_st, cfg.sv_tokens_txt, wav_path, start_sec, end_sec, channel);
     } else if (mode == "golden") {
+      if (!cmix_sparse_explicit) cfg.cmix_sparse = "off";
       return run_golden_test(cfg);
     } else if (mode == "ood-parity") {
       return run_ood_parity(cfg);
@@ -1417,6 +1527,7 @@ int main(int argc, char** argv) {
     } else if (mode == "ood-audio") {
       return run_ood_audio(cfg, json_path);
     } else if (mode == "golden-audio") {
+      if (!cmix_sparse_explicit) cfg.cmix_sparse = "off";
       return run_golden_audio(cfg, json_path);
     } else if (mode == "teacher-gen") {
       return run_teacher_gen(cfg, json_path, out_path);

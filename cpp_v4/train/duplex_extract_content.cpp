@@ -180,6 +180,7 @@ int main(int argc, char** argv) {
   int chunk_samples = 512;
   double max_sec = 22.0;
   double min_sec = 0.25;
+  bool load_tp_encoders = true;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -195,6 +196,7 @@ int main(int argc, char** argv) {
     else if (a == "--chunk-samples") chunk_samples = std::stoi(need("--chunk-samples"));
     else if (a == "--max-sec") max_sec = std::stod(need("--max-sec"));
     else if (a == "--min-sec") min_sec = std::stod(need("--min-sec"));
+    else if (a == "--no-sv-tp") load_tp_encoders = false;
     else {
       std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
       return 2;
@@ -214,7 +216,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  v4::SenseVoiceHipEncoder encoder(sensevoice_st, batch_size);
+  v4::SenseVoiceHipEncoder encoder(sensevoice_st, batch_size, /*load_ctc=*/false, load_tp_encoders);
 
   // Parse manifest JSONL
   std::ifstream mf(manifest_jsonl);

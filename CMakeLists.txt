@@ -21,10 +21,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Configure rwkv-lightning-v1.8.20 submodule (provides rwkv::backend and rwkv::training)
+# Configure rwkv-lightning-v1.8.20 submodule (provides rwkv::backend, rwkv::training, merge & quantize tools)
 set(RWKV7_STATE_TUNING ON CACHE BOOL "Build rwkv::training BF16 engine" FORCE)
 set(RWKV7_FAST_BUILD_TESTS OFF CACHE BOOL "Skip upstream tests" FORCE)
-set(RWKV_BUILD_PEFT_MERGE OFF CACHE BOOL "Skip upstream merge tool" FORCE)
+set(RWKV_BUILD_PEFT_MERGE ON CACHE BOOL "Build rwkv_peft_weight_merge for MiSS/NoRA merging" FORCE)
 
 if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/rwkv-lightning-v1.8.20/CMakeLists.txt")
   message(FATAL_ERROR "rwkv-lightning-v1.8.20 submodule not initialized. Run: git submodule update --init")

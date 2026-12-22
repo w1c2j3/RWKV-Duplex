@@ -58,6 +58,7 @@ using rwkv_bf16_training::DeviceBuffer;
 using rwkv_bf16_training::adam_update_state_f32;
 using rwkv_bf16_training::gpu_check;
 using rwkv_bf16_training::gradient_norm_and_check_f32;
+using rwkv_bf16_training::rwkv7_v3a_linear_bf16_orig_launch;
 
 inline void cblas_check(decltype(kV4CBlasOk) st, const char* what) {
   if (st != kV4CBlasOk) {
@@ -105,6 +106,78 @@ __global__ void cproj_ln512_from_bf16_kernel(
   for (int c = tid; c < 512; c += blockDim.x) {
     dr[c] = (to_float(sr[c]) - mean) * inv_std;
   }
+}
+
+__global__ void cproj_ln512_to_bf16_kernel(
+    const bf16* __restrict__ src,
+    bf16* __restrict__ dst) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const bf16* sr = src + static_cast<size_t>(row) * 512;
+  bf16* dr = dst + static_cast<size_t>(row) * 512;
+
+  __shared__ float s_buf[256];
+  float sum = 0.0f;
+  for (int c = tid; c < 512; c += blockDim.x) sum += to_float(sr[c]);
+  s_buf[tid] = sum;
+  __syncthreads();
+  for (int st = 128; st > 0; st >>= 1) {
+    if (tid < st) s_buf[tid] += s_buf[tid + st];
+    __syncthreads();
+  }
+  const float mean = s_buf[0] * (1.0f / 512.0f);
+
+  float var = 0.0f;
+  for (int c = tid; c < 512; c += blockDim.x) {
+    const float d = to_float(sr[c]) - mean;
+    var += d * d;
+  }
+  s_buf[tid] = var;
+  __syncthreads();
+  for (int st = 128; st > 0; st >>= 1) {
+    if (tid < st) s_buf[tid] += s_buf[tid + st];
+    __syncthreads();
+  }
+  const float inv_std = rsqrtf(s_buf[0] * (1.0f / 512.0f) + 1.0e-5f);
+  for (int c = tid; c < 512; c += blockDim.x) {
+    dr[c] = to_bf16((to_float(sr[c]) - mean) * inv_std);
+  }
+}
+
+__global__ void cproj_add_bias_silu_bf16_inplace_kernel(
+    bf16* __restrict__ data,
+    const float* __restrict__ bias,
+    size_t total,
+    int cols) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const float x = to_float(data[i]) + bias[i % cols];
+  const float s = 1.0f / (1.0f + expf(-x));
+  data[i] = to_bf16(x * s);
+}
+
+__global__ void cproj_assemble_utterance_from_bf16_to_f16_kernel(
+    const float* __restrict__ aud_bos,
+    const float* __restrict__ aud_eos,
+    const bf16* __restrict__ z_body_nobias,
+    const float* __restrict__ b2,
+    half* __restrict__ dst_f16,
+    int num_stacks,
+    int C) {
+  const size_t total = static_cast<size_t>(num_stacks + 2) * C;
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int row = static_cast<int>(i / C);
+  const int col = static_cast<int>(i % C);
+  float v = 0.0f;
+  if (row == 0) {
+    v = aud_bos[col];
+  } else if (row == num_stacks + 1) {
+    v = aud_eos[col];
+  } else {
+    v = to_float(z_body_nobias[static_cast<size_t>(row - 1) * C + col]) + b2[col];
+  }
+  dst_f16[i] = __float2half(v);
 }
 
 __global__ void cproj_add_bias_silu_f32_kernel(
@@ -321,17 +394,21 @@ struct ContentAudioProjector::Impl {
   DeviceBuffer<double> d_norm_sq;
   DeviceBuffer<int> d_bad_flag;
 
+  // Inference-only BF16 weights + tiny FP32 biases/tokens (8x less VRAM, zero cuBLAS handle!)
+  DeviceBuffer<bf16> w1_bf16, w2_bf16;
+  DeviceBuffer<float> b1_f32, b2_f32, bos_f32, eos_f32;
+
   // Forward/backward workspace (resized lazily)
   int cap_stacks = 0;
   DeviceBuffer<float> x_ln, h1_pre, h1_post, z_f32;
   DeviceBuffer<float> dz_f32, d_h1_post, d_h1_pre;
+  DeviceBuffer<bf16> x_ln_bf16, h1_bf16, z_bf16;
 
   Impl(const ContentProjectorConfig& c, uint64_t seed) : cfg(c) {
     if (cfg.frame_dim != 512) {
       throw std::invalid_argument("ContentAudioProjector requires frame_dim == 512");
     }
     in_dim = cfg.stack_k * cfg.frame_dim;
-    cblas_check(v4c_blas_create(&blas), "create");
 
     size_t cur = 0;
     auto reg = [&](size_t& off, size_t& len, size_t n) {
@@ -347,6 +424,23 @@ struct ContentAudioProjector::Impl {
     reg(off_eos, len_eos, static_cast<size_t>(cfg.model_dim));
     total_params = cur;
 
+    if (!cfg.training_mode) {
+      w1_bf16.resize(len_w1, "cproj w1_bf16");
+      w2_bf16.resize(len_w2, "cproj w2_bf16");
+      b1_f32.resize(len_b1, "cproj b1_f32");
+      b2_f32.resize(len_b2, "cproj b2_f32");
+      bos_f32.resize(len_bos, "cproj bos_f32");
+      eos_f32.resize(len_eos, "cproj eos_f32");
+      w1_bf16.zero("cproj w1_bf16 zero");
+      w2_bf16.zero("cproj w2_bf16 zero");
+      b1_f32.zero("cproj b1_f32 zero");
+      b2_f32.zero("cproj b2_f32 zero");
+      bos_f32.zero("cproj bos_f32 zero");
+      eos_f32.zero("cproj eos_f32 zero");
+      return;
+    }
+
+    cblas_check(v4c_blas_create(&blas), "create");
     params.resize(total_params, "cproj params");
     grads.resize(total_params, "cproj grads");
     m1.resize(total_params, "cproj m1");
@@ -381,6 +475,12 @@ struct ContentAudioProjector::Impl {
   void ensure_ws(int num_stacks) {
     if (num_stacks <= cap_stacks) return;
     cap_stacks = std::max(num_stacks, cap_stacks * 2);
+    if (!cfg.training_mode) {
+      x_ln_bf16.resize(static_cast<size_t>(cap_stacks) * in_dim, "cproj x_ln_bf16");
+      h1_bf16.resize(static_cast<size_t>(cap_stacks) * cfg.hidden_dim, "cproj h1_bf16");
+      z_bf16.resize(static_cast<size_t>(cap_stacks) * cfg.model_dim, "cproj z_bf16");
+      return;
+    }
     x_ln.resize(static_cast<size_t>(cap_stacks) * in_dim, "cproj x_ln");
     h1_pre.resize(static_cast<size_t>(cap_stacks) * cfg.hidden_dim, "cproj h1_pre");
     h1_post.resize(static_cast<size_t>(cap_stacks) * cfg.hidden_dim, "cproj h1_post");
@@ -391,7 +491,7 @@ struct ContentAudioProjector::Impl {
   }
 
   void set_stream(cudaStream_t stream) {
-    cblas_check(v4c_blas_set_stream(blas, stream), "set_stream");
+    if (blas) cblas_check(v4c_blas_set_stream(blas, stream), "set_stream");
   }
 };
 
@@ -593,6 +693,24 @@ void ContentAudioProjector::forward_utterance_f16(cudaStream_t stream,
                                                   half* d_out_embeds_f16) {
   if (num_stacks <= 0) return;
   impl_->ensure_ws(num_stacks);
+  if (!cfg_.training_mode) {
+    cproj_ln512_to_bf16_kernel<<<num_stacks * cfg_.stack_k, 256, 0, stream>>>(
+        d_stacked_bf16, impl_->x_ln_bf16.p);
+    rwkv7_v3a_linear_bf16_orig_launch(
+        stream, num_stacks, impl_->in_dim, cfg_.hidden_dim,
+        impl_->x_ln_bf16.p, impl_->w1_bf16.p, impl_->h1_bf16.p);
+    const size_t n_h = static_cast<size_t>(num_stacks) * cfg_.hidden_dim;
+    cproj_add_bias_silu_bf16_inplace_kernel<<<cgrid_for(n_h), 256, 0, stream>>>(
+        impl_->h1_bf16.p, impl_->b1_f32.p, n_h, cfg_.hidden_dim);
+    rwkv7_v3a_linear_bf16_orig_launch(
+        stream, num_stacks, cfg_.hidden_dim, cfg_.model_dim,
+        impl_->h1_bf16.p, impl_->w2_bf16.p, impl_->z_bf16.p);
+    const size_t total = static_cast<size_t>(num_stacks + 2) * cfg_.model_dim;
+    cproj_assemble_utterance_from_bf16_to_f16_kernel<<<cgrid_for(total), 256, 0, stream>>>(
+        impl_->bos_f32.p, impl_->eos_f32.p, impl_->z_bf16.p, impl_->b2_f32.p,
+        d_out_embeds_f16, num_stacks, cfg_.model_dim);
+    return;
+  }
   impl_->set_stream(stream);
 
   cproj_ln512_from_bf16_kernel<<<num_stacks * cfg_.stack_k, 256, 0, stream>>>(
@@ -744,6 +862,30 @@ void ContentAudioProjector::save_pth(const std::string& path, const std::string&
   llm_infer::write_pth(path, tensors, manifest, "archive/v4_content_proj.json");
 }
 
+ContentProjectorConfig ContentAudioProjector::peek_pth_config(const std::string& path) {
+  auto arch_res = llm_infer::PthArchive::open(path, false);
+  if (!arch_res.ok()) {
+    throw std::runtime_error("ContentAudioProjector::peek_pth_config failed: " + arch_res.status().message());
+  }
+  auto recs_res = llm_infer::parse_pth_tensor_records(arch_res.value());
+  if (!recs_res.ok()) {
+    throw std::runtime_error("ContentAudioProjector::peek_pth_config parse failed: " + recs_res.status().message());
+  }
+  ContentProjectorConfig cfg{};
+  for (const auto& r : recs_res.value()) {
+    if (r.name == "content.audio_proj.w1" && r.shape.size() == 2) {
+      cfg.hidden_dim = static_cast<int>(r.shape[0]);
+      if (r.shape[1] > 0 && (r.shape[1] % cfg.frame_dim) == 0) {
+        cfg.stack_k = static_cast<int>(r.shape[1] / cfg.frame_dim);
+      }
+    } else if (r.name == "content.audio_proj.w2" && r.shape.size() == 2) {
+      cfg.model_dim = static_cast<int>(r.shape[0]);
+      cfg.hidden_dim = static_cast<int>(r.shape[1]);
+    }
+  }
+  return cfg;
+}
+
 void ContentAudioProjector::load_pth(const std::string& path) {
   auto arch_res = llm_infer::PthArchive::open(path, false);
   if (!arch_res.ok()) {
@@ -756,15 +898,40 @@ void ContentAudioProjector::load_pth(const std::string& path) {
   std::map<std::string, llm_infer::TensorRecord> rec_map;
   for (const auto& r : recs_res.value()) rec_map[r.name] = r;
 
-  std::vector<float> h_params(impl_->total_params, 0.0f);
-  auto load_slice = [&](const std::string& name, size_t off, size_t len) {
+  auto read_f32 = [&](const std::string& name, size_t expected_len) -> std::vector<float> {
     auto it = rec_map.find(name);
     if (it == rec_map.end()) throw std::runtime_error("Missing tensor in content_proj .pth: " + name);
     auto td = llm_infer::load_tensor_as_float(arch_res.value(), it->second);
-    if (!td.ok() || td.value().values.size() != len) {
+    if (!td.ok() || td.value().values.size() != expected_len) {
       throw std::runtime_error("Bad tensor shape/load in content_proj .pth: " + name);
     }
-    std::memcpy(h_params.data() + off, td.value().values.data(), len * sizeof(float));
+    return td.value().values;
+  };
+
+  if (!cfg_.training_mode) {
+    auto upload_bf16 = [&](const std::string& name, DeviceBuffer<bf16>& dst, size_t len) {
+      const auto vals = read_f32(name, len);
+      std::vector<bf16> b(len);
+      for (size_t i = 0; i < len; ++i) b[i] = to_bf16(vals[i]);
+      gpu_check(cudaMemcpy(dst.p, b.data(), len * sizeof(bf16), cudaMemcpyHostToDevice), name.c_str());
+    };
+    auto upload_f32 = [&](const std::string& name, DeviceBuffer<float>& dst, size_t len) {
+      const auto vals = read_f32(name, len);
+      gpu_check(cudaMemcpy(dst.p, vals.data(), len * sizeof(float), cudaMemcpyHostToDevice), name.c_str());
+    };
+    upload_bf16("content.audio_proj.w1", impl_->w1_bf16, impl_->len_w1);
+    upload_f32("content.audio_proj.b1", impl_->b1_f32, impl_->len_b1);
+    upload_bf16("content.audio_proj.w2", impl_->w2_bf16, impl_->len_w2);
+    upload_f32("content.audio_proj.b2", impl_->b2_f32, impl_->len_b2);
+    upload_f32("content.audio_proj.aud_bos", impl_->bos_f32, impl_->len_bos);
+    upload_f32("content.audio_proj.aud_eos", impl_->eos_f32, impl_->len_eos);
+    return;
+  }
+
+  std::vector<float> h_params(impl_->total_params, 0.0f);
+  auto load_slice = [&](const std::string& name, size_t off, size_t len) {
+    const auto vals = read_f32(name, len);
+    std::memcpy(h_params.data() + off, vals.data(), len * sizeof(float));
   };
   load_slice("content.audio_proj.w1", impl_->off_w1, impl_->len_w1);
   load_slice("content.audio_proj.b1", impl_->off_b1, impl_->len_b1);

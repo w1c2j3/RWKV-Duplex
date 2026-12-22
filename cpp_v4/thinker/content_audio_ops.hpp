@@ -14,8 +14,9 @@ namespace v4 {
 struct ContentProjectorConfig {
   int frame_dim = 512;      // SenseVoice hidden dim per raw 60ms frame
   int stack_k = 2;          // 2x temporal stacking -> 120ms (8.33 Hz) per audio token, 1024-dim input
-  int hidden_dim = 4096;    // Projector MLP hidden dim
-  int model_dim = 2560;     // RWKV-7 2.9B C=2560
+  int hidden_dim = 4096;    // Projector MLP hidden dim (e.g. 4096 for 2.9B, 2048 for 1.5B)
+  int model_dim = 2560;     // RWKV-7 hidden dim (2560 for 2.9B, 2048 for 1.5B)
+  bool training_mode = true; // false = inference-only BF16 weights (no grads/AdamW/cuBLAS handle)
 };
 
 /**
@@ -111,6 +112,7 @@ class ContentAudioProjector {
   float* grad_data() noexcept;
 
   // Atomic PyTorch-compatible `.pth` save/load (zero PyTorch!).
+  static ContentProjectorConfig peek_pth_config(const std::string& path);
   void save_pth(const std::string& path, const std::string& base_fingerprint = {}) const;
   void load_pth(const std::string& path);
 

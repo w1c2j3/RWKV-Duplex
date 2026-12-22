@@ -24,14 +24,15 @@ UnfoldedLn0Params load_unfolded_ln0_from_pth(const std::string& pth_path);
 
 struct CtrlHeadConfig {
   int acoustic_dim = kSvAcousticDim;   // 512
-  int hidden_dim = 2048;
+  int hidden_dim = 2048;               // 2048 for 2.9B, 1024 recommended for 1.5B
   int prefix_dim = kSvPrefixDim;       // 1024 (2 * 512)
   int prosody_dim = kCtrlProsodyDim;   // 8 (causal acoustic prosody + VAD + F0 slope)
-  int model_dim = 2560;                // RWKV-7 2.9B C=2560
+  int model_dim = 2560;                // RWKV-7 hidden dim (2560 for 2.9B, 2048 for 1.5B)
   int num_agent_states = kNumAgentStates;
   int num_classes = kNumCtrlClasses;
   bool use_emo_branch = true;
   bool use_prosody_branch = false;     // V4.2: explicit 8-dim acoustic prosody projection
+  bool training_mode = true;           // false = inference-only BF16 weights (no grads/AdamW/cuBLAS handle)
 };
 
 struct CtrlLossConfig {
@@ -143,6 +144,7 @@ class CtrlBranchModule {
   float* grad_data() noexcept;
 
   // Atomic PyTorch-compatible `.pth` save/load via `llm_infer::write_pth` / `PthArchive` (zero PyTorch!).
+  static CtrlHeadConfig peek_pth_config(const std::string& path);
   void save_pth(const std::string& path, const std::string& base_fingerprint = {}) const;
   void load_pth(const std::string& path);
 

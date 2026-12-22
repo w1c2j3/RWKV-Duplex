@@ -57,6 +57,7 @@ using rwkv_bf16_training::DeviceBuffer;
 using rwkv_bf16_training::adam_update_state_f32;
 using rwkv_bf16_training::gpu_check;
 using rwkv_bf16_training::gradient_norm_and_check_f32;
+using rwkv_bf16_training::rwkv7_v3a_linear_bf16_orig_launch;
 
 inline void blas_check(decltype(kV4BlasOk) st, const char* what) {
   if (st != kV4BlasOk) {
@@ -109,6 +110,123 @@ __global__ void ln512_from_bf16_kernel(
   const float inv_std = rsqrtf(s_buf[0] * (1.0f / 512.0f) + 1.0e-5f);
   for (int c = tid; c < 512; c += blockDim.x) {
     dr[c] = (to_float(sr[c]) - mean) * inv_std;
+  }
+}
+
+__global__ void ln512_bf16_to_bf16_kernel(
+    const bf16* __restrict__ src,
+    bf16* __restrict__ dst,
+    bool zero_out) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const bf16* sr = src + static_cast<size_t>(row) * 512;
+  bf16* dr = dst + static_cast<size_t>(row) * 512;
+
+  if (zero_out) {
+    for (int c = tid; c < 512; c += blockDim.x) dr[c] = to_bf16(0.0f);
+    return;
+  }
+
+  __shared__ float s_buf[256];
+  float sum = 0.0f;
+  for (int c = tid; c < 512; c += blockDim.x) sum += to_float(sr[c]);
+  s_buf[tid] = sum;
+  __syncthreads();
+  for (int st = 128; st > 0; st >>= 1) {
+    if (tid < st) s_buf[tid] += s_buf[tid + st];
+    __syncthreads();
+  }
+  const float mean = s_buf[0] * (1.0f / 512.0f);
+
+  float var = 0.0f;
+  for (int c = tid; c < 512; c += blockDim.x) {
+    const float d = to_float(sr[c]) - mean;
+    var += d * d;
+  }
+  s_buf[tid] = var;
+  __syncthreads();
+  for (int st = 128; st > 0; st >>= 1) {
+    if (tid < st) s_buf[tid] += s_buf[tid + st];
+    __syncthreads();
+  }
+  const float inv_std = rsqrtf(s_buf[0] * (1.0f / 512.0f) + 1.0e-5f);
+  for (int c = tid; c < 512; c += blockDim.x) {
+    dr[c] = to_bf16((to_float(sr[c]) - mean) * inv_std);
+  }
+}
+
+__global__ void ctrl_add_bias_silu_bf16_inplace_kernel(
+    bf16* __restrict__ data,
+    const float* __restrict__ bias,
+    size_t total,
+    int cols) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const float x = to_float(data[i]) + bias[i % cols];
+  const float s = 1.0f / (1.0f + expf(-x));
+  data[i] = to_bf16(x * s);
+}
+
+__global__ void ctrl_finalize_inputs_f16_kernel(
+    const bf16* __restrict__ z_ac,
+    const bf16* __restrict__ z_em,   // nullptr if !use_emo_branch
+    const float* __restrict__ wp,    // [C, prosody_dim] or nullptr
+    const float* __restrict__ pros,  // [rows, prosody_dim] or nullptr
+    const float* __restrict__ b2,
+    const float* __restrict__ be,    // nullptr if !use_emo_branch
+    const float* __restrict__ bp,    // nullptr if !use_prosody_branch
+    const float* __restrict__ agent_emb,
+    const uint8_t* __restrict__ agent_states,
+    half* __restrict__ dst_f16,
+    int rows,
+    int C,
+    int prosody_dim,
+    int num_agent_states) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t total = static_cast<size_t>(rows) * C;
+  if (i >= total) return;
+  const int r = static_cast<int>(i / C);
+  const int c = static_cast<int>(i % C);
+  int st = static_cast<int>(agent_states[r]);
+  if (st < 0 || st >= num_agent_states) st = 0;
+  float v = to_float(z_ac[i]) + b2[c] + agent_emb[static_cast<size_t>(st) * C + c];
+  if (z_em) v += to_float(z_em[i]);
+  if (be) v += be[c];
+  if (wp && pros) {
+    const float* wr = wp + static_cast<size_t>(c) * prosody_dim;
+    const float* pr = pros + static_cast<size_t>(r) * prosody_dim;
+    for (int d = 0; d < prosody_dim; ++d) v += wr[d] * pr[d];
+  }
+  if (bp) v += bp[c];
+  dst_f16[i] = __float2half_rn(v);
+}
+
+// Grid: (num_classes, rows), Block: 256 threads
+__global__ void ctrl_head_dot_f16_kernel(
+    const half* __restrict__ h_norm_f16,  // [rows, C]
+    const float* __restrict__ hw_f32,     // [num_classes, C]
+    const float* __restrict__ hb_f32,     // [num_classes]
+    float* __restrict__ logits_f32,       // [rows, num_classes]
+    int C,
+    int num_classes) {
+  const int cls = blockIdx.x;
+  const int row = blockIdx.y;
+  const int tid = threadIdx.x;
+  const half* hr = h_norm_f16 + static_cast<size_t>(row) * C;
+  const float* wr = hw_f32 + static_cast<size_t>(cls) * C;
+  __shared__ float s_buf[256];
+  float acc = 0.0f;
+  for (int c = tid; c < C; c += blockDim.x) {
+    acc += __half2float(hr[c]) * wr[c];
+  }
+  s_buf[tid] = acc;
+  __syncthreads();
+  for (int st = 128; st > 0; st >>= 1) {
+    if (tid < st) s_buf[tid] += s_buf[tid + st];
+    __syncthreads();
+  }
+  if (tid == 0) {
+    logits_f32[static_cast<size_t>(row) * num_classes + cls] = s_buf[0] + hb_f32[cls];
   }
 }
 
@@ -424,13 +542,16 @@ struct CtrlBranchModule::Impl {
   DeviceBuffer<double> d_norm_sq;
   DeviceBuffer<int> d_bad_flag;
 
+  // Inference-only BF16 large weights + tiny FP32 vectors/head (~8x less VRAM, zero cuBLAS handle!)
+  DeviceBuffer<bf16> w1_bf16, w2_bf16, we_bf16;
+  DeviceBuffer<float> b1_f32, b2_f32, be_f32, ag_f32, wp_f32, bp_f32, hw_f32, hb_f32;
+  DeviceBuffer<bf16> a_ln_bf16, p_ln_bf16, h1_bf16, z_ac_bf16, z_em_bf16;
+
   // Forward saved activations for backward (resized on demand)
   DeviceBuffer<float> a_ln, p_ln, h1_pre, h1_post, z_f32, h_norm_f32;
   DeviceBuffer<float> d_z_f32, d_h1_post, d_h1_pre, d_h_norm_f32;
 
   explicit Impl(const CtrlHeadConfig& c, uint64_t seed) : cfg(c) {
-    blas_check(v4_blas_create(&blas), "blas_create");
-
     auto alloc_slice = [&](size_t& off, size_t& len, size_t n) {
       off = total_params;
       len = n;
@@ -450,6 +571,37 @@ struct CtrlBranchModule::Impl {
       alloc_slice(off_bp, len_bp, static_cast<size_t>(cfg.model_dim));
     }
 
+    if (!cfg.training_mode) {
+      w1_bf16.resize(len_w1, "ctrl w1_bf16");
+      w2_bf16.resize(len_w2, "ctrl w2_bf16");
+      w1_bf16.zero("ctrl w1_bf16 zero");
+      w2_bf16.zero("ctrl w2_bf16 zero");
+      if (cfg.use_emo_branch) {
+        we_bf16.resize(len_we, "ctrl we_bf16");
+        we_bf16.zero("ctrl we_bf16 zero");
+        be_f32.resize(len_be, "ctrl be_f32");
+        be_f32.zero("ctrl be_f32 zero");
+      }
+      b1_f32.resize(len_b1, "ctrl b1_f32");
+      b2_f32.resize(len_b2, "ctrl b2_f32");
+      ag_f32.resize(len_ag, "ctrl ag_f32");
+      hw_f32.resize(len_hw, "ctrl hw_f32");
+      hb_f32.resize(len_hb, "ctrl hb_f32");
+      b1_f32.zero("ctrl b1_f32 zero");
+      b2_f32.zero("ctrl b2_f32 zero");
+      ag_f32.zero("ctrl ag_f32 zero");
+      hw_f32.zero("ctrl hw_f32 zero");
+      hb_f32.zero("ctrl hb_f32 zero");
+      if (len_wp > 0) {
+        wp_f32.resize(len_wp, "ctrl wp_f32");
+        bp_f32.resize(len_bp, "ctrl bp_f32");
+        wp_f32.zero("ctrl wp_f32 zero");
+        bp_f32.zero("ctrl bp_f32 zero");
+      }
+      return;
+    }
+
+    blas_check(v4_blas_create(&blas), "blas_create");
     params.resize(total_params, "ctrl params");
     grads.resize(total_params, "ctrl grads");
     m1.resize(total_params, "ctrl adam m1");
@@ -493,7 +645,7 @@ struct CtrlBranchModule::Impl {
   }
 
   void set_stream(cudaStream_t s) {
-    if (blas_stream != s) {
+    if (blas && blas_stream != s) {
       blas_check(v4_blas_set_stream(blas, s), "blas_set_stream");
       blas_stream = s;
     }
@@ -504,6 +656,14 @@ struct CtrlBranchModule::Impl {
     const size_t rp = static_cast<size_t>(rows) * cfg.prefix_dim;
     const size_t rh = static_cast<size_t>(rows) * cfg.hidden_dim;
     const size_t rc = static_cast<size_t>(rows) * cfg.model_dim;
+    if (!cfg.training_mode) {
+      if (a_ln_bf16.n < ra) a_ln_bf16.resize(ra, "ctrl a_ln_bf16");
+      if (cfg.use_emo_branch && p_ln_bf16.n < rp) p_ln_bf16.resize(rp, "ctrl p_ln_bf16");
+      if (h1_bf16.n < rh) h1_bf16.resize(rh, "ctrl h1_bf16");
+      if (z_ac_bf16.n < rc) z_ac_bf16.resize(rc, "ctrl z_ac_bf16");
+      if (cfg.use_emo_branch && z_em_bf16.n < rc) z_em_bf16.resize(rc, "ctrl z_em_bf16");
+      return;
+    }
     if (a_ln.n < ra) a_ln.resize(ra, "ctrl a_ln");
     if (p_ln.n < rp) p_ln.resize(rp, "ctrl p_ln");
     if (h1_pre.n < rh) h1_pre.resize(rh, "ctrl h1_pre");
@@ -670,6 +830,47 @@ void CtrlBranchModule::forward_inputs_f16(cudaStream_t stream,
                                           bool zero_acoustic,
                                           bool zero_prefix,
                                           const float* d_prosody_f32) {
+  if (!cfg_.training_mode) {
+    impl_->ensure_acts(rows);
+    ln512_bf16_to_bf16_kernel<<<rows, 256, 0, stream>>>(d_acoustic_bf16, impl_->a_ln_bf16.p, zero_acoustic);
+    rwkv7_v3a_linear_bf16_orig_launch(
+        stream, rows, cfg_.acoustic_dim, cfg_.hidden_dim,
+        impl_->a_ln_bf16.p, impl_->w1_bf16.p, impl_->h1_bf16.p);
+    const size_t n_h = static_cast<size_t>(rows) * cfg_.hidden_dim;
+    ctrl_add_bias_silu_bf16_inplace_kernel<<<grid_for(n_h), 256, 0, stream>>>(
+        impl_->h1_bf16.p, impl_->b1_f32.p, n_h, cfg_.hidden_dim);
+    rwkv7_v3a_linear_bf16_orig_launch(
+        stream, rows, cfg_.hidden_dim, cfg_.model_dim,
+        impl_->h1_bf16.p, impl_->w2_bf16.p, impl_->z_ac_bf16.p);
+
+    const bf16* z_em_ptr = nullptr;
+    if (cfg_.use_emo_branch) {
+      ln512_bf16_to_bf16_kernel<<<rows * 2, 256, 0, stream>>>(d_prefix_bf16, impl_->p_ln_bf16.p, zero_prefix);
+      rwkv7_v3a_linear_bf16_orig_launch(
+          stream, rows, cfg_.prefix_dim, cfg_.model_dim,
+          impl_->p_ln_bf16.p, impl_->we_bf16.p, impl_->z_em_bf16.p);
+      z_em_ptr = impl_->z_em_bf16.p;
+    }
+    const bool active_prosody =
+        (cfg_.use_prosody_branch && impl_->len_wp > 0 && d_prosody_f32 != nullptr && !zero_acoustic);
+    const size_t n_c = static_cast<size_t>(rows) * cfg_.model_dim;
+    ctrl_finalize_inputs_f16_kernel<<<grid_for(n_c), 256, 0, stream>>>(
+        impl_->z_ac_bf16.p,
+        z_em_ptr,
+        active_prosody ? impl_->wp_f32.p : nullptr,
+        active_prosody ? d_prosody_f32 : nullptr,
+        impl_->b2_f32.p,
+        cfg_.use_emo_branch ? impl_->be_f32.p : nullptr,
+        (cfg_.use_prosody_branch && impl_->len_bp > 0) ? impl_->bp_f32.p : nullptr,
+        impl_->ag_f32.p,
+        d_agent_states,
+        d_z_f16,
+        rows,
+        cfg_.model_dim,
+        cfg_.prosody_dim,
+        cfg_.num_agent_states);
+    return;
+  }
   impl_->run_forward_inputs_f32(stream, d_acoustic_bf16, d_prefix_bf16, d_agent_states,
                                 rows, zero_acoustic, zero_prefix, d_prosody_f32);
   const size_t n = static_cast<size_t>(rows) * cfg_.model_dim;
@@ -702,6 +903,13 @@ void CtrlBranchModule::forward_head_from_f16(cudaStream_t stream,
                                              const half* d_h_norm_f16,
                                              int rows,
                                              float* d_logits_f32) {
+  if (!cfg_.training_mode) {
+    const dim3 grid(static_cast<unsigned int>(cfg_.num_classes), static_cast<unsigned int>(rows));
+    ctrl_head_dot_f16_kernel<<<grid, 256, 0, stream>>>(
+        d_h_norm_f16, impl_->hw_f32.p, impl_->hb_f32.p, d_logits_f32,
+        cfg_.model_dim, cfg_.num_classes);
+    return;
+  }
   impl_->set_stream(stream);
   impl_->ensure_acts(rows);
   const size_t n_c = static_cast<size_t>(rows) * cfg_.model_dim;
@@ -941,6 +1149,36 @@ void CtrlBranchModule::save_pth(const std::string& path, const std::string& base
   llm_infer::write_pth(path, tensors, manifest, "archive/v4_ctrl.json");
 }
 
+CtrlHeadConfig CtrlBranchModule::peek_pth_config(const std::string& path) {
+  auto arch_res = llm_infer::PthArchive::open(path, false);
+  if (!arch_res.ok()) {
+    throw std::runtime_error("CtrlBranchModule::peek_pth_config failed: " + arch_res.status().message());
+  }
+  auto recs_res = llm_infer::parse_pth_tensor_records(arch_res.value());
+  if (!recs_res.ok()) {
+    throw std::runtime_error("CtrlBranchModule::peek_pth_config parse failed: " + recs_res.status().message());
+  }
+  CtrlHeadConfig cfg{};
+  cfg.use_prosody_branch = false;
+  for (const auto& r : recs_res.value()) {
+    if (r.name == "ctrl.audio_adapter.w1" && r.shape.size() == 2) {
+      cfg.hidden_dim = static_cast<int>(r.shape[0]);
+      cfg.acoustic_dim = static_cast<int>(r.shape[1]);
+    } else if (r.name == "ctrl.audio_adapter.w2" && r.shape.size() == 2) {
+      cfg.model_dim = static_cast<int>(r.shape[0]);
+      cfg.hidden_dim = static_cast<int>(r.shape[1]);
+    } else if (r.name == "ctrl.emo_evt_proj.weight" && r.shape.size() == 2) {
+      cfg.prefix_dim = static_cast<int>(r.shape[1]);
+    } else if (r.name == "ctrl.prosody_proj.weight" && r.shape.size() == 2) {
+      cfg.use_prosody_branch = true;
+      cfg.prosody_dim = static_cast<int>(r.shape[1]);
+    } else if (r.name == "ctrl.turn_head.weight" && r.shape.size() == 2) {
+      cfg.num_classes = static_cast<int>(r.shape[0]);
+    }
+  }
+  return cfg;
+}
+
 void CtrlBranchModule::load_pth(const std::string& path) {
   auto arch_res = llm_infer::PthArchive::open(path, false);
   if (!arch_res.ok()) throw std::runtime_error("CtrlBranchModule::load_pth failed: " + arch_res.status().message());
@@ -988,6 +1226,33 @@ void CtrlBranchModule::load_pth(const std::string& path) {
       load_slice("ctrl.prosody_proj.weight", impl_->off_wp, impl_->len_wp);
       load_slice("ctrl.prosody_proj.bias", impl_->off_bp, impl_->len_bp);
     }
+  }
+
+  if (!cfg_.training_mode) {
+    auto upload_bf16 = [&](DeviceBuffer<bf16>& dst, size_t off, size_t len, const char* nm) {
+      std::vector<bf16> b(len);
+      for (size_t i = 0; i < len; ++i) b[i] = to_bf16(h_params[off + i]);
+      gpu_check(cudaMemcpy(dst.p, b.data(), len * sizeof(bf16), cudaMemcpyHostToDevice), nm);
+    };
+    auto upload_f32 = [&](DeviceBuffer<float>& dst, size_t off, size_t len, const char* nm) {
+      gpu_check(cudaMemcpy(dst.p, h_params.data() + off, len * sizeof(float), cudaMemcpyHostToDevice), nm);
+    };
+    upload_bf16(impl_->w1_bf16, impl_->off_w1, impl_->len_w1, "ctrl load w1_bf16");
+    upload_f32(impl_->b1_f32, impl_->off_b1, impl_->len_b1, "ctrl load b1_f32");
+    upload_bf16(impl_->w2_bf16, impl_->off_w2, impl_->len_w2, "ctrl load w2_bf16");
+    upload_f32(impl_->b2_f32, impl_->off_b2, impl_->len_b2, "ctrl load b2_f32");
+    if (cfg_.use_emo_branch) {
+      upload_bf16(impl_->we_bf16, impl_->off_we, impl_->len_we, "ctrl load we_bf16");
+      upload_f32(impl_->be_f32, impl_->off_be, impl_->len_be, "ctrl load be_f32");
+    }
+    upload_f32(impl_->ag_f32, impl_->off_ag, impl_->len_ag, "ctrl load ag_f32");
+    upload_f32(impl_->hw_f32, impl_->off_hw, impl_->len_hw, "ctrl load hw_f32");
+    upload_f32(impl_->hb_f32, impl_->off_hb, impl_->len_hb, "ctrl load hb_f32");
+    if (impl_->len_wp > 0) {
+      upload_f32(impl_->wp_f32, impl_->off_wp, impl_->len_wp, "ctrl load wp_f32");
+      upload_f32(impl_->bp_f32, impl_->off_bp, impl_->len_bp, "ctrl load bp_f32");
+    }
+    return;
   }
 
   gpu_check(cudaMemcpy(impl_->params.p, h_params.data(), impl_->total_params * sizeof(float),

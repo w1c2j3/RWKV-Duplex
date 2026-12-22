@@ -2,6 +2,7 @@
 #include "thinker/ctrl_head_ops.hpp"
 
 #include "rwkv/bf16_training/model.hpp"
+#include "rwkv/bf16_training/nora.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 #include "rwkv/bf16_training/trainer.hpp"
 #include "rwkv/bf16_training/training.hpp"
@@ -156,6 +157,8 @@ struct CtrlTrainEngine {
   DeviceBuffer<bf16> d_dh_norm, d_dh_raw, d_gping, d_gpong, d_dz;
   DeviceBuffer<bf16> d_v_first, d_v_first_grad;
   DeviceBuffer<bf16> d_workspace;
+  DeviceBuffer<bf16> d_nora_input;
+  DeviceBuffer<float> d_nora_ds;
 
   // Persistent recurrent states across TBPTT windows
   DeviceBuffer<float> d_zero_state, d_carried_states, d_state_batch, d_state_final;
@@ -240,6 +243,23 @@ struct CtrlTrainEngine {
     }
     if (miss_trainer) {
       miss_trainer->bind_tapes(tape_views);
+      size_t nora_in = 0, nora_rank = 0;
+      for (const auto& b : view.blocks) {
+        for (const auto& a : b.miss) {
+          if (a.a) {
+            nora_in = std::max(nora_in, static_cast<size_t>(rows) * a.in);
+            nora_rank = std::max(nora_rank, static_cast<size_t>(rows) * a.rank);
+          }
+        }
+      }
+      if (nora_in > 0) {
+        d_nora_input.resize(nora_in, "tr nora_input");
+        d_nora_ds.resize(nora_rank, "tr nora_ds");
+        for (auto& tv : tape_views) {
+          tv.nora_input = d_nora_input.p;
+          tv.nora_ds = d_nora_ds.p;
+        }
+      }
     }
   }
 
@@ -530,8 +550,17 @@ bool run_g0_self_test(const std::string& model_pth,
   gpu_check(cudaMemcpy(eng.d_prefix.p, h_pr.data(), h_pr.size() * sizeof(bf16), cudaMemcpyHostToDevice), "g0 pr");
   gpu_check(cudaMemcpy(eng.d_prosody.p, h_pros.data(), h_pros.size() * sizeof(float), cudaMemcpyHostToDevice), "g0 pros");
   gpu_check(cudaMemcpy(eng.d_agent.p, h_ag.data(), h_ag.size(), cudaMemcpyHostToDevice), "g0 ag");
-  ctrl.forward_inputs_f16(stream, eng.d_acoustic.p, eng.d_prefix.p, eng.d_agent.p, T, d_z_f16.p,
-                          false, false, eng.d_prosody.p);
+  // Verify inference-only BF16 CtrlBranchModule matches training FP32 path!
+  const std::string tmp_ctrl = (fs::temp_directory_path() / "g0_infer_ctrl_check.pth").string();
+  ctrl.save_pth(tmp_ctrl);
+  auto hcfg_inf = v4::CtrlBranchModule::peek_pth_config(tmp_ctrl);
+  hcfg_inf.training_mode = false;
+  v4::CtrlBranchModule ctrl_inf(hcfg_inf, 42);
+  ctrl_inf.load_pth(tmp_ctrl);
+  std::error_code tmp_ec;
+  fs::remove(tmp_ctrl, tmp_ec);
+  ctrl_inf.forward_inputs_f16(stream, eng.d_acoustic.p, eng.d_prefix.p, eng.d_agent.p, T, d_z_f16.p,
+                              false, false, eng.d_prosody.p);
   gpu_check(cudaStreamSynchronize(stream), "g0 f16 sync");
 
   float max_abs_diff = 0.0f;
@@ -545,7 +574,7 @@ bool run_g0_self_test(const std::string& model_pth,
     }
     backend.forward_embeds(d_z_f16.p + static_cast<size_t>(t) * view.channels,
                            1, 1, /*apply_ln0=*/true, s_ctrl, dummy_logits, d_h_f16.p, stream);
-    ctrl.forward_head_from_f16(stream, d_h_f16.p, 1, d_step_logits5.p);
+    ctrl_inf.forward_head_from_f16(stream, d_h_f16.p, 1, d_step_logits5.p);
     gpu_check(cudaMemcpyAsync(inf_l5.data(), d_step_logits5.p, v4::kNumCtrlClasses * sizeof(float),
                               cudaMemcpyDeviceToHost, stream), "g0 l5");
     gpu_check(cudaStreamSynchronize(stream), "g0 step sync");
@@ -574,7 +603,7 @@ bool run_g0_self_test(const std::string& model_pth,
   for (int t = 4; t < T; ++t) {
     backend.forward_embeds(d_z_f16.p + static_cast<size_t>(t) * view.channels,
                            1, 1, /*apply_ln0=*/true, s_rollback, dummy_logits, d_h_f16.p, stream);
-    ctrl.forward_head_from_f16(stream, d_h_f16.p, 1, d_step_logits5.p);
+    ctrl_inf.forward_head_from_f16(stream, d_h_f16.p, 1, d_step_logits5.p);
     gpu_check(cudaMemcpyAsync(inf_l5.data(), d_step_logits5.p, v4::kNumCtrlClasses * sizeof(float),
                               cudaMemcpyDeviceToHost, stream), "g0 rb l5");
     gpu_check(cudaStreamSynchronize(stream), "g0 rb sync");
@@ -849,14 +878,21 @@ int main(int argc, char** argv) {
   float miss_lr = 5.0e-5f;
   float weight_decay = 1.0e-2f;
   float max_grad_norm = 10.0f;
-  int miss_rank = 0;      // 0 = frozen 2.9B; >0 = S_ctrl-only MiSS adapter
+  int hidden_dim = 2048;  // 2048 for 2.9B, 1024 recommended for 1.5B (0 = auto)
+  std::string adapter_method = "miss";  // "miss" or "nora" (Ortho-LoRA!)
+  int miss_rank = 0;      // 0 = frozen backbone; >0 = S_ctrl-only MiSS/NoRA adapter
   std::string miss_targets = "att.receptance.weight,att.key.weight,att.value.weight,att.output.weight";
+  bool targets_explicit = false;
+  std::string lora_init = "ortho";
+  float lr_a_mult = -1.0f;
+  float adam_eps = -1.0f;
+  bool nora_fast_bf16 = true;
   bool use_emo_branch = true;
   bool use_prosody_branch = true;
   float asym_tc_penalty = 0.0f;
   float hard_pause_boost = 1.0f;
   float logit_adj_tau = 0.0f;
-  int ctrl_layers = 0;    // 0 = full 32L; >0 = early-exit ablation (e.g. 16L)
+  int ctrl_layers = 0;    // 0 = full layers; >0 = early-exit (e.g. 12L on 1.5B, 16L on 2.9B)
   bool self_test_only = false;
   bool run_self_test = true;
   uint64_t seed = 20261216;
@@ -875,12 +911,26 @@ int main(int argc, char** argv) {
     else if (a == "--seq-len") seq_len = std::stoi(need("--seq-len"));
     else if (a == "--grad-accum") grad_accum = std::stoi(need("--grad-accum"));
     else if (a == "--epochs") epochs = std::stoi(need("--epochs"));
+    else if (a == "--hidden-dim") hidden_dim = std::stoi(need("--hidden-dim"));
     else if (a == "--lr") lr = std::stof(need("--lr"));
-    else if (a == "--miss-lr") miss_lr = std::stof(need("--miss-lr"));
+    else if (a == "--miss-lr" || a == "--adapter-lr") miss_lr = std::stof(need(a.c_str()));
     else if (a == "--weight-decay") weight_decay = std::stof(need("--weight-decay"));
     else if (a == "--max-grad-norm") max_grad_norm = std::stof(need("--max-grad-norm"));
-    else if (a == "--miss-rank") miss_rank = std::stoi(need("--miss-rank"));
-    else if (a == "--miss-targets") miss_targets = need("--miss-targets");
+    else if (a == "--adapter-method" || a == "--method") adapter_method = need(a.c_str());
+    else if (a == "--nora-rank") {
+      adapter_method = "nora";
+      miss_rank = std::stoi(need("--nora-rank"));
+    }
+    else if (a == "--miss-rank" || a == "--adapter-rank") miss_rank = std::stoi(need(a.c_str()));
+    else if (a == "--miss-targets" || a == "--adapter-targets") {
+      miss_targets = need(a.c_str());
+      targets_explicit = true;
+    }
+    else if (a == "--lora-init") lora_init = need("--lora-init");
+    else if (a == "--lr-a-mult") lr_a_mult = std::stof(need("--lr-a-mult"));
+    else if (a == "--adam-eps") adam_eps = std::stof(need("--adam-eps"));
+    else if (a == "--nora-fast-bf16") nora_fast_bf16 = true;
+    else if (a == "--no-nora-fast-bf16") nora_fast_bf16 = false;
     else if (a == "--no-emo-branch") use_emo_branch = false;
     else if (a == "--no-prosody") use_prosody_branch = false;
     else if (a == "--asym-tc") asym_tc_penalty = std::stof(need("--asym-tc"));
@@ -890,6 +940,9 @@ int main(int argc, char** argv) {
     else if (a == "--self-test-only") self_test_only = true;
     else if (a == "--skip-self-test") run_self_test = false;
     else if (a == "--seed") seed = std::stoull(need("--seed"));
+  }
+  if (adapter_method == "nora" && !targets_explicit) {
+    miss_targets = "all";
   }
 
   if (model_pth.empty()) {
@@ -903,10 +956,12 @@ int main(int argc, char** argv) {
 
   std::printf("[train_ctrl] Loading unfolded LN0 & raw emb RMS from %s...\n", model_pth.c_str());
   auto ln0 = v4::load_unfolded_ln0_from_pth(model_pth);
-  std::printf("[train_ctrl] Loading BF16 frozen RWKV-7 2.9B backbone (C=%d, emb_raw_rms=%.6f)...\n",
+  std::printf("[train_ctrl] Loading BF16 frozen RWKV-7 backbone (C=%d, emb_raw_rms=%.6f)...\n",
               ln0.channels, ln0.emb_raw_centered_rms);
   rwkv_bf16_training::Model bf16_model(model_pth);
   FrozenModelView view = bf16_model.state_tuning_model_view();
+  std::printf("[train_ctrl] Model shape: L=%d C=%d H=%d V=%d\n",
+              view.layers, view.channels, view.heads, view.vocab);
 
   if (run_self_test || self_test_only) {
     const bool g0_ok = run_g0_self_test(model_pth, view, ln0, stream);
@@ -938,9 +993,11 @@ int main(int argc, char** argv) {
   }
 
   v4::CtrlHeadConfig cfg{};
+  cfg.hidden_dim = (hidden_dim > 0) ? hidden_dim : std::max(512, view.channels / 2);
   cfg.model_dim = view.channels;
   cfg.use_emo_branch = use_emo_branch;
   cfg.use_prosody_branch = use_prosody_branch && (train_ds.header.prosody_dim == v4::kCtrlProsodyDim);
+  cfg.training_mode = true;
   v4::CtrlBranchModule ctrl(cfg, seed);
 
   // Build V4.2 training loss config (logit adjustment + asymmetric anti-抢话 + hard-pause boost)
@@ -971,18 +1028,39 @@ int main(int argc, char** argv) {
               train_loss_cfg.logit_adj[0], train_loss_cfg.logit_adj[1], train_loss_cfg.logit_adj[2],
               train_loss_cfg.logit_adj[3], train_loss_cfg.logit_adj[4]);
 
+  const bool is_nora = (adapter_method == "nora");
+  const float eff_lr_a_mult = (lr_a_mult >= 0.0f) ? lr_a_mult : (lora_init == "paper" ? 1.0f : 2.0f);
+  const float eff_adam_eps = (adam_eps > 0.0f) ? adam_eps : (lora_init == "paper" ? 1.0e-8f : 1.0e-10f);
+  const std::string adapter_best_name = is_nora ? "ctrl_nora_best.pth" : "ctrl_miss_best.pth";
+  const std::string adapter_latest_name = is_nora ? "ctrl_nora_latest.pth" : "ctrl_miss_latest.pth";
+
   std::unique_ptr<rwkv_bf16_miss::Trainer> miss_trainer;
   if (miss_rank > 0) {
+    if (is_nora) {
+      rwkv_bf16_nora::set_fast_bf16(nora_fast_bf16);
+    }
     Json::Value mc(Json::objectValue);
-    mc["method"] = "miss";
+    mc["method"] = is_nora ? "nora" : "miss";
     mc["base_fingerprint"] = bf16_model.base_fingerprint();
     mc["seed"] = static_cast<Json::UInt64>(seed);
+    if (is_nora) {
+      mc["initialization"] = "nora_init";
+      mc["lora_init"] = lora_init;
+      mc["lr_a_mult"] = eff_lr_a_mult;
+      mc["adam_eps"] = eff_adam_eps;
+    }
     miss_trainer = std::make_unique<rwkv_bf16_miss::Trainer>(
         view, miss_rank, static_cast<float>(miss_rank), miss_targets,
         batch_size * seq_len, mc, stream);
-    std::printf("[train_ctrl] Enabled S_ctrl-only MiSS adapter: rank=%d targets=%s params=%.2fM\n",
-                miss_rank, miss_targets.c_str(),
+    std::printf("[train_ctrl] Enabled S_ctrl-only %s adapter: rank=%d targets=%s params=%.2fM",
+                adapter_method.c_str(), miss_rank, miss_targets.c_str(),
                 static_cast<double>(miss_trainer->gradient_size()) / 1e6);
+    if (is_nora) {
+      std::printf(" (lora_init=%s lr_a_mult=%.2f adam_eps=%.1e fast_bf16=%d)",
+                  lora_init.c_str(), eff_lr_a_mult, eff_adam_eps, nora_fast_bf16 ? 1 : 0);
+    }
+    std::printf("\n");
+    if (is_nora) miss_trainer->print_adapter_health("init");
   }
 
   CtrlTrainEngine eng(view, ln0, ctrl, miss_trainer.get(), batch_size, seq_len, stream);
@@ -1144,7 +1222,7 @@ int main(int argc, char** argv) {
     // Save latest + best promoted checkpoint
     ctrl.save_pth((fs::path(out_dir) / "ctrl_adapter_latest.pth").string(), bf16_model.base_fingerprint());
     if (miss_trainer) {
-      const auto latest_miss = fs::path(out_dir) / "ctrl_miss_latest.pth";
+      const auto latest_miss = fs::path(out_dir) / adapter_latest_name;
       std::error_code ec;
       fs::remove_all(latest_miss, ec);
       miss_trainer->export_adapter(latest_miss.string());
@@ -1154,7 +1232,7 @@ int main(int argc, char** argv) {
       best_score = score;
       ctrl.save_pth((fs::path(out_dir) / "ctrl_adapter_best.pth").string(), bf16_model.base_fingerprint());
       if (miss_trainer) {
-        const auto best_miss = fs::path(out_dir) / "ctrl_miss_best.pth";
+        const auto best_miss = fs::path(out_dir) / adapter_best_name;
         std::error_code ec;
         fs::remove_all(best_miss, ec);
         miss_trainer->export_adapter(best_miss.string());
@@ -1186,6 +1264,9 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (miss_trainer && is_nora) {
+    miss_trainer->print_adapter_health("final");
+  }
   gpu_check(cudaStreamDestroy(stream), "destroy stream");
   std::printf("[train_ctrl] Finished! any_gate_passed=%s best_score=%.4f\n",
               any_gate_passed ? "true" : "false", best_score);
