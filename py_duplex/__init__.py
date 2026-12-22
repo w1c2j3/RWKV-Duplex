@@ -1,9 +1,24 @@
-"""PyTorch RWKV-Lightning Hybrid Full-Duplex SpeechChat Package.
+"""RWKV-Duplex v4.2 unified runtime package (Zero-ASR C++/HIP/CUDA engine + streaming TTS + Web/Mobile server)."""
 
-Architecture:
-  - Perception : Streaming 12.5Hz GPU SenseVoice-Small (240ms sliding lookahead + Emotion + Soft-Semantic Bridge)
-  - Core Brain : RWKV-Vibe/rwkv_lightning (`RWKV_x070` FP16 / GemLite A16W8_INT8 / A16W8_FP8 / A16W4_HQQ_INT)
-                 Plug-and-play across 2.9B (local 16GB) and 7.2B (4x4090 / quantized)!
-  - Retrieval  : Non-blocking Async Full-Duplex Web Search & Live Weather (`Open-Meteo` + `Wikipedia zh` + `DDG`)
-  - TTS        : Expressive Multi-Emotion ZipVoice-Distill 24kHz (5 studio Nahida emotion references + full-sentence arcs)
-"""
+from py_duplex.audio_utils import (
+    CHUNK_16K,
+    CHUNK_SEC,
+    FRAME_BYTES,
+    SR_AUDIO,
+    SR_CTRL,
+)
+from py_duplex.config import DuplexConfig, resolve_engine_command
+from py_duplex.voices import ANIME8_VOICES, VOICE_PERSONAS, build_persona_system_prompt
+
+__all__ = [
+    "ANIME8_VOICES",
+    "CHUNK_16K",
+    "CHUNK_SEC",
+    "DuplexConfig",
+    "FRAME_BYTES",
+    "SR_AUDIO",
+    "SR_CTRL",
+    "VOICE_PERSONAS",
+    "build_persona_system_prompt",
+    "resolve_engine_command",
+]

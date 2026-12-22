@@ -34,189 +34,55 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from py_duplex.audio_utils import (
+    CHUNK_16K,
+    CHUNK_SEC,
+    SR_AUDIO,
+    SR_CTRL,
+    normalize_rms,
+    pcm_f32_to_i16_b64,
+    resample_linear,
+    save_wav,
+    trim_silence,
+)
+from py_duplex.config import DuplexConfig, resolve_engine_command
 from py_duplex.dsh_live_tools import DshLiveToolExecutor
+from py_duplex.engine_client import V4Client
 from py_duplex.tts_expressive import (
     EMOTION_MAP,
     MARCH7TH_VOICE_BANK,
     parse_emotion_and_clean,
 )
+from py_duplex.tts_synth import VIVIAN_REF, AssistantSynth, tts_path
 
 OUT_DIR = ROOT / "demos"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-SR_CTRL = 16000
-SR_AUDIO = 24000
-CHUNK_SEC = 0.08  # 80ms streaming chunk
-CHUNK_16K = int(SR_CTRL * CHUNK_SEC)  # 1280 samples
-
-
-def resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
-    if src_sr == dst_sr or len(wav) <= 1:
-        return wav.astype(np.float32, copy=False)
-    n_dst = int(round(len(wav) * dst_sr / src_sr))
-    x_old = np.linspace(0.0, 1.0, len(wav), dtype=np.float64)
-    x_new = np.linspace(0.0, 1.0, n_dst, dtype=np.float64)
-    return np.interp(x_new, x_old, wav).astype(np.float32)
-
-
-def trim_silence(wav: np.ndarray, sr: int, thresh: float = 0.012, pad_ms: int = 40) -> np.ndarray:
-    idx = np.where(np.abs(wav) >= thresh)[0]
-    if len(idx) == 0:
-        return wav
-    pad = int(sr * pad_ms / 1000)
-    lo = max(0, int(idx[0]) - pad)
-    hi = min(len(wav), int(idx[-1]) + pad)
-    return wav[lo:hi].astype(np.float32, copy=True)
-
-
-def normalize_rms(wav: np.ndarray, target_rms: float = 0.09, peak_lim: float = 0.92) -> np.ndarray:
-    rms = float(np.sqrt(np.mean(wav * wav) + 1e-12))
-    if rms > 1e-5:
-        wav = wav * (target_rms / rms)
-    peak = float(np.max(np.abs(wav)) + 1e-12)
-    if peak > peak_lim:
-        wav = wav * (peak_lim / peak)
-    return wav.astype(np.float32)
-
-
-def pcm_f32_to_i16_b64(pcm: np.ndarray) -> str:
-    clipped = np.clip(pcm, -1.0, 1.0)
-    i16 = (clipped * 32767.0).astype(np.int16)
-    return base64.b64encode(i16.tobytes()).decode("ascii")
-
-
-def save_wav(path: Path, audio: np.ndarray, sr: int) -> None:
-    arr = np.clip(audio, -1.0, 1.0)
-    if arr.ndim == 1:
-        n_ch = 1
-        i16 = (arr * 32767.0).astype(np.int16)
-    else:
-        assert arr.ndim == 2 and arr.shape[1] == 2
-        n_ch = 2
-        i16 = (arr * 32767.0).astype(np.int16)
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(n_ch)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(i16.tobytes())
 
 
 def engine_command(args: argparse.Namespace) -> list[str]:
-    """Resolve local README paths, keeping the original MI250 layout opt-in."""
-    if args.ssh_host:
-        root = "~/rwkv-duplex-v4"
-        repo = f"{root}/repo"
-        defaults = [
-            f"{repo}/build_hip/duplex_v4_cli",
-            f"{root}/models/rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth",
-            f"{repo}/src/rwkv/rwkv_vocab_v20230424.txt",
-            f"{root}/models/sensevoice_encoder_512.safetensors",
-            f"{root}/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth",
-            f"{root}/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth",
-            f"{root}/runs/exp_stageb_b2_clean_v2_512/content_proj_best.pth",
-        ]
-    else:
-        models = args.models_dir
-        defaults = [
-            ROOT / "build/duplex_v4_cli",
-            models / "rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth",
-            ROOT / "src/rwkv/rwkv_vocab_v20230424.txt",
-            models / "sensevoice_enc_12p5hz/sensevoice_encoder_512.safetensors",
-            models / "v42_ctrl_360ms_miss8/ctrl_adapter_best.pth",
-            models / "v42_ctrl_360ms_miss8/ctrl_miss_best.pth",
-            models / "v4_stage_b_content_frozen/content_proj_best.pth",
-        ]
-    keys = ("cli_bin", "model", "vocab", "sensevoice", "ctrl_adapter", "ctrl_miss", "content_proj")
-    for key, default in zip(keys, defaults):
-        if getattr(args, key) is None:
-            setattr(args, key, str(default))
-    if not args.content_proj:
-        raise ValueError("--content-proj is required (Pure Zero-ASR mode)")
-    if not args.ssh_host:
-        missing = [getattr(args, k) for k in (*keys, "content_miss")
-                   if getattr(args, k) and not Path(getattr(args, k)).is_file()]
-        if missing:
-            raise FileNotFoundError("Missing local engine files:\n" + "\n".join(missing))
-    cmd = [args.cli_bin, "--mode", "serve-stdio"]
-    for key in (*keys[1:], "content_miss"):
-        if getattr(args, key):
-            cmd.extend(["--" + key.replace("_", "-"), getattr(args, key)])
-    cmd.extend([
-        "--arbiter-v2", "--sv-left-ctx", str(args.sv_left_ctx),
-        "--lookahead-lfr", str(args.lookahead_lfr), "--cmix-sparse", args.cmix_sparse,
-        "--soft-duck-gain", "0.35", "--tc-fast", "0.54", "--tc-confirm", "0.42",
-        "--min-tc-sil", "0.24", "--bc-s1", "3.5", "--bc-s2", "2.5", "--bc-s3", "1.0",
-    ])
-    if args.ssh_host:
-        def quote_remote(value: str) -> str:
-            for prefix in ("~/", "$HOME/"):
-                if value.startswith(prefix):
-                    return '"$HOME"/' + shlex.quote(value[len(prefix):])
-            return shlex.quote(value)
-        remote = ('LD_LIBRARY_PATH="/opt/rocm/lib:${LD_LIBRARY_PATH:-}" '
-                  f"HIP_VISIBLE_DEVICES={args.gpu_id} HSA_XNACK=0 RWKV_HIP_ADAPTER_OPT=1 "
-                  + " ".join(map(quote_remote, cmd)))
-        return ["ssh", "-o", "BatchMode=yes", "--", args.ssh_host, remote]
-    return cmd
-
-
-class V4Client:
-    """Persistent stdio client to the native engine."""
-
-    def __init__(self, cmd: list[str], gpu_id: int) -> None:
-        print(f"[v4] Starting {cmd[0]} on GPU {gpu_id}", flush=True)
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu_id), HIP_VISIBLE_DEVICES=str(gpu_id),
-                   RWKV_HIP_ADAPTER_OPT="1")
-        self.proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        assert self.proc.stdout is not None and self.proc.stdin is not None
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError(f"V4 engine exited before ready (exit {self.proc.wait()})")
-            line = line.strip()
-            if line.startswith("{"):
-                obj = json.loads(line)
-                if obj.get("ready"):
-                    if not obj.get("zero_asr_content"):
-                        self.close()
-                        raise RuntimeError("Engine started without the Stage B projector")
-                    print(f"[v4] READY: {obj}", flush=True)
-                    break
-
-    def call(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self.proc.stdin.flush()
-        for line in self.proc.stdout:
-            if line.lstrip().startswith("{"):
-                response = json.loads(line)
-                if "error" in response:
-                    raise RuntimeError(response["error"])
-                return response
-        raise RuntimeError(f"V4 engine closed unexpectedly (exit {self.proc.wait()})")
-
-    def close(self) -> None:
-        try:
-            self.call({"cmd": "quit"})
-        except Exception:
-            pass
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-
-
-def tts_path(models_dir: Path, variant: str) -> str:
-    name = f"Qwen3-TTS-12Hz-1.7B-{variant}"
-    local = models_dir / name
-    return str(local) if local.is_dir() else f"Qwen/{name}"
+    """Resolves `duplex_v4_cli --mode serve-stdio` command via unified `py_duplex.config`."""
+    cfg = DuplexConfig(
+        profile=getattr(args, "profile", "auto"),
+        gpu_id=args.gpu_id,
+        ssh_host=args.ssh_host,
+        models_dir=Path(args.models_dir),
+        cli_bin=args.cli_bin,
+        model=args.model,
+        vocab=args.vocab,
+        sensevoice=args.sensevoice,
+        ctrl_adapter=args.ctrl_adapter,
+        ctrl_miss=args.ctrl_miss,
+        content_proj=args.content_proj,
+        content_miss=args.content_miss,
+        sys_prompt_file=args.sys_prompt_file,
+        sv_left_ctx=args.sv_left_ctx,
+        lookahead_lfr=args.lookahead_lfr,
+        cmix_sparse=args.cmix_sparse,
+        wkv16=bool(getattr(args, "wkv16", False)),
+        gpu_embedding=bool(getattr(args, "gpu_embedding", False)),
+        no_sv_tp=bool(getattr(args, "no_sv_tp", False)),
+    )
+    return resolve_engine_command(cfg)
 
 
 def synthesize_user_clips(models_dir: Path, device: str, voice: str) -> Dict[str, np.ndarray]:
@@ -277,130 +143,6 @@ def synthesize_user_clips(models_dir: Path, device: str, voice: str) -> Dict[str
     gc.collect()
     torch.cuda.empty_cache()
     return clips
-
-
-VIVIAN_REF = (ROOT / "build/v4_inputs/vivian.wav", "今天的天气真好，我们一起去江边走走吧，顺便拍几张照片。")
-
-
-class AssistantSynth:
-    """Qwen3-TTS-12Hz-1.7B-Base voice cloner with single studio anchor (March 7th or synthetic Vivian),
-    low-variance PredictorGraph, cross-segment ICL acoustic tail chaining (pinned x-vector),
-    cosine fades, and natural inter-sentence breath pauses."""
-
-    def __init__(self, models_dir: Path, device: str, voice: str) -> None:
-        from faster_qwen3_tts import FasterQwen3TTS
-
-        self.bank = MARCH7TH_VOICE_BANK if voice == "march7th" else {"neutral": VIVIAN_REF}
-        print(f"[tts] Assistant voice: {voice} (Qwen3-TTS Base, low-var PredictorGraph)", flush=True)
-        self.model = FasterQwen3TTS.from_pretrained(
-            tts_path(models_dir, "Base"),
-            device=device,
-            dtype=torch.bfloat16,
-            attn_implementation="sdpa",
-            max_seq_len=512,
-        )
-        # Lock low-variance acoustic codebook sampling (RVQ 1..15) BEFORE CUDA Graph capture!
-        pg = getattr(self.model, "predictor_graph", None)
-        if pg is not None:
-            pg.temperature = 0.45
-            pg.top_k = 20
-            pg.top_p = 0.85
-
-        rw, rt = self.bank["neutral"]
-        self.anchor_wav = str(rw)
-        self.anchor_txt = rt
-        with wave.open(str(rw), "rb") as wf:
-            ch, sr_a, nf = wf.getnchannels(), wf.getframerate(), wf.getnframes()
-            raw = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float32) / 32768.0
-            if ch > 1:
-                raw = raw[0::ch]
-        anc_24k = resample_linear(raw, sr_a, SR_AUDIO)
-        self.anchor_spk_emb = self.model.model.model.extract_speaker_embedding(anc_24k, SR_AUDIO)
-
-        # Warmup once
-        self.model.generate_voice_clone(
-            text="嗨，我是三月七。",
-            language="Chinese",
-            ref_audio=self.anchor_wav,
-            ref_text=self.anchor_txt,
-            max_new_tokens=40,
-            temperature=0.45,
-            top_k=20,
-            top_p=0.85,
-            repetition_penalty=1.05,
-        )
-        torch.cuda.synchronize()
-        print("[tts] Ready!", flush=True)
-
-    @staticmethod
-    def _postprocess(w: np.ndarray, add_tail_pause_s: float = 0.0) -> np.ndarray:
-        w = trim_silence(w, SR_AUDIO, thresh=0.004, pad_ms=65)
-        # Fixed calibrated gain (no per-sentence RMS jump) + smooth 12ms cosine fade-in/out
-        w = np.clip(w * 0.85, -0.94, 0.94).astype(np.float32)
-        fn = min(len(w) // 4, int(0.012 * SR_AUDIO))
-        if fn > 4:
-            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
-            w[:fn] *= ramp
-            w[-fn:] *= ramp[::-1]
-        if add_tail_pause_s > 0.0:
-            w = np.concatenate([w, np.zeros(int(round(add_tail_pause_s * SR_AUDIO)), dtype=np.float32)])
-        return w
-
-    def synth_turn_segments(self, segments: List[Dict[str, Any]]) -> List[np.ndarray]:
-        """Synthesizes all segments of a single turn with cross-segment ICL acoustic tail chaining
-        (pinned studio anchor x-vector) + 220ms natural inter-sentence breath pauses."""
-        out_wavs: List[np.ndarray] = []
-        prev_raw: Optional[np.ndarray] = None
-        prev_txt: str = ""
-        n_segs = len(segments)
-        for idx, seg in enumerate(segments):
-            emo_key = EMOTION_MAP.get(seg.get("emotion", "自然"), "neutral")
-            _, clean_txt = parse_emotion_and_clean(seg["text"], default_emotion=emo_key)
-            if not clean_txt.strip():
-                clean_txt = seg["text"].strip()
-            if prev_raw is not None and prev_txt:
-                tail_sil = np.zeros(int(0.35 * SR_AUDIO), dtype=np.float32)
-                ref_arr = np.concatenate([prev_raw[-int(6.0 * SR_AUDIO):], tail_sil]).astype(np.float32)
-                p_items = self.model.model.create_voice_clone_prompt(
-                    ref_audio=(ref_arr, SR_AUDIO),
-                    ref_text=prev_txt,
-                    x_vector_only_mode=False,
-                )
-                p_items[0].ref_spk_embedding = self.anchor_spk_emb
-                wavs, sr = self.model.generate_voice_clone(
-                    text=clean_txt,
-                    language="Chinese",
-                    voice_clone_prompt=p_items,
-                    ref_text=prev_txt,
-                    max_new_tokens=220,
-                    temperature=0.45,
-                    top_k=20,
-                    top_p=0.85,
-                    repetition_penalty=1.05,
-                )
-            else:
-                wavs, sr = self.model.generate_voice_clone(
-                    text=clean_txt,
-                    language="Chinese",
-                    ref_audio=self.anchor_wav,
-                    ref_text=self.anchor_txt,
-                    max_new_tokens=220,
-                    temperature=0.45,
-                    top_k=20,
-                    top_p=0.85,
-                    repetition_penalty=1.05,
-                )
-            raw_24k = resample_linear(
-                np.asarray(wavs[0] if isinstance(wavs, (list, tuple)) else wavs, dtype=np.float32).reshape(-1),
-                int(sr),
-                SR_AUDIO,
-            )
-            prev_raw = raw_24k
-            prev_txt = clean_txt
-            # Append natural 220ms inter-sentence breath pause after every non-final segment
-            tail_pause = 0.22 if idx + 1 < n_segs else 0.0
-            out_wavs.append(self._postprocess(raw_24k, add_tail_pause_s=tail_pause))
-        return out_wavs
 
 
 class TimelineRecorder:
@@ -494,12 +236,21 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--content-proj")
     ap.add_argument("--content-miss", default="")
     ap.add_argument("--cli-bin")
-    ap.add_argument("--voice", choices=("auto", "march7th", "vivian"), default="auto")
+    ap.add_argument("--voice", default="auto", help="Preset voice id (auto/march7th/furina/firefly/kafka/silverwolf/zhongli/danheng/aventurine/vivian)")
     ap.add_argument("--seed", type=int, default=42, help="Torch seed for synthesized audio")
     ap.add_argument("--prepare-only", action="store_true", help="Write user WAVs and golden_audio_3.jsonl only")
     ap.add_argument("--lookahead-lfr", type=int, default=0)
     ap.add_argument("--sv-left-ctx", type=int, default=24)
     ap.add_argument("--cmix-sparse", help="Default: off on CUDA, no-fc on HIP")
+    ap.add_argument("--wkv16", action="store_true", help="Use FP16 WKV states to halve state VRAM")
+    ap.add_argument("--gpu-embedding", action="store_true", help="Keep emb+ln0 on GPU VRAM (default off)")
+    ap.add_argument("--no-sv-tp", action="store_true", help="Skip SenseVoice 20-layer tp_encoders (-121 MiB)")
+    ap.add_argument("--sys-prompt-file", help="Optional custom compact system prompt file")
+    ap.add_argument("--tts-backend", choices=("qwen", "zipvoice"), default="qwen")
+    ap.add_argument("--tts-size", choices=("0.6B", "1.7B"), default="0.6B")
+    ap.add_argument("--tts-model", help="Optional explicit Qwen3-TTS checkpoint dir (e.g. Qwen3-TTS-12Hz-0.6B-Anime8/best)")
+    ap.add_argument("--tts-max-seq-len", type=int, default=256)
+    ap.add_argument("--tts-chunk-size", type=int, default=4, help="Codec frames per TTS stream chunk (4=~333ms, 0=disable)")
     ap.add_argument("--out-prefix", default="v4_local")
     args = ap.parse_args(argv)
     if args.cmix_sparse is None:
@@ -530,7 +281,16 @@ def main() -> int:
         print(manifest)
         return 0
 
-    m7 = AssistantSynth(args.models_dir, device, args.voice)
+    m7 = AssistantSynth(
+        args.models_dir,
+        device,
+        args.voice,
+        tts_backend=args.tts_backend,
+        tts_size=args.tts_size,
+        max_seq_len=args.tts_max_seq_len,
+        chunk_size=args.tts_chunk_size,
+        tts_model=args.tts_model,
+    )
     dsh_tools = DshLiveToolExecutor()
     eng = V4Client(cmd, args.gpu_id)
 
