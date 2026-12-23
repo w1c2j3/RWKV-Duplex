@@ -1496,6 +1496,7 @@ int main(int argc, char** argv) {
     else if (a == "--tc-fast") cfg.tc_fast_thresh = std::stof(need("--tc-fast"));
     else if (a == "--tc-confirm") cfg.tc_confirm_thresh = std::stof(need("--tc-confirm"));
     else if (a == "--min-tc-sil") cfg.min_tc_silence_s = std::stof(need("--min-tc-sil"));
+    else if (a == "--max-pause-timeout") cfg.max_pause_timeout_s = std::stof(need("--max-pause-timeout"));
     else if (a == "--bc-s1") cfg.bc_mult_step1 = std::stof(need("--bc-s1"));
     else if (a == "--bc-s2") cfg.bc_mult_step2 = std::stof(need("--bc-s2"));
     else if (a == "--bc-s3") cfg.bc_mult_step3 = std::stof(need("--bc-s3"));

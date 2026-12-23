@@ -748,16 +748,18 @@ struct DualStateDuplexEngine::Impl {
         }
       } else {
         // V4.2 Impulse-Aware + Comma-Guarded Turn-Complete Arbiter:
-        // - fast_fire: strong TC majority (>= tc_fast_thresh and >= P(KL)) after >= min_tc_silence_s -> ~280-360ms!
-        // - confirm_fire: boundary TC impulse (>= tc_confirm_thresh) followed by sustained silence (>= 0.52s) -> ~560-640ms!
+        // - fast_fire: strong TC majority (>= tc_fast_thresh and >= P(KL)) after >= min_tc_silence_s -> ~200-360ms!
+        // - confirm_fire: boundary TC impulse (peak >= tc_confirm_thresh during current silence)
+        //   followed by sustained silence (>= 0.44s) -> ~450-560ms!
         const bool active_loud = (rms >= cfg.vad_rms_onset * 1.4f);
         const bool tc_beats_kl = (tc_score >= dec.probs[kCtrlKeepListening]);
+        const float peak_tc = (rms >= cfg.vad_rms_onset) ? 0.0f : std::max(prev_tc_prob, tc_score);
         const bool fast_fire = (!active_loud && silence_sec >= cfg.min_tc_silence_s &&
                                 tc_score >= cfg.tc_fast_thresh && tc_beats_kl);
         const bool confirm_fire =
             (!active_loud && rms < cfg.vad_rms_onset &&
-             silence_sec >= std::max(cfg.min_tc_silence_s + 0.24f, 0.52f) &&
-             prev_tc_prob >= cfg.tc_confirm_thresh);
+             silence_sec >= std::max(cfg.min_tc_silence_s + 0.20f, 0.44f) &&
+             peak_tc >= cfg.tc_confirm_thresh);
         const bool timeout_fire = (silence_sec >= cfg.max_pause_timeout_s);
         if (has_speech_in_turn && (fast_fire || confirm_fire || timeout_fire)) {
           dec.action = kCtrlTurnComplete;
@@ -767,7 +769,7 @@ struct DualStateDuplexEngine::Impl {
           tc_consec_steps = 0;
           prev_tc_prob = 0.0f;
         } else {
-          prev_tc_prob = (rms >= cfg.vad_rms_onset) ? 0.0f : tc_score;
+          prev_tc_prob = peak_tc;
         }
       }
     }

@@ -193,9 +193,33 @@ class _BuiltinDeepSeekSearchProvider:
 
 
 class DshLiveToolExecutor:
-    """Executes `web_search` and `web_fetch` tool calls emitted natively by RWKV-7 2.9B."""
+    """Executes `web_search` and `web_fetch` tool calls emitted natively by RWKV-7."""
+
+    @staticmethod
+    def _load_local_env() -> None:
+        """Loads gitignored `.env.local` / `.env` in repo root without overriding explicit env vars."""
+        for fname in (".env.local", ".env"):
+            env_path = ROOT / fname
+            if not env_path.is_file():
+                continue
+            try:
+                for raw in env_path.read_text(encoding="utf-8").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    key, sep, val = line.partition("=")
+                    key = key.strip()
+                    if not sep or not key:
+                        continue
+                    val = val.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+                        val = val[1:-1]
+                    os.environ.setdefault(key, val)
+            except OSError:
+                pass
 
     def __init__(self, max_workers: int = 4, ttl_seconds: float = 600.0) -> None:
+        self._load_local_env()
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="dsh-tool")
         self._ttl_seconds = float(ttl_seconds)
         self._lock = threading.Lock()
@@ -204,29 +228,30 @@ class DshLiveToolExecutor:
         self._url_cache: dict[str, tuple[float, str]] = {}
         self._search_cache: dict[str, tuple[float, list[dict[str, str]]]] = {}
         self._weather_cache: dict[str, tuple[float, str]] = {}
-        try:
-            from rwkv_search_reader.config import get_settings
-            from rwkv_search_reader.search import DeepSeekSearchProvider
-
-            settings = get_settings()
-            if settings.deepseek_api_key:
-                self._ds_provider = DeepSeekSearchProvider(settings)
-        except Exception:
-            self._ds_provider = None
-        if self._ds_provider is None:
-            ds_key = (
-                os.environ.get("DEEPSEEK_API_KEY")
-                or os.environ.get("DS_SEARCH_API_KEY")
-                or os.environ.get("SEARCH_READER_DEEPSEEK_API_KEY")
-                or ""
+        # Prefer explicit process env or local repo .env.local before sibling RWKV-SearchReader
+        ds_key = (
+            os.environ.get("DEEPSEEK_API_KEY")
+            or os.environ.get("DS_SEARCH_API_KEY")
+            or os.environ.get("SEARCH_READER_DEEPSEEK_API_KEY")
+            or ""
+        ).strip()
+        if ds_key:
+            ds_base = (
+                os.environ.get("SEARCH_READER_DEEPSEEK_BASE_URL")
+                or os.environ.get("DEEPSEEK_BASE_URL")
+                or "https://api.deepseek.com"
             ).strip()
-            if ds_key:
-                ds_base = (
-                    os.environ.get("SEARCH_READER_DEEPSEEK_BASE_URL")
-                    or os.environ.get("DEEPSEEK_BASE_URL")
-                    or "https://api.deepseek.com"
-                ).strip()
-                self._ds_provider = _BuiltinDeepSeekSearchProvider(ds_key, base_url=ds_base)
+            self._ds_provider = _BuiltinDeepSeekSearchProvider(ds_key, base_url=ds_base)
+        if self._ds_provider is None:
+            try:
+                from rwkv_search_reader.config import get_settings
+                from rwkv_search_reader.search import DeepSeekSearchProvider
+
+                settings = get_settings()
+                if settings.deepseek_api_key:
+                    self._ds_provider = DeepSeekSearchProvider(settings)
+            except Exception:
+                self._ds_provider = None
 
     def _detect_weather_city(self, queries: list[str], ori_question: str) -> str:
         combined = " ".join(queries) + " " + (ori_question or "")
@@ -312,9 +337,26 @@ class DshLiveToolExecutor:
 
             hits: list[dict[str, str]] = []
             seen_urls: set[str] = set()
+            pure_weather = bool(wx_city) and all(WEATHER_QUERY_RE.search(q) for q in q_list)
             wx_fut = self._pool.submit(self._get_weather_cached, wx_city) if wx_city else None
 
-            if self._ds_provider is not None and now >= self._ds_disabled_until:
+            # Fast-path pure weather queries via Open-Meteo (~300ms, compact prompt) without blocking on web search
+            if pure_weather and wx_fut is not None:
+                try:
+                    wx_txt = wx_fut.result(timeout=5.0)
+                    if wx_txt:
+                        hits.append(
+                            {
+                                "title": f"{wx_city}实时天气与明日预报 (Open-Meteo)",
+                                "url": f"https://open-meteo.com/forecast?city={urllib.parse.quote(wx_city)}",
+                                "snippet": wx_txt,
+                            }
+                        )
+                        wx_fut = None
+                except Exception:
+                    wx_fut = None
+
+            if not hits and self._ds_provider is not None and now >= self._ds_disabled_until:
                 try:
                     futs = [
                         self._pool.submit(

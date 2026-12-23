@@ -338,3 +338,38 @@ class BrowserSessionTests(IsolatedAsyncioTestCase):
         self.assertAlmostEqual(float(blended[95]), -0.5, places=4)
         max_step = float(np.max(np.abs(np.diff(blended[:96]))))
         self.assertLess(max_step, 0.02)
+
+    async def test_speculative_cancel_preserves_prior_audio_frames(self):
+        # User speaks first clause (2 loud frames) -> premature turn starts (no audio sent yet)
+        # -> user keeps speaking (2 loud frames) -> speculative cancel MUST retain all 4 frames!
+        f1 = (b"\x00\x20") * (FRAME_BYTES // 2)
+        f2 = (b"\x00\x24") * (FRAME_BYTES // 2)
+        f3 = (b"\x00\x28") * (FRAME_BYTES // 2)
+        f4 = (b"\x00\x2c") * (FRAME_BYTES // 2)
+
+        started = asyncio.Event()
+
+        async def slow_native(cmd, **args):
+            self.calls.append((cmd, args))
+            if cmd == "begin_turn_audio":
+                started.set()
+                await asyncio.sleep(5)
+            if cmd == "finalize":
+                return dict(parity_diff=0, confirmed_turns=0)
+            if cmd == "step":
+                return dict(
+                    ctrl_ms=8, tts_gain=1, ignored_backchannel=False, rms=0.25,
+                    triggered_barge_in=False, triggered_turn_complete=False,
+                )
+            return {}
+
+        self.runtime.call.side_effect = slow_native
+        self.session.frames = [f1, f2]
+        await self.session.begin()
+        await asyncio.wait_for(started.wait(), 1.0)
+        # No TTS audio sent yet (`speaking == False`), user continues talking
+        self.assertEqual(self.session.chunks_sent, 0)
+        await self.session.frame(f3)
+        await self.session.frame(f4)
+        self.assertFalse(self.session.active)
+        self.assertEqual(self.session.frames, [f1, f2, f3, f4])

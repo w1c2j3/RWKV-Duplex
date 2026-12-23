@@ -24,6 +24,9 @@ __pycache__/
 # Editor / tool caches
 .cache/
 .vscode/
+.env
+.env.local
+*.tune
 .venv/
 .venv-export/
 dist/

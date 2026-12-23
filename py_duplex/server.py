@@ -318,6 +318,7 @@ class Session:
         self.chunks_sent = 0
         self.sent = self.played = self.total = 0
         self.preroll = deque(maxlen=5)
+        self._turn_audio_frames = []
         self.clear_input()
 
     def clear_input(self):
@@ -354,6 +355,7 @@ class Session:
             parity=result["parity_diff"],
             history=result["confirmed_turns"],
         )
+        self._turn_audio_frames = []
         self.clear_input()
 
     async def begin(self, text=None):
@@ -366,12 +368,14 @@ class Session:
         self.chunks_sent = 0
         self.sent = self.played = self.total = 0
         if text is None:
+            self._turn_audio_frames = list(self.frames)
             payload = dict(
                 cmd="begin_turn_audio",
                 pcm_i16_b64=base64.b64encode(b"".join(self.frames)).decode("ascii"),
             )
             label = f"语音消息 · {len(self.frames)*0.08:.1f} 秒"
         else:
+            self._turn_audio_frames = []
             payload = dict(cmd="begin_turn", user_text=text)
             label = text
         self.clear_input()
@@ -383,8 +387,8 @@ class Session:
         ok, result = False, "当前无法联网，请直接说明限制，依据已有信息回答，不再请求工具。"
         if name == "no_tool":
             ok, result = True, json.loads(turn["tool_args_json"]).get("reason", "")
-        elif self.rt.tools and name == "web_search" and attempt < 2:
-            await self.emit("notice", text="正在联网搜索")
+        elif self.rt.tools and name in {"web_search", "web_fetch"} and attempt < 2:
+            await self.emit("notice", text="正在联网搜索" if name == "web_search" else "正在读取网页")
             try:
                 result, ok, _ = await asyncio.wait_for(
                     asyncio.to_thread(self.rt.tools.execute, name, json.loads(turn["tool_args_json"])),
@@ -585,7 +589,7 @@ class Session:
             else:
                 self.preroll.append(pcm)
             if self.active and not speaking and self.voiced >= 2:
-                overlap = self.frames
+                overlap = (self._turn_audio_frames + self.frames)[-MAX_FRAMES:]
                 await self.finish(True)
                 self.frames = overlap
                 await self.emit("listening")
@@ -627,7 +631,8 @@ class Session:
             self.preroll.append(pcm)
         if self.active:
             if dec["triggered_barge_in"] or (not speaking and self.voiced >= 2):
-                overlap = self.frames
+                prior = self._turn_audio_frames if not speaking else []
+                overlap = (prior + self.frames)[-MAX_FRAMES:]
                 await self.finish(True)
                 self.frames = overlap
                 await self.emit("listening")
@@ -635,7 +640,7 @@ class Session:
                 self.clear_input()
             return
         if self.frames and (
-            dec["triggered_turn_complete"] or self.quiet >= 26 or len(self.frames) >= MAX_FRAMES
+            dec["triggered_turn_complete"] or self.quiet >= 17 or len(self.frames) >= MAX_FRAMES
         ):
             await self.begin()
 

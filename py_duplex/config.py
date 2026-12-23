@@ -151,15 +151,22 @@ def resolve_engine_command(cfg: DuplexConfig) -> List[str]:
         if resolved[k]:
             cmd.extend(["--" + k.replace("_", "-"), resolved[k]])
 
+    prof = cfg.resolved_profile()
+    tc_fast = "0.48" if prof == "1.5b-w8a16" else "0.54"
+    tc_confirm = "0.26" if prof == "1.5b-w8a16" else "0.42"
+    min_tc_sil = "0.20" if prof == "1.5b-w8a16" else "0.24"
+    max_pause = "1.25" if prof == "1.5b-w8a16" else "2.0"
+
     cmd.extend([
         "--arbiter-v2",
         "--sv-left-ctx", str(cfg.sv_left_ctx),
         "--lookahead-lfr", str(cfg.lookahead_lfr),
         "--cmix-sparse", cfg.cmix_sparse,
         "--soft-duck-gain", "0.35",
-        "--tc-fast", "0.54",
-        "--tc-confirm", "0.42",
-        "--min-tc-sil", "0.24",
+        "--tc-fast", tc_fast,
+        "--tc-confirm", tc_confirm,
+        "--min-tc-sil", min_tc_sil,
+        "--max-pause-timeout", max_pause,
         "--bc-s1", "3.5",
         "--bc-s2", "2.5",
         "--bc-s3", "1.0",
