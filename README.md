@@ -70,31 +70,17 @@ cmake --build build -j 12 --target duplex_v4_cli
 
 ### 2. 下载开源权重
 
-所有开源推理权重均公开托管于 Hugging Face：[`RWKV-Agent-Lab/RWKV-Duplex-OpenSource`](https://huggingface.co/RWKV-Agent-Lab/RWKV-Duplex-OpenSource)（无需申请，可直接匿名下载）。
-
-- **方式 A（推荐）：仅下载 `1.5B W8A16 + Anime8 0.6B` 生产推荐栈（共约 `4.45 GiB`，8 GB 显存即可运行）**
-
-```bash
-hf download RWKV-Agent-Lab/RWKV-Duplex-OpenSource \
-  --include "puff_1p5b/*" \
-  --include "sensevoice_enc_12p5hz/*" \
-  --include "Qwen3-TTS-12Hz-0.6B-Anime8/best/*" \
-  --local-dir models
-```
-
-- **方式 B：下载全量权重（含 `1.5B W8A16` 推荐栈 + `2.9B FP16` 基线栈 + `1.7B-Base` TTS，共约 `14.2 GiB`）**
+完整推理权重已公开托管于 Hugging Face：[`RWKV-Agent-Lab/RWKV-Duplex-OpenSource`](https://huggingface.co/RWKV-Agent-Lab/RWKV-Duplex-OpenSource)（无需申请，全量仅约 **`4.42 GiB`**，8 GB 显存即可运行）：
 
 ```bash
 hf download RWKV-Agent-Lab/RWKV-Duplex-OpenSource --local-dir models
 ```
 
-| 权重目录 / 文件 | 体积 | 适用 Profile | 说明 |
-| --- | :---: | :---: | --- |
-| `puff_1p5b/` | `1.67 GiB` | `1.5b-w8a16`（默认推荐） | RWKV-7 1.5B Puff v2 W8A16 主干 + `S_ctrl` / `S_content` 零 ASR 适配器 |
-| `sensevoice_enc_12p5hz/` | `449 MiB` | `1.5b-w8a16` / `2.9b-fp16` | SenseVoice-Small 连续声学编码器（不启用 CTC ASR） |
-| `Qwen3-TTS-12Hz-0.6B-Anime8/best/` | `2.33 GiB` | `1.5b-w8a16`（默认推荐） | 内置 8 角色流式 TTS（三月七 / 芙宁娜 / 流萤 / 卡芙卡 / 银狼 / 钟离 / 丹恒 / 砂金） |
-| `rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth` + `v42_ctrl_360ms_miss8/` + `v4_stage_b_content_frozen/` | `5.58 GiB` | `2.9b-fp16` | 2.9B FP16 基线主干与零 ASR 控制/内容适配权重 |
-| `Qwen3-TTS-12Hz-1.7B-Base/` | `4.33 GiB` | `2.9b-fp16`（可选） | 1.7B Base 参考声线克隆 TTS |
+| 权重目录 | 体积 | 说明 |
+| --- | :---: | --- |
+| `puff_1p5b/` | `1.66 GiB` | RWKV-7 1.5B Puff v2 W8A16 主干 + `S_ctrl` / `S_content` 零 ASR 适配器 |
+| `sensevoice_enc_12p5hz/` | `449 MiB` | SenseVoice-Small 连续声学编码器（不启用 CTC ASR） |
+| `Qwen3-TTS-12Hz-0.6B-Anime8/best/` | `2.33 GiB` | 内置 8 角色 24 kHz 流式 TTS（三月七 / 芙宁娜 / 流萤 / 卡芙卡 / 银狼 / 钟离 / 丹恒 / 砂金） |
 
 ### 3. 一键启动全双工服务（Web + 手机 App 共用）
 
