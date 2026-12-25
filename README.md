@@ -1,5 +1,9 @@
 # RWKV-Duplex (Pure Zero-ASR Full-Duplex SpeechChat)
 
+> [!WARNING]
+> **🚧 实验研究分支（`research/rwkv7-12hz-talker` · 正在研究的方向，非生产推荐栈）**
+> 本分支在稳定主干之上新增了 **RWKV-7 0.4B 12Hz 流式 Talker** 实验代码与评测记录（见 [`scripts/rwkv7_talker/README.md`](scripts/rwkv7_talker/README.md)），探索以纯线性 $O(1)$ 状态模型替代 `Qwen3-TTS-12Hz-0.6B`。目前 V3 已在 1,368h Emilia-ZH + Muon/WSD `1-sqrt` 下跑通 `CER 4.05%–4.95%`、`ECAPA 0.9925–0.9931`、W8A16 `0.77 GiB` 与 RTX 5070 Ti CUDA-Graph `12.6 ms/frame`，但**主观音质与断句演技仍落后于原版 `Qwen3-TTS-12Hz-0.6B-Anime8`（CER `0.90%`）**，后续将推进 V4（冻结原版 `CodePredictor` + 汉字语义双轨 + 教师 Hidden/KL 蒸馏）。生产部署请继续使用 `main` 分支默认方案。
+
 端到端实时全双工中文语音对话系统（支持 **AMD ROCm/HIP**、**NVIDIA CUDA** 与 **Android / iOS 双模移动端**）：
 - **核心引擎（`cpp_v4/`）**：纯 C++/HIP/CUDA、**0% CTC ASR**、单权重五状态循环架构（`S_ctrl` / `S_sys` / `S_confirmed` / `S_pre_turn` / `S_content`），支持句级流式解码、即时打断精确回滚（`parity = 0.000000`）与运行时热切换角色人设（`set_system_prompt`）。
 - **统一运行栈（`py_duplex/`）**：统一配置 Profile（`1.5b-w8a16` / `2.9b-fp16`）、单一事实来源的内置 8 角色动漫画风声线与人设、4 帧 `333 ms` CUDA Graph 块流式 TTS（含 4 ms 余弦无爆音边界平滑）、Web 控制台与移动端 REST/WebSocket 服务。
@@ -47,7 +51,8 @@ RWKV-SpeechChat/
 │   ├── export_mobile_bundle.py      #   导出移动端 ONNX + 8 角色锚点 + SHA-256 manifest
 │   ├── train_qwen3_tts_multispeaker.py  # Qwen3-TTS 多角色 SFT 训练脚本
 │   ├── run_v4_vocal_demo.py         #   纯零 ASR 闭环双声道 WAV 录演脚本
-│   └── run_v4_web.py                #   py_duplex.server 兼容启动入口
+│   ├── run_v4_web.py                #   py_duplex.server 兼容启动入口
+│   └── rwkv7_talker/                #   [WIP 正在研究] RWKV-7 0.4B 12Hz 流式 Talker 实验（Muon+WSD 1-sqrt / CUDA-Graph）
 ├── tests/                           # 单元测试（test_v4_web.py + test_v4_baseline.py）
 ├── reports/
 │   ├── v4_1p5b_puff_v2_training_report.md  # 1.5B Puff v2 (W8A16) 分阶段训练说明、参数清单与复现配置
@@ -139,3 +144,14 @@ python -m py_duplex export-mobile
 # Flutter 移动端单元与组件测试
 cd mobile_app && flutter test
 ```
+
+---
+
+## 六、正在研究的方向（WIP）：RWKV-7 0.4B 12Hz 流式 Talker
+
+> [!NOTE]
+> **研究状态：进行中（Experimental / Active Research）** — 详细架构、V1 → V3 完整消融对比、与原版 `Qwen3-TTS-12Hz-0.6B-Anime8` 的差距复盘及下一步 V4 路线图见 **[scripts/rwkv7_talker/README.md](scripts/rwkv7_talker/README.md)**。
+
+- **研究目标**：用 $O(1)$ 状态 `RWKV-7 0.4B` 替代自回归 KV-Cache 架构的 `Qwen3-TTS-12Hz-0.6B`，在保持 24 kHz 棚录级音质的前提下将 TTS 显存压至 **W8A16 `0.77 GiB`**、RTX 5070 Ti CUDA-Graph 单帧推至 **`12.60 ms/f`（`RTF = 0.1575`，4 帧 TTFA `72.5 ms`）**。
+- **当前 V3 实测进展（1,368h Emilia-ZH + Lightning Muon/WSD `1-sqrt` + 棚录 Anime8 SFT）**：OOD 8 角色评测 `CER 4.05%–4.95%`、`ECAPA 0.9925–0.9931`（Top-1 `100%`），已彻底消除 V1 PoC 的力竭感；但与原版 `Qwen3-TTS-12Hz-0.6B-Anime8`（`CER 0.90%`）同屏盲听相比，在高频通透度与语义韵律上仍有差距。
+- **下一步 V4 攻关方向**：冻结原版纯净 5 层 `CodePredictor`（隔离 MP3 污染）+ 激活 RWKV-7 24 层中文语义与拼音双轨融合 + 并行教师 Hidden-State & Soft-Logit KL 联合蒸馏。
