@@ -1,6 +1,7 @@
 # RWKV-Duplex 纯零 ASR（Pure Zero-ASR）单权重双状态架构与 MI250 验收报告
 
 - **日期**：2026-12-17
+- **版本范围**：本文记录 **RWKV-7 2.9B FP16 基线栈** 的全量验收；当前推荐的 **1.5B Puff v2（W8A16）** 分阶段训练说明、控制/内容分支参数清单与复现配置请见 [v4_1p5b_puff_v2_training_report.md](v4_1p5b_puff_v2_training_report.md)。
 - **架构定位**：纯 C++/HIP（**0% PyTorch 训练与核心推理、0% CTC ASR**）单权重五状态（`S_ctrl` / `S_sys` / `S_confirmed` / `S_pre_turn` / `S_content`）全双工语音直输系统
 - **共享底座**：单份 `RWKV-7 2.9B DSH-ZH v3`（`5.49 GiB`）+ `SenseVoice-Small` 70 层 SAN-M 连续声学编码器（`449 MiB`，**永不调用 CTC 头**），依托未修改的子模块 `rwkv-lightning-v1.8.20`（`e218f9d`）在 AMD MI250（`gfx90a`, ROCm HIP）与 NVIDIA CUDA 上同源编译。
 

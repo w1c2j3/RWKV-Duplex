@@ -115,7 +115,11 @@ def test_cmake_targets_and_python_syntax() -> None:
     # Ensure markdown docs have zero broken relative links
     import re
 
-    for md in (ROOT / "README.md", ROOT / "reports/v4_zero_asr_report.md"):
+    for md in (
+        ROOT / "README.md",
+        ROOT / "reports/v4_zero_asr_report.md",
+        ROOT / "reports/v4_1p5b_puff_v2_training_report.md",
+    ):
         assert md.exists(), f"Missing doc: {md}"
         txt = md.read_text(encoding="utf-8")
         for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", txt):

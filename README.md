@@ -9,7 +9,7 @@
 
 ## 核心指标实测
 
-| 维度 | 生产推荐栈（1.5B Puff W8A16 + Anime8 0.6B） | 基线栈（2.9B FP16，详见 [reports/v4_zero_asr_report.md](reports/v4_zero_asr_report.md)） |
+| 维度 | 生产推荐栈（1.5B Puff v2 W8A16 + Anime8 0.6B，详见 [reports/v4_1p5b_puff_v2_training_report.md](reports/v4_1p5b_puff_v2_training_report.md)） | 基线栈（2.9B FP16，详见 [reports/v4_zero_asr_report.md](reports/v4_zero_asr_report.md)） |
 | --- | --- | --- |
 | **LLM 显存占用** | **`2.47 GiB`**（`2530 MiB`，W8A16 量化） | `~6.2 GiB`（FP16） |
 | **TTS 显存占用** | **`2.10 GiB`**（`Qwen3-TTS-12Hz-0.6B-Anime8`，内置 8 角色） | `~4.4 GiB`（1.7B Base） |
@@ -49,7 +49,9 @@ RWKV-SpeechChat/
 │   ├── run_v4_vocal_demo.py         #   纯零 ASR 闭环双声道 WAV 录演脚本
 │   └── run_v4_web.py                #   py_duplex.server 兼容启动入口
 ├── tests/                           # 单元测试（test_v4_web.py + test_v4_baseline.py）
-├── reports/v4_zero_asr_report.md    # 架构与 MI250 全量验收报告
+├── reports/
+│   ├── v4_1p5b_puff_v2_training_report.md  # 1.5B Puff v2 (W8A16) 分阶段训练说明、参数清单与复现配置
+│   └── v4_zero_asr_report.md               # 2.9B FP16 基线架构与 MI250 全量验收报告
 └── rwkv-lightning-v1.8.20/          # Lightning 推理/训练子模块（保持纯净）
 ```
 
@@ -114,7 +116,18 @@ python -m py_duplex export-mobile
 
 ---
 
-## 四、测试验证
+## 四、1.5B Puff v2 训练说明（纯监督 SFT，0% RL）
+
+完整参数清单、SHA-256 血统、消融实验与复现命令详见 **[reports/v4_1p5b_puff_v2_training_report.md](reports/v4_1p5b_puff_v2_training_report.md)**（2.9B 基线见 [reports/v4_zero_asr_report.md](reports/v4_zero_asr_report.md)）。核心核对要点如下：
+
+- **训练引擎与范式**：Duplex 1.5B Puff v2 的主干与双分支全部基于子模块 `rwkv-lightning-v1.8.20`（`rwkv_lightning_cuda` `@ 017f35e`）的纯 C++/HIP/CUDA BF16 引擎完成，**全部阶段均为纯监督学习（next-token CE / 5 类时序分类加权 CE），全流程未使用任何 RL 奖励**。
+- **Stage 1（1.5B 对话/工具主干，`rwkv_nora_tune_dp`）**：在公开底座 `rwkv7-g1n-1.5b-20261212-ctx65536.pth` 上联合训练 **Ortho-LoRA `r=64`（`targets=all`, `56.62M`）+ Tier-2 RWKV-7 原生记忆控制参数（`453` 张量, `16.20M`）**，合模为 `puff-v1-merged.pth`。
+- **Stage 2（`S_content` 内容分支，`duplex_train_content`）**：分两阶段纯监督 SFT——**Phase B1** 100% 冻结 `puff-v1` 主干，仅训 FP32 `ContentAudioProjector`（`1024→3072→2048`, **`9.45M`**，`val_ce=0.1783`）；**Phase B2** 热启投影器并联合训练 **Ortho-LoRA `r=16`（`targets=all`, `14.16M`）**（`val_ce=0.3006`），随后将 `r=16` 无损合模回主干并量化为 `rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq`。
+- **Stage 3（`S_ctrl` 控制分支，`duplex_train_ctrl`）**：在冻结 `puff-v1` 底座（`miss_rank=0`，**无外挂 `ctrl_miss` / `ctrl_nora` 适配器**，确保与 W8A16 量化主干零开销兼容）上，仅训练 FP32 `CtrlBranchModule`（**`7.39M`**，`audio_adapter` + `emo_evt_proj` + `prosody_proj` + `agent_state_emb` + `turn_head`），采用 5 类全双工动作纯监督加权 CE（`hard_pause_boost=1.50`），`G1=PASS`、`macro_active_F1=0.7011`。
+
+---
+
+## 五、测试验证
 
 ```bash
 # 服务端协议、配置 Profile、音频边界平滑与权限测试
