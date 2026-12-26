@@ -172,17 +172,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 """
 
 
+ROOT = Path(__file__).resolve().parents[2]
+
+
 def _find_lightning_root() -> Optional[Path]:
     env = os.environ.get("RWKV_LIGHTNING_ROOT")
     candidates = [
         Path(env) if env else None,
+        ROOT / "rwkv-lightning-v1.8.20",
+        ROOT.parent / "rwkv-lightning-v1.8.20",
         Path.home() / "rwkv-duplex-v4/repo_v2/rwkv-lightning-v1.8.20",
-        Path(__file__).resolve().parents[2] / "rwkv-lightning-v1.8.20",
     ]
     for c in candidates:
         if c and (c / "hip/bf16/rwkv7_statepassing_clampw.hip").is_file():
             return c
     return None
+
+
+def _detect_rocm_arch() -> str:
+    try:
+        dev_idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        raw_arch = getattr(torch.cuda.get_device_properties(dev_idx), "gcnArchName", "") or ""
+        arch = raw_arch.split(":")[0].strip()
+        if arch:
+            return arch
+    except Exception:
+        pass
+    return "gfx90a"
 
 
 def get_wkv7_hip_ext():
@@ -197,7 +213,8 @@ def get_wkv7_hip_ext():
 
     from torch.utils.cpp_extension import load
 
-    build_dir = Path(os.environ.get("WKV7_EXT_BUILD_DIR", Path.home() / "rwkv-talker-poc/.wkv7_ext_build"))
+    offload_arch = _detect_rocm_arch()
+    build_dir = Path(os.environ.get("WKV7_EXT_BUILD_DIR", str(ROOT / ".cache" / f"wkv7_ext_build_{offload_arch}")))
     build_dir.mkdir(parents=True, exist_ok=True)
 
     hdr_path = build_dir / "wkv7_standalone.hpp"
@@ -223,11 +240,11 @@ def get_wkv7_hip_ext():
         cpp_copy.write_text(cpp_txt)
 
     _EXT = load(
-        name="wkv7_mi250_ext",
+        name=f"wkv7_hip_{offload_arch}_ext",
         sources=[str(wrap_cpp), str(cpp_copy), str(hip_copy)],
         extra_include_paths=[str(build_dir)],
         extra_cflags=["-O3", "-DRWKV_USE_HIP"],
-        extra_cuda_cflags=["-O3", "-DRWKV_USE_HIP", "--offload-arch=gfx90a"],
+        extra_cuda_cflags=["-O3", "-DRWKV_USE_HIP", f"--offload-arch={offload_arch}"],
         build_directory=str(build_dir),
         verbose=False,
     )

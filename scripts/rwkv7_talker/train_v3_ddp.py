@@ -14,9 +14,11 @@ Implements the latest rwkv_lightning_cuda full-parameter training recipe:
 from __future__ import annotations
 
 import os
+from pathlib import Path
 # Isolate Inductor & Triton caches per LOCAL_RANK BEFORE importing torch (ROCm 7.1 safety)
 _lr_env = os.environ.get("LOCAL_RANK", "0")
-_cache_root = os.environ.get("RWKV_TALKER_CACHE_ROOT", os.path.expanduser("~/rwkv-talker-poc/.compile_cache"))
+_repo_root_early = Path(__file__).resolve().parents[2]
+_cache_root = os.environ.get("RWKV_TALKER_CACHE_ROOT", str(_repo_root_early / ".cache" / "rwkv_talker_compile"))
 os.makedirs(f"{_cache_root}/inductor_r{_lr_env}", exist_ok=True)
 os.makedirs(f"{_cache_root}/triton_r{_lr_env}", exist_ok=True)
 os.environ["TORCHINDUCTOR_CACHE_DIR"] = f"{_cache_root}/inductor_r{_lr_env}"
@@ -34,7 +36,6 @@ import statistics
 import sys
 import time
 from collections import deque
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -45,6 +46,7 @@ import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -62,12 +64,12 @@ from wkv7_hip_op import get_wkv7_hip_ext
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
     assert G.ndim == 2
     a, b, c = 3.4445, -4.7750, 2.0315
-    X = G.bfloat16()
+    Gf = G.float()
+    X = (Gf / (Gf.norm() + 1e-12)).bfloat16()
     transposed = False
     if X.shape[0] > X.shape[1]:
         X = X.T
         transposed = True
-    X = X / (X.norm() + 1e-7)
     for _ in range(steps):
         A = X @ X.T
         B = b * A + c * (A @ A)
@@ -81,7 +83,7 @@ class Muon(torch.optim.Optimizer):
     """Orthogonalized Nesterov Momentum for 2D hidden matrices with aspect-ratio RMS scaling."""
 
     def __init__(self, param_groups: List[Dict[str, Any]], momentum: float = 0.95, ns_steps: int = 5) -> None:
-        defaults = dict(lr=1e-3, weight_decay=0.02, momentum=momentum, ns_steps=ns_steps)
+        defaults = dict(lr=1e-3, weight_decay=0.02, momentum=momentum, ns_steps=ns_steps, qkv_split=False)
         super().__init__(param_groups, defaults)
 
     @torch.no_grad()
@@ -91,6 +93,7 @@ class Muon(torch.optim.Optimizer):
             wd = group["weight_decay"]
             beta = group["momentum"]
             ns_steps = group["ns_steps"]
+            qkv_split = bool(group.get("qkv_split", False))
             for p in group["params"]:
                 if p.grad is None:
                     continue
@@ -101,9 +104,17 @@ class Muon(torch.optim.Optimizer):
                 buf = st["buf"]
                 buf.mul_(beta).add_(g)
                 g_eff = g.add(buf, alpha=beta)  # Nesterov lookahead
-                u = zeropower_via_newtonschulz5(g_eff, steps=ns_steps)
-                # Aspect-ratio RMS scaling matching AdamW update norm
-                scale = math.sqrt(max(1.0, float(p.shape[0]) / float(p.shape[1])))
+                if qkv_split and g_eff.ndim == 2 and g_eff.shape[0] == 3 * g_eff.shape[1]:
+                    # Orthogonalize concatenated Q, K, V [D, D] subspaces individually!
+                    u = torch.cat(
+                        [zeropower_via_newtonschulz5(sl, steps=ns_steps) for sl in g_eff.chunk(3, dim=0)],
+                        dim=0,
+                    )
+                    scale = 1.0
+                else:
+                    u = zeropower_via_newtonschulz5(g_eff, steps=ns_steps)
+                    # Aspect-ratio RMS scaling matching AdamW update norm
+                    scale = math.sqrt(max(1.0, float(p.shape[0]) / float(p.shape[1])))
                 if wd > 0.0:
                     p.mul_(1.0 - lr * wd)
                 p.add_(u, alpha=-lr * scale)
@@ -188,6 +199,7 @@ class RankShardedDataset:
         self.anime_ids: List[int] = []
         self.index: List[Tuple[int, int]] = []       # global_i -> (chunk_id, local_i)
         self.seq_lens: List[int] = []
+        self.repeated_sources: List[Tuple[List[Dict[str, Any]], int]] = []
         self.total_hours: float = 0.0
 
     def add_emilia_shards(
@@ -279,38 +291,113 @@ class RankShardedDataset:
         self.codes_list.append(torch.cat(sub_codes, dim=0).contiguous())
         self.offsets_list.append(torch.tensor(sub_offs, dtype=torch.int64))
 
-    def __len__(self) -> int:
-        return len(self.index)
+    def add_repeated_source(self, single_copy_rows: List[Dict[str, Any]], repeat: int = 1) -> None:
+        """Registers single-copy rows to be deterministically shuffled & sharded per epoch BEFORE repeating."""
+        if single_copy_rows and repeat > 0:
+            self.repeated_sources.append((single_copy_rows, int(repeat)))
 
-    def get_batch(self, indices: List[int]) -> Tuple[torch.Tensor, List[List[int]], List[torch.Tensor], torch.Tensor]:
+    def epoch_len(self, rank: int, world_size: int) -> int:
+        n = len(self.index)
+        for rows, rep in self.repeated_sources:
+            n += len(rows[rank::world_size]) * rep
+        return n
+
+    def __len__(self) -> int:
+        return len(self.index) + sum(len(rows) * rep for rows, rep in self.repeated_sources)
+
+    def get_batch(self, indices: List[Any]) -> Tuple[torch.Tensor, List[List[int]], List[torch.Tensor], torch.Tensor]:
         ecs = []
         phs = []
         codes = []
         aids = []
-        for gi in indices:
-            cid, li = self.index[gi]
-            ecs.append(self.ecapa_list[cid][li])
-            phs.append(self.ph_list[gi])
-            offs = self.offsets_list[cid]
-            codes.append(self.codes_list[cid][int(offs[li]) : int(offs[li + 1])].long())
-            aids.append(self.anime_ids[gi])
+        for entry in indices:
+            if isinstance(entry, dict):
+                ecs.append(entry["ecapa"].to(torch.float16))
+                phs.append(entry["ph_ids"])
+                codes.append(entry["codes"].long())
+                aids.append(int(entry["anime_spk_id"]))
+            else:
+                gi = int(entry)
+                cid, li = self.index[gi]
+                ecs.append(self.ecapa_list[cid][li])
+                phs.append(self.ph_list[gi])
+                offs = self.offsets_list[cid]
+                codes.append(self.codes_list[cid][int(offs[li]) : int(offs[li + 1])].long())
+                aids.append(self.anime_ids[gi])
         return torch.stack(ecs, dim=0), phs, codes, torch.tensor(aids, dtype=torch.long)
 
-    def make_length_bucketed_batches(self, batch_size: int, seed: int) -> List[List[int]]:
-        rng = random.Random(seed)
-        n = len(self.index)
-        idx = list(range(n))
-        rng.shuffle(idx)
-        usable = (n // batch_size) * batch_size
-        idx = idx[:usable]
+    def make_length_bucketed_batches(
+        self,
+        batch_size: int,
+        seed: int,
+        ep: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+    ) -> List[List[Any]]:
+        """[P1-4] Shards single-copy sources across rank::world_size with deterministic seed+ep shuffle BEFORE
+        repeating, and distributes copies across R_max disjoint passes so repeats never pack into the same microbatch.
+        """
+        r_max = max([1] + [rep for rows, rep in self.repeated_sources if rows])
+        passes: List[List[Tuple[int, int, Any]]] = [[] for _ in range(r_max)]  # (uid, seq_len, ref)
+
+        rng_local = random.Random(seed + ep * 131 + rank * 7919)
+        em_idx = list(range(len(self.index)))
+        rng_local.shuffle(em_idx)
+        for pos, gi in enumerate(em_idx):
+            passes[pos % r_max].append((gi, self.seq_lens[gi], gi))
+
+        next_uid = len(self.index) + 1
+        for src_i, (rows, rep) in enumerate(self.repeated_sources):
+            # Identical cross-rank shuffle per epoch -> disjoint rank::world_size single-copy shard!
+            rng_global = random.Random(seed + ep * 1009 + src_i * 7919)
+            perm = list(range(len(rows)))
+            rng_global.shuffle(perm)
+            my_unique = [rows[i] for i in perm[rank::world_size]]
+            for u_order, row in enumerate(my_unique):
+                uid = next_uid
+                next_uid += 1
+                slen = int(row["seq_len"])
+                for rep_i in range(rep):
+                    passes[(u_order + rep_i) % r_max].append((uid, slen, row))
+
         pool_sz = batch_size * 32
-        batches: List[List[int]] = []
-        for p0 in range(0, len(idx), pool_sz):
-            chunk = idx[p0 : p0 + pool_sz]
-            chunk.sort(key=lambda i: self.seq_lens[i])
-            for b0 in range(0, len(chunk), batch_size):
-                batches.append(chunk[b0 : b0 + batch_size])
-        rng.shuffle(batches)
+        batches: List[List[Any]] = []
+        carry: List[Tuple[int, int, Any]] = []
+
+        for pass_entries in passes:
+            if not pass_entries:
+                continue
+            rng_local.shuffle(pass_entries)
+            usable_p = (len(pass_entries) // batch_size) * batch_size
+            pass_batches: List[List[Any]] = []
+            for p0 in range(0, usable_p, pool_sz):
+                chunk = pass_entries[p0 : min(usable_p, p0 + pool_sz)]
+                chunk.sort(key=lambda t: t[1])
+                for b0 in range(0, len(chunk), batch_size):
+                    b = chunk[b0 : b0 + batch_size]
+                    if len(b) == batch_size:
+                        pass_batches.append([t[2] for t in b])
+            rng_local.shuffle(pass_batches)
+            batches.extend(pass_batches)
+            if usable_p < len(pass_entries):
+                carry.extend(pass_entries[usable_p:])
+
+        carry.sort(key=lambda t: t[1])
+        while len(carry) >= batch_size:
+            b_refs: List[Any] = []
+            seen_uids = set()
+            rem: List[Tuple[int, int, Any]] = []
+            for entry in carry:
+                if len(b_refs) < batch_size and entry[0] not in seen_uids:
+                    b_refs.append(entry[2])
+                    seen_uids.add(entry[0])
+                else:
+                    rem.append(entry)
+            while len(b_refs) < batch_size and rem:
+                b_refs.append(rem.pop(0)[2])
+            batches.append(b_refs)
+            carry = rem
+
         return batches
 
 
@@ -349,8 +436,16 @@ def build_optimizers(
     model: RWKV7FoundationTalker12Hz,
     args: argparse.Namespace,
 ) -> Tuple[Optional[Muon], torch.optim.AdamW]:
-    muon_bb, muon_new = [], []
-    adam_w0, adam_bb_1d, adam_new_wd, adam_new_nowd, adam_cp_wd, adam_cp_nowd = [], [], [], [], [], []
+    no_wd_ids = set()
+    for mod in model.modules():
+        if isinstance(mod, (nn.Embedding, nn.LayerNorm, nn.GroupNorm)) or mod.__class__.__name__.endswith("Norm"):
+            for p in mod.parameters(recurse=False):
+                no_wd_ids.add(id(p))
+
+    muon_bb, muon_new, muon_new_qkv = [], [], []
+    adam_w0, adam_bb_wd, adam_bb_1d, adam_new_wd, adam_new_nowd, adam_cp_wd, adam_cp_nowd = (
+        [], [], [], [], [], [], []
+    )
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -359,40 +454,60 @@ def build_optimizers(
         if name == "backbone.emb.weight":
             p.requires_grad_(False)
             continue
+        lname = name.lower()
+        is_no_wd = (
+            id(p) in no_wd_ids
+            or p.squeeze().ndim < 2
+            or lname.endswith(".bias")
+            or lname.endswith(".att.r_k")
+            or "embedding" in lname
+            or "norm" in lname
+        )
         if name.startswith("code_predictor."):
-            if p.ndim >= 2 and "embedding" not in name:
+            if not is_no_wd:
                 adam_cp_wd.append(p)
             else:
                 adam_cp_nowd.append(p)
         elif name.startswith("backbone."):
             if name.endswith(".att.w0"):
                 adam_w0.append(p)
+            elif is_no_wd or ".ln" in lname:
+                adam_bb_1d.append(p)
             elif args.opt_mode == "muon_adamw" and p.ndim == 2 and min(p.shape) >= 32:
                 muon_bb.append(p)
-            elif p.ndim >= 2:
-                adam_new_wd.append(p) if False else adam_bb_1d.append(p)
+            elif p.squeeze().ndim >= 2:
+                adam_bb_wd.append(p)
             else:
                 adam_bb_1d.append(p)
         else:
-            is_emb_or_head = ("emb" in name or "head_g0" in name or "anime_spk_delta" in name)
-            if args.opt_mode == "muon_adamw" and p.ndim == 2 and min(p.shape) >= 32 and not is_emb_or_head:
+            is_emb_or_delta = ("emb" in lname or "anime_spk_delta" in lname or is_no_wd or ".ln" in lname)
+            is_head_g0 = ("head_g0" in lname)
+            is_concat_qkv = (p.ndim == 2 and p.shape[0] == 3 * p.shape[1] and "in_proj_weight" in lname)
+            if is_emb_or_delta:
+                adam_new_nowd.append(p)
+            elif args.opt_mode == "muon_adamw" and is_concat_qkv:
+                muon_new_qkv.append(p)
+            elif args.opt_mode == "muon_adamw" and p.ndim == 2 and min(p.shape) >= 32 and not is_head_g0:
                 muon_new.append(p)
-            elif p.ndim >= 2 and "emb" not in name and "anime_spk_delta" not in name:
+            elif p.squeeze().ndim >= 2:
                 adam_new_wd.append(p)
             else:
                 adam_new_nowd.append(p)
 
     opt_muon = None
-    if muon_bb or muon_new:
+    if muon_bb or muon_new or muon_new_qkv:
         mg = []
         if muon_bb:
             mg.append({"params": muon_bb, "lr": args.lr_muon_bb, "base_lr": args.lr_muon_bb, "weight_decay": args.weight_decay})
         if muon_new:
             mg.append({"params": muon_new, "lr": args.lr_muon_new, "base_lr": args.lr_muon_new, "weight_decay": args.weight_decay})
+        if muon_new_qkv:
+            mg.append({"params": muon_new_qkv, "lr": args.lr_muon_new, "base_lr": args.lr_muon_new, "weight_decay": args.weight_decay, "qkv_split": True})
         opt_muon = Muon(mg, momentum=0.95, ns_steps=5)
 
     ag = [
         {"params": adam_w0, "lr": args.lr_adam_bb * 2.0, "base_lr": args.lr_adam_bb * 2.0, "weight_decay": 0.0},
+        {"params": adam_bb_wd, "lr": args.lr_adam_bb, "base_lr": args.lr_adam_bb, "weight_decay": args.weight_decay},
         {"params": adam_bb_1d, "lr": args.lr_adam_bb, "base_lr": args.lr_adam_bb, "weight_decay": 0.0},
         {"params": adam_new_wd, "lr": args.lr_adam_new, "base_lr": args.lr_adam_new, "weight_decay": args.weight_decay},
         {"params": adam_new_nowd, "lr": args.lr_adam_new, "base_lr": args.lr_adam_new, "weight_decay": 0.0},
@@ -421,16 +536,17 @@ def save_ckpt(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--backbone-pth", default=os.path.expanduser("~/rwkv-talker-poc/models/rwkv7-g1d-0.4b-20260210-ctx8192.pth"))
-    ap.add_argument("--qwen-dir", default=os.path.expanduser("~/rwkv-talker-poc/models/Qwen3-TTS-12Hz-0.6B-Anime8/best"))
-    ap.add_argument("--ecapa-pt", default=os.path.expanduser("~/rwkv-talker-poc/data/anime8_curated/speaker_init_embeds.pt"))
+    ap.add_argument("--backbone-pth", default=str(ROOT / "models/rwkv7-g1d-0.4b-20260210-ctx8192.pth"))
+    ap.add_argument("--qwen-dir", default=str(ROOT / "models/Qwen3-TTS-12Hz-0.6B-Anime8/best"))
+    ap.add_argument("--ecapa-pt", default=str(ROOT / "models/datasets/anime8_curated/speaker_init_embeds.pt"))
     ap.add_argument("--emilia-dir", default="")
     ap.add_argument("--max-emilia-shards", type=int, default=0)
     ap.add_argument("--anime-train", default="")
     ap.add_argument("--anime-repeat", type=int, default=1)
+    ap.add_argument("--anime-spk-drop", type=float, default=0.20, help="Prob of zeroing anime_spk_id in Stage 2 to retain zero-shot ECAPA capability")
     ap.add_argument("--distill-train", default="")
     ap.add_argument("--distill-repeat", type=int, default=1)
-    ap.add_argument("--anime-val", default=os.path.expanduser("~/rwkv-talker-poc/data/anime8_curated/val_codes.jsonl"))
+    ap.add_argument("--anime-val", default=str(ROOT / "models/datasets/anime8_curated/val_codes.jsonl"))
     ap.add_argument("--init-ckpt", default="")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--epochs", type=int, default=2)
@@ -474,18 +590,22 @@ def main() -> None:
         if rank == 0:
             print(msg, flush=True)
 
-    # Load HIP WKV7 extension 1 rank at a time to avoid ninja build race
+    # Load HIP WKV7 extension 1 rank at a time to avoid ninja build race; fall back cleanly on non-ROCm GPUs
     for r in range(world_size):
         if rank == r:
             ext = get_wkv7_hip_ext()
-            assert ext is not None, "Failed to load HIP WKV7 extension!"
+            if ext is None and rank == 0:
+                print(
+                    "[WARN] HIP WKV7 extension unavailable on this GPU/platform; falling back to exact FP32 wkv7_ref.",
+                    flush=True,
+                )
         if world_size > 1:
             dist.barrier()
 
     torch.manual_seed(args.seed + rank)
     np.random.seed(args.seed + rank)
 
-    # Load datasets (rank-sharded to keep host CPU RAM tiny!)
+    # Load datasets (rank-sharded to keep host CPU RAM tiny; single-copy list sources sharded per-epoch BEFORE repeat!)
     ecapa_bank = load_ecapa_bank(args.ecapa_pt)
     ds = RankShardedDataset()
     emilia_val: List[Dict[str, Any]] = []
@@ -496,20 +616,21 @@ def main() -> None:
         log0(f"[data] Loading {len(shard_paths)} Emilia-ZH shards (rank-sharded across {world_size} GPUs)...")
         emilia_val = ds.add_emilia_shards(shard_paths, rank, world_size, val_holdout_per_shard=6)
     if args.anime_train:
-        a_items = load_anime_jsonl(args.anime_train, ecapa_bank, repeat=args.anime_repeat, use_anime_delta=True)
-        ds.add_list_samples(a_items, rank, world_size)
+        a_rows = load_anime_jsonl(args.anime_train, ecapa_bank, repeat=1, use_anime_delta=True)
+        ds.add_repeated_source(a_rows, repeat=args.anime_repeat)
     if args.distill_train:
-        d_items = load_anime_jsonl(args.distill_train, ecapa_bank, repeat=args.distill_repeat, use_anime_delta=True)
-        ds.add_list_samples(d_items, rank, world_size)
+        d_rows = load_anime_jsonl(args.distill_train, ecapa_bank, repeat=1, use_anime_delta=True)
+        ds.add_repeated_source(d_rows, repeat=args.distill_repeat)
 
     anime_val = load_anime_jsonl(args.anime_val, ecapa_bank, repeat=1, use_anime_delta=True) if rank == 0 else []
     # Synchronize exact batch count per epoch across all ranks so DDP never deadlocks on uneven shards!
-    my_n = torch.tensor([len(ds)], dtype=torch.long, device=device)
+    my_ep_len = ds.epoch_len(rank, world_size)
+    my_n = torch.tensor([my_ep_len], dtype=torch.long, device=device)
     if world_size > 1:
         dist.all_reduce(my_n, op=dist.ReduceOp.MIN)
     min_n_per_rank = int(my_n.item())
     log0(
-        f"[data] Ready: emilia_total≈{ds.total_hours:.1f}h | rank0_utts={len(ds):,} (min_per_rank={min_n_per_rank:,}) | "
+        f"[data] Ready: emilia_total≈{ds.total_hours:.1f}h | rank0_utts={my_ep_len:,} (min_per_rank={min_n_per_rank:,}) | "
         f"anime_val={len(anime_val)} | emilia_val={len(emilia_val)}"
     )
 
@@ -554,13 +675,20 @@ def main() -> None:
 
     model: nn.Module = DDP(raw_model, device_ids=[local_rank], find_unused_parameters=False) if world_size > 1 else raw_model
 
-    batches_per_ep = min_n_per_rank // args.batch_size
-    steps_per_ep = max(1, batches_per_ep // args.grad_accum)
+    batches_per_ep = max(1, min_n_per_rank // args.batch_size)
+    steps_per_ep = max(1, math.ceil(batches_per_ep / args.grad_accum))
     total_steps = steps_per_ep * args.epochs
-    warmup_steps = max(20, int(total_steps * args.warmup_ratio))
-    decay_start_step = warmup_steps + int(total_steps * args.stable_ratio)
+    if total_steps > 2:
+        warmup_floor = min(20, max(1, total_steps // 10))
+        warmup_steps = min(max(1, total_steps - 2), max(warmup_floor, int(total_steps * args.warmup_ratio)))
+        min_decay_steps = max(1, int(total_steps * max(0.10, 1.0 - args.warmup_ratio - args.stable_ratio)))
+        decay_start_step = warmup_steps + int(total_steps * args.stable_ratio)
+        decay_start_step = max(warmup_steps, min(decay_start_step, max(1, total_steps - min_decay_steps)))
+    else:
+        warmup_steps = max(0, total_steps - 1)
+        decay_start_step = warmup_steps
     log0(
-        f"[sched] WSD 1-sqrt: total_opt_steps={total_steps:,} (global_bs={args.batch_size*args.grad_accum*world_size}) | "
+        f"[sched] WSD 1-sqrt: total_opt_steps={total_steps:,} (batches/ep={batches_per_ep}, global_bs={args.batch_size*args.grad_accum*world_size}) | "
         f"warmup={warmup_steps} | stable_end={decay_start_step} | eval_every={args.eval_every}"
     )
 
@@ -605,7 +733,9 @@ def main() -> None:
 
     for ep in range(1, args.epochs + 1):
         model.train()
-        batches = ds.make_length_bucketed_batches(args.batch_size, seed=args.seed + ep * 131 + rank * 7919)
+        batches = ds.make_length_bucketed_batches(
+            args.batch_size, seed=args.seed, ep=ep, rank=rank, world_size=world_size
+        )
         batches = batches[:batches_per_ep]
         ep_t0 = time.perf_counter()
         acc = {"loss": 0.0, "loss_g0": 0.0, "loss_g1": 0.0, "loss_g2": 0.0, "acc_g0": 0.0, "acc_g1": 0.0, "acc_g2": 0.0}
@@ -619,7 +749,12 @@ def main() -> None:
             ec, phs, codes, aids = ds.get_batch(batch_idx)
             ec = ec.to(device, non_blocking=True)
             aids = aids.to(device, non_blocking=True)
+            if args.anime_spk_drop > 0.0:
+                drop_m = (aids > 0) & (torch.rand(aids.shape, device=device) < args.anime_spk_drop)
+                aids = aids.masked_fill(drop_m, 0)
 
+            win_start = (bi // args.grad_accum) * args.grad_accum
+            actual_accum = min(args.grad_accum, len(batches) - win_start)
             is_sync = ((bi + 1) % args.grad_accum == 0) or (bi + 1 == len(batches))
             ctx = model.no_sync() if (world_size > 1 and not is_sync) else torch.enable_grad()
             with ctx:
@@ -630,7 +765,7 @@ def main() -> None:
                         grad_checkpoint=args.grad_ckpt,
                         cp_chunk_frames=args.cp_chunk_frames,
                     )
-                (loss / args.grad_accum).backward()
+                (loss / actual_accum).backward()
 
             for k in acc:
                 acc[k] += m[k]

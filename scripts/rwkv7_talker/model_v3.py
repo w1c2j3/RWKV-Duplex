@@ -107,29 +107,34 @@ class RWKV7FoundationTalker12Hz(nn.Module):
             for li in cfg.xattn_layers
         })
 
-        # 3. RVQ-0 embedding (initialized from Qwen3-TTS talker.model.codec_embedding[:2048]!) + head_g0
-        self.rvq0_emb = nn.Embedding(V + 2, D, padding_idx=V + 1)
-        self.head_g0 = nn.Linear(D, V + 1, bias=False)
-
-        # 4. Audio-feedback bridge from exact Qwen 16-RVQ sum space -> RWKV-7 input space
-        self.audio_in_ln = nn.LayerNorm(D)
-        self.audio_in_proj = nn.Linear(D, D, bias=False)
-        self.audio_in_scale = nn.Parameter(torch.tensor(0.5))
-
-        # 5. Pretrained 5-layer D=1024 Qwen3-TTS CodePredictor + RWKV->CP hidden adapter
+        # 3. Pretrained 5-layer Qwen3-TTS CodePredictor config + codec/bridge dimensions
         q_path = Path(qwen_dir or cfg.qwen_dir)
         q_cfg = json.loads((q_path / "config.json").read_text(encoding="utf-8"))
         t_cfg = Qwen3TTSTalkerConfig(**q_cfg["talker_config"])
         cp_cfg = Qwen3TTSTalkerCodePredictorConfig(**q_cfg["talker_config"]["code_predictor_config"])
         # Use SDPA inside CodePredictor for fast MI250 ROCm & RTX CUDA execution
         cp_cfg._attn_implementation = "sdpa"
+        D_t = int(t_cfg.hidden_size)
+        self.talker_hidden_size = D_t
+        self.cp_hidden_size = int(cp_cfg.hidden_size)
+
+        # 4. RVQ-0 embedding (initialized from Qwen3-TTS talker.model.codec_embedding[:2048]!) + head_g0
+        self.rvq0_emb = nn.Embedding(V + 2, D_t, padding_idx=V + 1)
+        self.head_g0 = nn.Linear(D, V + 1, bias=False)
+
+        # 5. Audio-feedback bridge from exact Qwen 16-RVQ sum space -> RWKV-7 input space
+        self.audio_in_ln = nn.LayerNorm(D_t)
+        self.audio_in_proj = nn.Linear(D_t, D, bias=False)
+        self.audio_in_scale = nn.Parameter(torch.tensor(0.5))
+
+        # 6. Pretrained 5-layer Qwen3-TTS CodePredictor + RWKV->CP hidden adapter (7.05x talker.model.norm matched!)
         self.code_predictor = Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(cp_cfg, t_cfg)
-        self.cp_in_ln = nn.LayerNorm(D)
+        self.cp_in_ln = nn.LayerNorm(D_t)
         self.cp_in_proj = nn.Sequential(
             nn.LayerNorm(D),
-            nn.Linear(D, D),
+            nn.Linear(D, D_t),
             nn.GELU(),
-            nn.Linear(D, D),
+            nn.Linear(D_t, D_t),
         )
 
         self._init_new_params()
@@ -145,22 +150,34 @@ class RWKV7FoundationTalker12Hz(nn.Module):
             nn.init.normal_(self.rvq0_emb.weight, 0.0, 0.02)
             self.rvq0_emb.weight[self.eos_id + 1].zero_()
             # Identity-like init for audio_in_proj & cp_in_proj
-            nn.init.eye_(self.audio_in_proj.weight)
+            if self.audio_in_proj.weight.shape[0] == self.audio_in_proj.weight.shape[1]:
+                nn.init.eye_(self.audio_in_proj.weight)
+            else:
+                nn.init.orthogonal_(self.audio_in_proj.weight)
             nn.init.zeros_(self.anime_spk_delta.weight)
-            # Small residual init on final linear of cp_in_proj so h_frame starts close to identity
-            nn.init.normal_(self.cp_in_proj[3].weight, 0.0, 0.02)
+            # Small residual init on final linear of cp_in_proj when D == D_t so h_frame starts close to cp_in_ln(hf)
+            if self.backbone.n_embd == self.talker_hidden_size:
+                nn.init.normal_(self.cp_in_proj[3].weight, 0.0, 0.02)
             nn.init.zeros_(self.cp_in_proj[3].bias)
+
+    def _bridge_to_cp_embed(self, hf: torch.Tensor) -> torch.Tensor:
+        if hf.shape[-1] == self.talker_hidden_size:
+            return self.cp_in_ln(hf) + self.cp_in_proj(hf)
+        return self.cp_in_ln(self.cp_in_proj(hf))
 
     @torch.no_grad()
     def load_pretrained_code_predictor(self, safetensors_path: str | Path) -> None:
         cp_sd: Dict[str, torch.Tensor] = {}
         rvq0_w = None
+        norm_w = None
         with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
             for k in f.keys():
                 if k.startswith("talker.code_predictor."):
                     cp_sd[k[len("talker.code_predictor."):]] = f.get_tensor(k)
                 elif k == "talker.model.codec_embedding.weight":
                     rvq0_w = f.get_tensor(k)
+                elif k == "talker.model.norm.weight":
+                    norm_w = f.get_tensor(k)
         missing, unexpected = self.code_predictor.load_state_dict(cp_sd, strict=True)
         assert not missing and not unexpected, f"CP load mismatch: missing={missing}, unexpected={unexpected}"
         if rvq0_w is not None:
@@ -169,6 +186,10 @@ class RWKV7FoundationTalker12Hz(nn.Module):
             # Copy Qwen's codec_eos_token_id (2150) into our eos_id slot (2048) if available
             if rvq0_w.shape[0] > 2150:
                 self.rvq0_emb.weight[self.eos_id].copy_(rvq0_w[2150].to(self.rvq0_emb.weight.dtype))
+        if norm_w is not None and norm_w.shape == self.cp_in_ln.weight.shape:
+            # Match the ~7.05x RMS scale of Qwen3-TTS talker.model.norm while preserving LayerNorm state_dict keys!
+            self.cp_in_ln.weight.copy_(norm_w.to(self.cp_in_ln.weight.dtype))
+            self.cp_in_ln.bias.zero_()
         self.rvq0_emb.weight[self.eos_id + 1].zero_()
 
     @torch.no_grad()
@@ -228,17 +249,17 @@ class RWKV7FoundationTalker12Hz(nn.Module):
             weight_chunk = float(nc) / float(N_f)
 
             # Sequence length = 16: [h_adapter, rvq0_emb(c0), cp_emb[0](c1), ..., cp_emb[13](c14)]
-            h_cp = self.cp_in_ln(hf) + self.cp_in_proj(hf)
+            h_cp = self._bridge_to_cp_embed(hf)
             seq_parts = [h_cp.unsqueeze(1), self.rvq0_emb(fc[:, 0]).unsqueeze(1)]
             for i in range(K - 2):  # i = 0..13 -> c1..c14
                 seq_parts.append(cp_embs[i](fc[:, i + 1]).unsqueeze(1))
-            cp_in = torch.cat(seq_parts, dim=1)  # [nc, 16, 1024]
+            cp_in = self.code_predictor.small_to_mtp_projection(torch.cat(seq_parts, dim=1))  # [nc, 16, D_cp]
 
             cp_out = self.code_predictor.model(
                 inputs_embeds=cp_in,
                 use_cache=False,
                 return_dict=True,
-            ).last_hidden_state  # [nc, 16, 1024]
+            ).last_hidden_state  # [nc, 16, D_cp]
 
             # pos 1..15 predict c1..c15 via lm_head[0..14]
             for k in range(1, K):
@@ -396,12 +417,13 @@ class RWKV7FoundationTalker12Hz(nn.Module):
         K = self.cfg.n_codebooks
         cp_embs = self.code_predictor.model.codec_embedding
 
-        h_cp = self.cp_in_ln(h_cond) + self.cp_in_proj(h_cond)  # [1, 1, 1024]
-        e0 = self.rvq0_emb(torch.tensor([[c0]], device=device))  # [1, 1, 1024]
+        h_cp = self._bridge_to_cp_embed(h_cond)  # [1, 1, D_t]
+        e0 = self.rvq0_emb(torch.tensor([[c0]], device=device))  # [1, 1, D_t]
 
         # Prefill 2 tokens: [h_cp, e0] -> predicts c1!
+        cp_prefill = self.code_predictor.small_to_mtp_projection(torch.cat([h_cp, e0], dim=1))
         out = self.code_predictor.model(
-            inputs_embeds=torch.cat([h_cp, e0], dim=1),
+            inputs_embeds=cp_prefill,
             use_cache=True,
             return_dict=True,
         )
@@ -414,7 +436,9 @@ class RWKV7FoundationTalker12Hz(nn.Module):
 
         # Decode c2..c15 (14 steps with tiny KV cache len <= 16!)
         for k in range(2, K):
-            ek_in = cp_embs[k - 2](torch.tensor([[prev_c]], device=device))
+            ek_in = self.code_predictor.small_to_mtp_projection(
+                cp_embs[k - 2](torch.tensor([[prev_c]], device=device))
+            )
             out = self.code_predictor.model(
                 inputs_embeds=ek_in,
                 past_key_values=pkv,
@@ -492,8 +516,12 @@ class RWKV7FoundationTalker12Hz(nn.Module):
             if use_cfg:
                 l2 = self.head_g0(h_last)[:, 0, :].float()
                 lc, lu = l2[0], l2[1]
-                logits_g0 = lu + cfg_scale * (lc - lu)
-                logits_g0[self.eos_id] = lc[self.eos_id]
+                lpc = F.log_softmax(lc, dim=-1)
+                lpu = F.log_softmax(lu, dim=-1)
+                logits_g0 = lpu + cfg_scale * (lpc - lpu)
+                p_eos = lpc[self.eos_id].exp().clamp(1e-7, 1.0 - 1e-6)
+                lse_speech = torch.logsumexp(logits_g0[: self.eos_id], dim=-1)
+                logits_g0[self.eos_id] = lse_speech + torch.log(p_eos / (1.0 - p_eos))
                 h_cond = h_last[0:1]
             else:
                 logits_g0 = self.head_g0(h_last)[0, 0].float()

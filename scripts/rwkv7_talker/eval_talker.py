@@ -9,14 +9,16 @@ os.environ.setdefault("MIOPEN_FIND_MODE", "2")  # FAST mode: avoids 18s per-leng
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import soundfile as sf
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -36,15 +38,55 @@ OOD_SENTENCES = [
 ]
 
 
+def _load_ecapa_speaker_encoder(
+    ecapa_model_pt: str,
+    base_qwen_dir: str,
+    qwen_dir: str,
+    device: torch.device,
+):
+    from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSSpeakerEncoderConfig
+    from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSSpeakerEncoder
+
+    if ecapa_model_pt and Path(ecapa_model_pt).is_file():
+        ck = torch.load(ecapa_model_pt, map_location="cpu", weights_only=False)
+        spk_cfg = Qwen3TTSSpeakerEncoderConfig(**ck["config"])
+        enc = Qwen3TTSSpeakerEncoder(spk_cfg)
+        enc.load_state_dict(ck["state_dict"], strict=True)
+        return enc.to(device=device, dtype=torch.float32).eval()
+
+    for cand_str in (base_qwen_dir, qwen_dir):
+        if not cand_str:
+            continue
+        cand = Path(cand_str)
+        if not ((cand / "config.json").is_file() and (cand / "model.safetensors").is_file()):
+            continue
+        cfg = json.loads((cand / "config.json").read_text(encoding="utf-8"))
+        if "speaker_encoder_config" not in cfg:
+            continue
+        sd = {}
+        with safe_open(str(cand / "model.safetensors"), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.startswith("speaker_encoder."):
+                    sd[k[len("speaker_encoder."):]] = f.get_tensor(k)
+        if sd:
+            spk_cfg = Qwen3TTSSpeakerEncoderConfig(**cfg["speaker_encoder_config"])
+            enc = Qwen3TTSSpeakerEncoder(spk_cfg)
+            enc.load_state_dict(sd, strict=True)
+            return enc.to(device=device, dtype=torch.float32).eval()
+    return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
-    ap.add_argument("--backbone-pth", default=os.path.expanduser("~/rwkv-talker-poc/models/rwkv7-g1d-0.4b-20260210-ctx8192.pth"))
-    ap.add_argument("--vocab", default=os.path.expanduser("~/rwkv-duplex-v4/repo_v2/src/rwkv/rwkv_vocab_v20230424.txt"))
-    ap.add_argument("--qwen-dir", default=os.path.expanduser("~/rwkv-talker-poc/models/Qwen3-TTS-12Hz-0.6B-Anime8/best"))
-    ap.add_argument("--ecapa-pt", default=os.path.expanduser("~/rwkv-talker-poc/data/anime8_curated/speaker_init_embeds.pt"))
-    ap.add_argument("--out-dir", default=os.path.expanduser("~/rwkv-talker-poc/runs/eval_samples"))
-    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--backbone-pth", default=str(ROOT / "models/rwkv7-g1d-0.4b-20260210-ctx8192.pth"))
+    ap.add_argument("--vocab", default=str(ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"))
+    ap.add_argument("--qwen-dir", default=str(ROOT / "models/Qwen3-TTS-12Hz-0.6B-Anime8/best"))
+    ap.add_argument("--base-qwen-dir", default=str(ROOT / "models/Qwen3-TTS-12Hz-0.6B-Base"))
+    ap.add_argument("--ecapa-model-pt", default=str(ROOT / "models/ecapa_speaker_encoder.pt"))
+    ap.add_argument("--ecapa-pt", default=str(ROOT / "models/datasets/anime8_curated/speaker_init_embeds.pt"))
+    ap.add_argument("--out-dir", default=str(ROOT / "runs/eval_samples"))
+    ap.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--temp-g0", type=float, default=0.35)
     ap.add_argument("--temp-rest", type=float, default=0.25)
     ap.add_argument("--cfg-scale", type=float, default=1.0)
@@ -74,20 +116,32 @@ def main() -> None:
     talker = talker.to(device=device, dtype=torch.bfloat16)
     talker.eval()
 
-    torch.cuda.synchronize(device)
-    talker_vram_mb = torch.cuda.memory_allocated(device) / (1024 * 1024)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        talker_vram_mb = torch.cuda.memory_allocated(device) / (1024 * 1024)
+    else:
+        talker_vram_mb = 0.0
     print(f"[eval] RWKV-7 0.4B Talker VRAM (bf16): {talker_vram_mb:.1f} MiB", flush=True)
 
-    # Load frozen 12Hz speech_tokenizer + ECAPA speaker encoder from Qwen3-TTS
+    # Load frozen 12Hz speech_tokenizer + ECAPA speaker encoder (CustomVoice Anime8 drops speaker_encoder, so check --base-qwen-dir / --ecapa-model-pt!)
     from qwen_tts.core.models.modeling_qwen3_tts import mel_spectrogram
-    from qwen_tts.inference.qwen3_tts_model import Qwen3TTSModel
+    from qwen_tts.inference.qwen3_tts_tokenizer import Qwen3TTSTokenizer
 
-    qwrap = Qwen3TTSModel.from_pretrained(args.qwen_dir, dtype=torch.bfloat16, attn_implementation="sdpa", device_map=str(device))
-    speech_tok = qwrap.model.speech_tokenizer
-    spk_enc = qwrap.model.speaker_encoder
-    # Free Qwen talker weights so we measure clean SpeechTokenizer + RWKV Talker footprint
-    qwrap.model.talker = None
-    torch.cuda.empty_cache()
+    st_dir = Path(args.qwen_dir) / "speech_tokenizer"
+    if st_dir.is_dir():
+        speech_tok = Qwen3TTSTokenizer.from_pretrained(str(st_dir), device_map=str(device))
+        spk_enc = _load_ecapa_speaker_encoder(args.ecapa_model_pt, args.base_qwen_dir, args.qwen_dir, device)
+    else:
+        from qwen_tts.inference.qwen3_tts_model import Qwen3TTSModel
+
+        qwrap = Qwen3TTSModel.from_pretrained(args.qwen_dir, dtype=torch.bfloat16, attn_implementation="sdpa", device_map=str(device))
+        speech_tok = qwrap.model.speech_tokenizer
+        spk_enc = qwrap.model.speaker_encoder
+        qwrap.model.talker = None
+        if spk_enc is None:
+            spk_enc = _load_ecapa_speaker_encoder(args.ecapa_model_pt, args.base_qwen_dir, args.qwen_dir, device)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     ecapa_bank = {}
     if Path(args.ecapa_pt).is_file():
@@ -98,7 +152,8 @@ def main() -> None:
     # Warmup
     warm_ids = _encode_text("你好。")
     _ = talker.generate(0, warm_ids, max_frames=20)
-    torch.cuda.synchronize(device)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
 
     results = []
     concat_wavs = []
@@ -108,23 +163,43 @@ def main() -> None:
     for idx, (spk, text) in enumerate(OOD_SENTENCES):
         sid = SPEAKER_IDS[spk]
         tids = _encode_text(text)
-        torch.cuda.synchronize(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         gen_kw = dict(max_frames=200, min_frames=8, temp_g0=args.temp_g0, temp_rest=args.temp_rest)
-        if cfg.arch_mode == "pinyin_xattn_depth_rwkv" and args.cfg_scale > 1.0:
+        if cfg.arch_mode in ("pinyin_xattn_depth_rwkv", "syllable_xattn_depth_rwkv") and args.cfg_scale > 1.0:
             gen_kw["cfg_scale"] = args.cfg_scale
         codes = talker.generate(sid, tids, **gen_kw)
-        torch.cuda.synchronize(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         t_gen = time.perf_counter() - t0
 
         T = int(codes.shape[0])
         if T == 0:
             print(f"  [{idx}] {spk}: EMPTY output!", flush=True)
+            if ecapa_bank and spk_enc is not None:
+                ecapa_total += 1
+            results.append({
+                "idx": idx,
+                "speaker": spk,
+                "text": text,
+                "frames": 0,
+                "dur_s": 0.0,
+                "gen_ms": round(t_gen * 1000, 1),
+                "dec_ms": 0.0,
+                "gen_fps": 0.0,
+                "rtf": 0.0,
+                "ecapa_top1": "n/a",
+                "ecapa_match": False,
+                "target_sim": 0.0,
+                "wav": "",
+            })
             continue
 
         t1 = time.perf_counter()
         wavs, sr = speech_tok.decode([{"audio_codes": codes.to(device)}])
-        torch.cuda.synchronize(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         t_dec = time.perf_counter() - t1
 
         wav = np.asarray(wavs[0], dtype=np.float32)
@@ -140,12 +215,13 @@ def main() -> None:
         # ECAPA speaker verification
         top1_spk, top1_sim, target_sim = "n/a", 0.0, 0.0
         if ecapa_bank and spk_enc is not None:
+            spk_dtype = next(spk_enc.parameters()).dtype
             with torch.no_grad():
                 mel = mel_spectrogram(
                     torch.from_numpy(wav).unsqueeze(0),
                     n_fft=1024, num_mels=128, sampling_rate=24000,
                     hop_size=256, win_size=1024, fmin=0, fmax=12000,
-                ).transpose(1, 2).to(device=device, dtype=torch.bfloat16)
+                ).transpose(1, 2).to(device=device, dtype=spk_dtype)
                 emb = F.normalize(spk_enc(mel)[0].float().cpu(), dim=0)
             sims = {k: float(torch.dot(emb, ref).item()) for k, ref in ecapa_bank.items()}
             top1_spk = max(sims, key=sims.get)

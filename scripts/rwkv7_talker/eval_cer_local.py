@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import wave
 from pathlib import Path
 from typing import List, Tuple
 
-ROOT = Path(__file__).resolve().parents[2]
-_VENV_SP = ROOT / ".venv/lib/python3.13/site-packages"
-if _VENV_SP.is_dir() and str(_VENV_SP) not in sys.path:
-    sys.path.append(str(_VENV_SP))
-
 import numpy as np
-import sherpa_onnx
+from scipy.signal import resample_poly
 
+try:
+    import soundfile as sf
+except ImportError:  # pragma: no cover
+    sf = None
+
+ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -45,28 +47,68 @@ def edit_distance(a, b) -> int:
     return dp[n]
 
 
-def load_wav_16k(path: Path) -> np.ndarray:
+def _read_wav_fallback(path: Path) -> Tuple[np.ndarray, int]:
     with wave.open(str(path), "rb") as wf:
-        ch, sr, nf = wf.getnchannels(), wf.getframerate(), wf.getnframes()
-        raw = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float32) / 32768.0
+        ch, sr, nf, sw = wf.getnchannels(), wf.getframerate(), wf.getnframes(), wf.getsampwidth()
+        buf = wf.readframes(nf)
+        if sw == 2:
+            raw = np.frombuffer(buf, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 4:
+            raw = np.frombuffer(buf, dtype=np.int32).astype(np.float32) / 2147483648.0
+        elif sw == 3:
+            b = np.frombuffer(buf, dtype=np.uint8).reshape(-1, 3)
+            signed = (
+                b[:, 0].astype(np.int32)
+                | (b[:, 1].astype(np.int32) << 8)
+                | (b[:, 2].astype(np.int32) << 16)
+            )
+            signed = np.where(signed & 0x800000, signed - 0x1000000, signed)
+            raw = signed.astype(np.float32) / 8388608.0
+        elif sw == 1:
+            raw = (np.frombuffer(buf, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sw}")
         if ch > 1:
-            raw = raw[0::ch]
-    if sr != 16000:
-        n_out = int(round(len(raw) * 16000.0 / sr))
-        x_old = np.linspace(0.0, 1.0, len(raw), endpoint=False)
-        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
-        raw = np.interp(x_new, x_old, raw).astype(np.float32)
+            raw = raw.reshape(-1, ch).mean(axis=1).astype(np.float32)
+    return raw, sr
+
+
+def load_wav_16k(path: Path) -> np.ndarray:
+    if sf is not None:
+        try:
+            raw, sr = sf.read(str(path), dtype="float32", always_2d=False)
+            if raw.ndim > 1:
+                raw = raw.mean(axis=1)
+            raw = np.asarray(raw, dtype=np.float32)
+        except Exception:
+            raw, sr = _read_wav_fallback(path)
+    else:
+        raw, sr = _read_wav_fallback(path)
+
+    if raw.size > 0 and int(sr) != 16000:
+        g = math.gcd(16000, int(sr))
+        raw = resample_poly(raw, 16000 // g, int(sr) // g).astype(np.float32)
     return raw
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval-dir", required=True, help="Directory containing eval_summary.json and *.wav")
+    ap.add_argument(
+        "--sensevoice-dir",
+        default=str(ROOT / "models/mobile_bundle/sensevoice_int8"),
+        help="Directory containing SenseVoice model.int8.onnx (or model.onnx) and tokens.txt",
+    )
     args = ap.parse_args()
 
-    sv_dir = ROOT / "models/mobile_bundle/sensevoice_int8"
+    import sherpa_onnx
+
+    sv_dir = Path(args.sensevoice_dir)
+    model_onnx = sv_dir / "model.int8.onnx"
+    if not model_onnx.is_file() and (sv_dir / "model.onnx").is_file():
+        model_onnx = sv_dir / "model.onnx"
     rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=str(sv_dir / "model.int8.onnx"),
+        model=str(model_onnx),
         tokens=str(sv_dir / "tokens.txt"),
         use_itn=False,
         language="zh",
@@ -80,28 +122,41 @@ def main() -> None:
     rows: List[Tuple[str, str, str, float]] = []
 
     for r in summary["results"]:
-        wav_p = eval_dir / Path(r["wav"]).name
-        if not wav_p.is_file():
-            continue
-        samples = load_wav_16k(wav_p)
-        st = rec.create_stream()
-        st.accept_waveform(16000, samples)
-        rec.decode_stream(st)
-        hyp = st.result.text.strip()
         ref = r["text"]
-        ref_n, hyp_n = normalize_text(ref), normalize_text(hyp)
-        ed = edit_distance(ref_n, hyp_n)
+        ref_n = normalize_text(ref)
+        rp = text_to_phoneme_ids(ref)[1:-1]
+        wav_str = str(r.get("wav", "")).strip()
+        wav_p = (eval_dir / Path(wav_str).name) if wav_str else None
+        is_empty = (r.get("frames", 1) == 0) or (not wav_str) or (wav_p is None) or (not wav_p.is_file())
+
+        if is_empty:
+            hyp = ""
+            ed = len(ref_n)
+            ped = len(rp)
+        else:
+            samples = load_wav_16k(wav_p)
+            if samples.size == 0:
+                hyp = ""
+                ed = len(ref_n)
+                ped = len(rp)
+            else:
+                st = rec.create_stream()
+                st.accept_waveform(16000, samples)
+                rec.decode_stream(st)
+                hyp = st.result.text.strip()
+                hyp_n = normalize_text(hyp)
+                ed = edit_distance(ref_n, hyp_n)
+                hp = text_to_phoneme_ids(hyp)[1:-1]
+                ped = edit_distance(rp, hp)
+
         tot_edits += ed
         tot_chars += max(1, len(ref_n))
         cer = ed / max(1, len(ref_n))
-        rp = text_to_phoneme_ids(ref)[1:-1]
-        hp = text_to_phoneme_ids(hyp)[1:-1]
-        ped = edit_distance(rp, hp)
         tot_ped += ped
         tot_p += max(1, len(rp))
         per = ped / max(1, len(rp))
         rows.append((r["speaker"], ref, hyp, cer))
-        print(f"  [{r['speaker']:10s}] CER={cer*100:5.1f}% PER={per*100:5.1f}% | REF={ref} | HYP={hyp}")
+        print(f"  [{r['speaker']:10s}] CER={cer*100:5.1f}% PER={per*100:5.1f}% | REF={ref} | HYP={hyp or '<EMPTY>'}")
 
     overall = tot_edits / max(1, tot_chars) * 100.0
     overall_per = tot_ped / max(1, tot_p) * 100.0

@@ -17,6 +17,8 @@ from typing import List, Tuple
 
 import torch
 
+ROOT = Path(__file__).resolve().parents[2]
+
 SPEAKERS = [
     "march7th",
     "furina",
@@ -186,7 +188,7 @@ def collect_prompt_pool(duplex_data_dir: Path, max_prompts: int, seed: int = 42)
 def run_worker(args: argparse.Namespace) -> None:
     rank = int(args.rank)
     world = int(args.world_size)
-    dev = f"cuda:{rank}"
+    dev = args.device or (f"cuda:{rank % max(1, torch.cuda.device_count())}" if torch.cuda.is_available() else "cpu")
 
     # Read prebuilt job manifest (text + speaker)
     jobs_path = Path(args.jobs_jsonl)
@@ -306,15 +308,16 @@ def run_worker(args: argparse.Namespace) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["prepare", "worker", "merge"], required=True)
-    ap.add_argument("--duplex-data-dir", default=os.path.expanduser("~/rwkv-duplex-v4/data"))
-    ap.add_argument("--model-dir", default=os.path.expanduser("~/rwkv-talker-poc/models/Qwen3-TTS-12Hz-0.6B-Anime8/best"))
-    ap.add_argument("--jobs-jsonl", default=os.path.expanduser("~/rwkv-talker-poc/data/distill_jobs.jsonl"))
-    ap.add_argument("--out-dir", default=os.path.expanduser("~/rwkv-talker-poc/data/distill"))
-    ap.add_argument("--merged-out", default=os.path.expanduser("~/rwkv-talker-poc/data/distill_codes_all.jsonl"))
+    ap.add_argument("--duplex-data-dir", default=str(ROOT / "models/datasets"))
+    ap.add_argument("--model-dir", default=str(ROOT / "models/Qwen3-TTS-12Hz-0.6B-Anime8/best"))
+    ap.add_argument("--jobs-jsonl", default=str(ROOT / "models/datasets/distill_jobs.jsonl"))
+    ap.add_argument("--out-dir", default=str(ROOT / "models/datasets/distill"))
+    ap.add_argument("--merged-out", default=str(ROOT / "models/datasets/distill_codes_all.jsonl"))
     ap.add_argument("--target-utterances", type=int, default=24000)
     ap.add_argument("--batch-size", type=int, default=24)
     ap.add_argument("--rank", type=int, default=0)
     ap.add_argument("--world-size", type=int, default=8)
+    ap.add_argument("--device", default="")
     args = ap.parse_args()
 
     if args.mode == "prepare":

@@ -27,17 +27,31 @@ import numpy as np
 import soundfile as sf
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from scipy.signal import resample_poly
 
 from qwen_tts.core.models.configuration_qwen3_tts import Qwen3TTSSpeakerEncoderConfig
 from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSSpeakerEncoder, mel_spectrogram
 from qwen_tts.inference.qwen3_tts_tokenizer import Qwen3TTSTokenizer
 
+ROOT = Path(__file__).resolve().parents[2]
 ZH_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
-def load_ecapa_encoder(pt_path: str, device: torch.device) -> Qwen3TTSSpeakerEncoder:
-    ck = torch.load(pt_path, map_location="cpu", weights_only=False)
+def load_ecapa_encoder(pt_or_dir: str, device: torch.device) -> Qwen3TTSSpeakerEncoder:
+    p = Path(pt_or_dir)
+    if p.is_dir() and (p / "config.json").is_file() and (p / "model.safetensors").is_file():
+        raw_cfg = json.loads((p / "config.json").read_text(encoding="utf-8"))
+        cfg = Qwen3TTSSpeakerEncoderConfig(**raw_cfg["speaker_encoder_config"])
+        enc = Qwen3TTSSpeakerEncoder(cfg)
+        sd = {}
+        with safe_open(str(p / "model.safetensors"), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.startswith("speaker_encoder."):
+                    sd[k[len("speaker_encoder."):]] = f.get_tensor(k)
+        enc.load_state_dict(sd, strict=True)
+        return enc.to(device=device, dtype=torch.float32).eval()
+    ck = torch.load(str(p), map_location="cpu", weights_only=False)
     cfg = Qwen3TTSSpeakerEncoderConfig(**ck["config"])
     enc = Qwen3TTSSpeakerEncoder(cfg)
     enc.load_state_dict(ck["state_dict"], strict=True)
@@ -141,6 +155,8 @@ def tokenize_tar_shard(
     n_kept = 0
 
     pending_meta: Dict[str, dict] = {}
+    pending_audio: Dict[str, bytes] = {}
+    rejected_stems: set[str] = set()
     batch_wavs: List[np.ndarray] = []
     batch_meta: List[dict] = []
 
@@ -166,6 +182,30 @@ def tokenize_tar_shard(
         batch_wavs.clear()
         batch_meta.clear()
 
+    def _enqueue_pair(meta_rec: dict, raw_bytes: bytes) -> bool:
+        """Decodes & resamples matched (meta, audio) pair; returns True if max_utts cap reached."""
+        try:
+            wav, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+            wav24 = resample_to_24k(wav, sr)
+            if len(wav24) < int(24000 * min_dur) or len(wav24) > int(24000 * (max_dur + 0.5)):
+                return False
+        except Exception:
+            return False
+        batch_wavs.append(wav24)
+        batch_meta.append(meta_rec)
+        if len(batch_wavs) >= batch_size:
+            _flush()
+            if max_utts > 0 and n_kept >= max_utts:
+                return True
+            if n_kept % 2000 < batch_size:
+                dt = time.perf_counter() - t0
+                print(
+                    f"[shard {shard_id:06d}] kept={n_kept}/{n_seen} ({total_sec/3600:.2f}h) "
+                    f"elapsed={dt:.1f}s ({total_sec/max(dt,1e-3):.0f}x RT)",
+                    flush=True,
+                )
+        return False
+
     with tarfile.open(tar_path, mode="r:") as tf:
         for member in tf:
             if not member.isfile():
@@ -173,9 +213,15 @@ def tokenize_tar_shard(
             name = member.name
             if name.endswith(".json"):
                 stem = name[:-5]
+                raw_audio = pending_audio.pop(stem, None)
                 try:
-                    meta = json.loads(tf.extractfile(member).read().decode("utf-8"))
+                    f_obj = tf.extractfile(member)
+                    if f_obj is None:
+                        continue
+                    meta = json.loads(f_obj.read().decode("utf-8"))
                 except Exception:
+                    if raw_audio is None:
+                        rejected_stems.add(stem)
                     continue
                 n_seen += 1
                 dur = float(meta.get("duration", 0.0))
@@ -189,39 +235,43 @@ def tokenize_tar_shard(
                     or len(txt) > 130
                     or not ZH_CHAR_RE.search(txt)
                 ):
+                    if raw_audio is None:
+                        rejected_stems.add(stem)
                     continue
-                pending_meta[stem] = {
+                meta_rec = {
                     "text": txt,
                     "speaker": str(meta.get("speaker", "")),
                     "duration": dur,
                     "dnsmos": dns,
                 }
-            elif name.endswith(".mp3") or name.endswith(".wav") or name.endswith(".flac"):
+                if raw_audio is not None:
+                    if _enqueue_pair(meta_rec, raw_audio):
+                        break
+                else:
+                    pending_meta[stem] = meta_rec
+            elif name.endswith((".mp3", ".wav", ".flac")):
                 stem = name.rsplit(".", 1)[0]
-                meta = pending_meta.pop(stem, None)
-                if meta is None:
+                if stem in rejected_stems:
+                    rejected_stems.discard(stem)
                     continue
                 try:
-                    raw_bytes = tf.extractfile(member).read()
-                    wav, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32")
-                    wav24 = resample_to_24k(wav, sr)
-                    if len(wav24) < int(24000 * min_dur) or len(wav24) > int(24000 * (max_dur + 0.5)):
+                    f_obj = tf.extractfile(member)
+                    if f_obj is None:
                         continue
+                    raw_bytes = f_obj.read()
                 except Exception:
+                    pending_meta.pop(stem, None)
                     continue
-                batch_wavs.append(wav24)
-                batch_meta.append(meta)
-                if len(batch_wavs) >= batch_size:
-                    _flush()
-                    if max_utts > 0 and n_kept >= max_utts:
+                meta_rec = pending_meta.pop(stem, None)
+                if meta_rec is not None:
+                    if _enqueue_pair(meta_rec, raw_bytes):
                         break
-                    if n_kept % 2000 < batch_size:
-                        dt = time.perf_counter() - t0
-                        print(
-                            f"[shard {shard_id:06d}] kept={n_kept}/{n_seen} ({total_sec/3600:.2f}h) "
-                            f"elapsed={dt:.1f}s ({total_sec/max(dt,1e-3):.0f}x RT)",
-                            flush=True,
-                        )
+                else:
+                    # .flac precedes .json in lexicographically sorted .tar archives; hold bytes until .json arrives!
+                    pending_audio[stem] = raw_bytes
+    pending_audio.clear()
+    pending_meta.clear()
+    rejected_stems.clear()
     _flush()
 
     if n_kept == 0:
@@ -260,15 +310,21 @@ def tokenize_tar_shard(
 
 
 def main() -> None:
+    default_ecapa = (
+        ROOT / "models/ecapa_speaker_encoder.pt"
+        if (ROOT / "models/ecapa_speaker_encoder.pt").is_file()
+        else ROOT / "models/Qwen3-TTS-12Hz-0.6B-Base"
+    )
     ap = argparse.ArgumentParser()
     ap.add_argument("--shard-ids", required=True, help="Comma-separated shard IDs or range like 0-23")
     ap.add_argument("--worker-id", type=int, default=0)
     ap.add_argument("--num-workers", type=int, default=1)
+    ap.add_argument("--device", default="", help="Target device (default: cuda:{worker_id % max(1, device_count)})")
     ap.add_argument("--base-url", default="https://hf-mirror.com/datasets/Vyvo-Research/Emilia-ZH/resolve/main")
-    ap.add_argument("--tokenizer-dir", default=os.path.expanduser("~/rwkv-talker-poc/models/Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer"))
-    ap.add_argument("--ecapa-pt", default=os.path.expanduser("~/rwkv-talker-poc/models/ecapa_speaker_encoder.pt"))
-    ap.add_argument("--out-dir", default=os.path.expanduser("~/rwkv-talker-poc/data/emilia_12hz"))
-    ap.add_argument("--tmp-dir", default=os.path.expanduser("~/rwkv-talker-poc/data/emilia_tmp"))
+    ap.add_argument("--tokenizer-dir", default=str(ROOT / "models/Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer"))
+    ap.add_argument("--ecapa-pt", default=str(default_ecapa))
+    ap.add_argument("--out-dir", default=str(ROOT / "models/datasets/emilia_12hz"))
+    ap.add_argument("--tmp-dir", default=str(ROOT / ".cache/emilia_tmp"))
     ap.add_argument("--min-dnsmos", type=float, default=3.15)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--max-utts", type=int, default=0, help="Debug cap per shard (0 = full shard)")
@@ -285,10 +341,15 @@ def main() -> None:
         elif part:
             shard_ids.append(int(part))
     my_shards = [s for i, s in enumerate(shard_ids) if i % args.num_workers == args.worker_id]
-    print(f"[worker {args.worker_id}/{args.num_workers}] assigned shards: {my_shards}", flush=True)
+    dev_str = (
+        args.device
+        if args.device
+        else (f"cuda:{args.worker_id % max(1, torch.cuda.device_count())}" if torch.cuda.is_available() else "cpu")
+    )
+    print(f"[worker {args.worker_id}/{args.num_workers}] device={dev_str} assigned shards: {my_shards}", flush=True)
 
-    device = torch.device("cuda:0")
-    tok = Qwen3TTSTokenizer.from_pretrained(args.tokenizer_dir, device_map="cuda:0")
+    device = torch.device(dev_str)
+    tok = Qwen3TTSTokenizer.from_pretrained(args.tokenizer_dir, device_map=dev_str)
     spk_enc = load_ecapa_encoder(args.ecapa_pt, device)
     out_dir = Path(args.out_dir)
     tmp_dir = Path(args.tmp_dir)

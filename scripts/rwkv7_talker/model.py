@@ -229,9 +229,12 @@ class PinyinEncoder(nn.Module):
         """ph_ids: [B, M] long, pad_mask: [B, M] bool (True = padded)."""
         x = self.emb(ph_ids) * math.sqrt(self.d_model)
         x = x + self._sinusoidal_pe(ph_ids.shape[1], self.d_model, x.device, x.dtype)
-        # Zero padded positions before conv
+        # Zero padded positions before and between Conv1d layers so right-padding never leaks into <eos>
         valid = (~pad_mask).unsqueeze(-1).to(x.dtype)
-        c = self.conv((x * valid).transpose(1, 2)).transpose(1, 2)
+        valid_t = valid.transpose(1, 2)
+        c = (x * valid).transpose(1, 2)
+        c = self.conv[2](self.conv[1](self.conv[0](c))) * valid_t
+        c = (self.conv[4](self.conv[3](c)) * valid_t).transpose(1, 2)
         x = self.conv_ln(x + c) * valid
         x = self.encoder(x, src_key_padding_mask=pad_mask)
         return self.ln_out(x) * valid
@@ -273,9 +276,12 @@ class SyllableEncoder(nn.Module):
     def forward(self, triples: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
         """triples: [B, M, 3] long, pad_mask: [B, M] bool (True = padded)."""
         valid = (~pad_mask).unsqueeze(-1).to(self.emb.weight.dtype)
+        valid_t = valid.transpose(1, 2)
         e_sum = self.emb(triples[..., 0]) + self.emb(triples[..., 1]) + self.emb(triples[..., 2])
         x = (self.emb_ln(e_sum) + PinyinEncoder._sinusoidal_pe(triples.shape[1], self.d_model, e_sum.device, e_sum.dtype)) * valid
-        c = self.conv((x * valid).transpose(1, 2)).transpose(1, 2)
+        c = (x * valid).transpose(1, 2)
+        c = self.conv[2](self.conv[1](self.conv[0](c))) * valid_t
+        c = (self.conv[4](self.conv[3](c)) * valid_t).transpose(1, 2)
         x = self.conv_ln(x + c) * valid
         x = self.encoder(x, src_key_padding_mask=pad_mask)
         return self.ln_out(x) * valid
@@ -289,6 +295,7 @@ class CrossAttnGate(nn.Module):
         self.n_heads = n_heads
         self.head_dim = d_mem // n_heads
         self.d_mem = d_mem
+        self.dropout = float(dropout)
         self.ln_q = nn.LayerNorm(d_rwkv)
         self.q_proj = nn.Linear(d_rwkv, d_mem, bias=False)
         self.k_proj = nn.Linear(d_mem, d_mem, bias=False)
@@ -320,7 +327,7 @@ class CrossAttnGate(nn.Module):
             if pad_mask is not None:
                 scores = scores.masked_fill(pad_mask.unsqueeze(1).unsqueeze(2), -1e9)
             attn = F.softmax(scores, dim=-1)  # [B, H, T, M] fp32
-            attn_d = F.dropout(attn, p=0.05, training=self.training)
+            attn_d = F.dropout(attn, p=self.dropout, training=self.training)
             out = torch.matmul(attn_d.to(v.dtype), v)
             out = out.transpose(1, 2).contiguous().view(B, T, self.d_mem)
             delta = self.gate * self.drop(self.o_proj(out))
@@ -334,7 +341,7 @@ class CrossAttnGate(nn.Module):
         out = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=attn_mask,
-            dropout_p=0.05 if self.training else 0.0,
+            dropout_p=self.dropout if self.training else 0.0,
         )
         out = out.transpose(1, 2).contiguous().view(B, T, self.d_mem)
         delta = self.gate * self.drop(self.o_proj(out))
@@ -1054,15 +1061,17 @@ class RWKV7Talker12Hz(nn.Module):
         }
 
     def _apply_audio_input_dropout(self, e_g0: torch.Tensor, e_fine: torch.Tensor) -> torch.Tensor:
-        """Structured frame-level audio input dropout to destroy the unconditional audio LM shortcut."""
+        """Structured frame-level audio input dropout (with Inverted Dropout scaling) to prevent audio LM shortcut."""
         scale = self.cfg.audio_emb_scale
-        if not self.training:
+        if not self.training or (self.cfg.audio_drop_all_prob <= 0.0 and self.cfg.audio_drop_fine_prob <= 0.0):
             return (e_g0 + e_fine) * scale
         B, L, _ = e_g0.shape
         device = e_g0.device
         u = torch.rand(B, L, 1, device=device)
-        keep_all = (u >= self.cfg.audio_drop_all_prob).to(e_g0.dtype)
-        keep_fine = (u >= (self.cfg.audio_drop_all_prob + self.cfg.audio_drop_fine_prob)).to(e_g0.dtype)
+        keep_prob_all = 1.0 - self.cfg.audio_drop_all_prob
+        keep_prob_fine = 1.0 - (self.cfg.audio_drop_all_prob + self.cfg.audio_drop_fine_prob)
+        keep_all = (u >= self.cfg.audio_drop_all_prob).to(e_g0.dtype) * (1.0 / max(1e-3, keep_prob_all))
+        keep_fine = (u >= (self.cfg.audio_drop_all_prob + self.cfg.audio_drop_fine_prob)).to(e_g0.dtype) * (1.0 / max(1e-3, keep_prob_fine))
         return (e_g0 * keep_all + e_fine * keep_fine) * scale
 
     def _compute_depth_loss(
@@ -1378,6 +1387,10 @@ class RWKV7Talker12Hz(nn.Module):
         in_embeds[:, 1, :] = self.audio_bos_emb[0, 0].to(in_embeds.dtype)
         in_embeds = self.in_drop(in_embeds)
 
+        uncond_mask = None
+        if self.training and self.cfg.cfg_drop_prob > 0.0:
+            uncond_mask = torch.rand(B, device=device) < self.cfg.cfg_drop_prob
+
         want_guide = self.cfg.w_guide > 0.0
         attn_list: Optional[List[torch.Tensor]] = [] if want_guide else None
         h, _ = self.backbone.forward_embeds(
@@ -1389,6 +1402,7 @@ class RWKV7Talker12Hz(nn.Module):
             mem=mem,
             mem_pad_mask=mem_pad_mask,
             attn_out=attn_list,
+            uncond_mask=uncond_mask,
         )
         logits_g0 = self.head_g0(self.in_drop(h))
         loss_g0 = F.cross_entropy(logits_g0.reshape(-1, V + 1), targets_g0.reshape(-1), ignore_index=-100, label_smoothing=ls)
@@ -1402,6 +1416,8 @@ class RWKV7Talker12Hz(nn.Module):
             W = torch.zeros(B, L_max, M_max, device=device, dtype=torch.float32)
             valid_q = 0
             for b in range(B):
+                if uncond_mask is not None and bool(uncond_mask[b].item()):
+                    continue
                 Tb, Mb = t_lens[b], m_lens[b]
                 if Tb > 0 and Mb > 0:
                     t_grid = torch.arange(Tb, device=device, dtype=torch.float32) / float(Tb)
@@ -1927,11 +1943,15 @@ class RWKV7Talker12Hz(nn.Module):
             if use_cfg:
                 l2 = self.head_g0(h_last)[:, 0, :].float()  # [2, V+1]
                 lc, lu = l2[0], l2[1]
-                logits_g0 = lu + cfg_scale * (lc - lu)
-                logits_g0[self.eos_id] = lc[self.eos_id]
+                lpc = F.log_softmax(lc, dim=-1)
+                lpu = F.log_softmax(lu, dim=-1)
+                logits_g0 = lpu + cfg_scale * (lpc - lpu)
+                p_eos = lpc[self.eos_id].exp().clamp(1e-7, 1.0 - 1e-6)
+                lse_speech = torch.logsumexp(logits_g0[: self.eos_id], dim=-1)
+                logits_g0[self.eos_id] = lse_speech + torch.log(p_eos / (1.0 - p_eos))
                 h_cond = h_last[0:1]
             else:
-                logits_g0 = self.head_g0(h_last)[0, 0]
+                logits_g0 = self.head_g0(h_last)[0, 0].float()
                 h_cond = h_last
             if step < min_f:
                 logits_g0 = logits_g0.clone()
@@ -2067,25 +2087,37 @@ class RWKV7Talker12Hz(nn.Module):
         top_k_rest: int = 20,
         top_p_rest: float = 0.85,
         rep_penalty: float = 1.05,
+        cfg_scale: float = 1.0,
     ) -> torch.Tensor:
         """O(1)-audio-state RWKV-7 + Atomic Syllable Cached-KV Cross-Attention streaming generation."""
         self.eval()
         device = self.backbone.emb.weight.device
         dtype = self.backbone.emb.weight.dtype
         K = self.cfg.n_codebooks
+        use_cfg = cfg_scale > 1.0 + 1e-4
 
         syl_t = torch.tensor([syl_triples], dtype=torch.long, device=device)  # [1, M, 3]
         mem_pad_mask = syl_t[..., 0] == 0
         mem = self.pinyin_enc(syl_t, mem_pad_mask)
-        cached_kvs = {k: mod.project_kv(mem) for k, mod in self.xattn_modules.items()}
+        if use_cfg:
+            mem2 = mem.expand(2, -1, -1).contiguous()
+            pm2 = mem_pad_mask.expand(2, -1).contiguous()
+            cached_kvs = {k: mod.project_kv(mem2) for k, mod in self.xattn_modules.items()}
+            uncond_mask = torch.tensor([False, True], dtype=torch.bool, device=device)
+        else:
+            pm2 = mem_pad_mask
+            cached_kvs = {k: mod.project_kv(mem) for k, mod in self.xattn_modules.items()}
+            uncond_mask = None
 
         prefix = torch.cat([
             self.spk_emb(torch.tensor([speaker_id], dtype=torch.long, device=device)).unsqueeze(1).to(dtype),
             self.audio_bos_emb.to(dtype),
         ], dim=1)
+        if use_cfg:
+            prefix = prefix.expand(2, -1, -1).contiguous()
         h, states = self.backbone.forward_embeds(
             prefix, states=None, use_hip=False,
-            xattn_modules=self.xattn_modules, mem_pad_mask=mem_pad_mask, cached_kvs=cached_kvs,
+            xattn_modules=self.xattn_modules, mem_pad_mask=pm2, cached_kvs=cached_kvs, uncond_mask=uncond_mask,
         )
         h_last = h[:, -1:, :]
 
@@ -2099,7 +2131,19 @@ class RWKV7Talker12Hz(nn.Module):
         step_embs = self.depth_step_emb(torch.arange(K, device=device))
 
         for step in range(hard_cap):
-            logits_g0 = self.head_g0(h_last)[0, 0]
+            if use_cfg:
+                l2 = self.head_g0(h_last)[:, 0, :].float()
+                lc, lu = l2[0], l2[1]
+                lpc = F.log_softmax(lc, dim=-1)
+                lpu = F.log_softmax(lu, dim=-1)
+                logits_g0 = lpu + cfg_scale * (lpc - lpu)
+                p_eos = lpc[self.eos_id].exp().clamp(1e-7, 1.0 - 1e-6)
+                lse_speech = torch.logsumexp(logits_g0[: self.eos_id], dim=-1)
+                logits_g0[self.eos_id] = lse_speech + torch.log(p_eos / (1.0 - p_eos))
+                h_cond = h_last[0:1]
+            else:
+                logits_g0 = self.head_g0(h_last)[0, 0].float()
+                h_cond = h_last
             if step < min_f:
                 logits_g0 = logits_g0.clone()
                 logits_g0[self.eos_id] = float("-inf")
@@ -2116,7 +2160,7 @@ class RWKV7Talker12Hz(nn.Module):
             g0_hist.append(c0)
 
             frame_codes = self._depth_sample_frame(
-                h_last, c0, step_embs, temp_rest, top_k_rest, top_p_rest, self._sample_1d
+                h_cond, c0, step_embs, temp_rest, top_k_rest, top_p_rest, self._sample_1d
             )
             out_frames.append(frame_codes)
 
@@ -2124,9 +2168,11 @@ class RWKV7Talker12Hz(nn.Module):
             for k in range(1, K):
                 x_next = x_next + self.rvq_embs[k](torch.tensor([[frame_codes[k]]], device=device))
             x_next = x_next * self.cfg.audio_emb_scale
+            if use_cfg:
+                x_next = x_next.expand(2, -1, -1).contiguous()
             h_last, states = self.backbone.forward_embeds(
                 x_next, states=states, use_hip=False,
-                xattn_modules=self.xattn_modules, mem_pad_mask=mem_pad_mask, cached_kvs=cached_kvs,
+                xattn_modules=self.xattn_modules, mem_pad_mask=pm2, cached_kvs=cached_kvs, uncond_mask=uncond_mask,
             )
 
         if not out_frames:

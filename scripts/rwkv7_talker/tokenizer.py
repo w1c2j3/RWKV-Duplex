@@ -1,6 +1,7 @@
 """Pure-Python RWKV World Trie Tokenizer matching `rwkv_vocab_v20230424.txt` exactly."""
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 from typing import Dict, List
 
@@ -19,7 +20,7 @@ class RWKVWorldTokenizer:
             idx_str, rest = line.split(" ", 1)
             idx = int(idx_str)
             tok_repr, byte_len_str = rest.rsplit(" ", 1)
-            tok_val = eval(tok_repr)  # safe: trusted official rwkv_vocab_v20230424.txt
+            tok_val = ast.literal_eval(tok_repr)
             raw = tok_val.encode("utf-8") if isinstance(tok_val, str) else bytes(tok_val)
             assert len(raw) == int(byte_len_str), f"Length mismatch at id={idx}"
             self.idx2token[idx] = raw

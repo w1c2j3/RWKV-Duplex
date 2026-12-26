@@ -20,8 +20,13 @@
 3. **通用 ECAPA 说话人条件 + 角色残差槽**：支持连续 1024 维 L2 归一化 ECAPA 向量（Zero-Shot 克隆）及 Stage 2 可选 8 角色残差嵌入（`anime_spk_delta`）。
 4. **复用预训练 5 层 `CodePredictor`（`D=1024`, `141.6M`）**：直接加载 `Qwen3-TTS-12Hz-0.6B-Anime8` 的 5 层声学残差预测器与 16-RVQ 声学嵌入，避免 V1 PoC 从零训练小深度头带来的底噪发闷与力竭感。
 5. **Lightning 激进全量训练配方（`train_v3_ddp.py`）**：
-   - **Muon**（5 步五次 Newton-Schulz 正交化 Nesterov 动量，覆盖 `338.6M` 2D 隐藏矩阵）+ **Decoupled AdamW**（`148.4M`，`att.w0` 采用 2× LR，预训练 `CodePredictor` 低 LR）。
+   - **Muon**（5 步五次 Newton-Schulz 正交化 Nesterov 动量，FP32 预归一化，Q/K/V 拼接投影独立正交化，覆盖 `338.6M` 2D 隐藏矩阵）+ **Decoupled AdamW**（`148.4M`，`att.w0` 采用 2× LR，预训练 `CodePredictor` 低 LR）。
    - **WSD `1-sqrt` 退火调度**（Warmup → Constant Plateau 自动落盘 `stable_end.pt` → `1 - sqrt(prog)` 冷却）+ **Spike Guard**（分离 `optimizer_step` 与 `global_step`，自动拦截异常脏 batch）。
+6. **V3.1 审计修复（100% 兼容既有 V3 `.pt` 权重加载）**：
+   - **`ue -> ve` 韵母恢复与前端规范化（`g2p_zh.py`）**：在不改变 `VOCAB_SIZE`（`106`）的前提下将 `jue/que/xue/yue` 共 228 个常用汉字从 `<F_other>` 恢复至 `F_ve`，启用 `tone_sandhi=True` 三声变调，并修复四位年份（`2026 -> 二零二六`）、前导零（`05 -> 零五`）、负数（`-3 -> 负三`）与英文连字符（`Wi-Fi` 不误拆为逗号）处理。
+   - **平移不变对数概率 CFG 与条件 EOS 保真（`model_v3.py`, `model.py`）**：先做 `log_softmax` 再进行 CFG 外推，并通过语音 `logsumexp` 精确保持条件结束概率 $P_c(\text{EOS})$ 不随 CFG 缩放或对数均值偏移失真。
+   - **`7.05×` `talker.model.norm` 桥接对齐（`model_v3.py`）**：从 Qwen3-TTS 预训练权重读取 `talker.model.norm.weight`（RMS $\approx 7.05$）初始化 `cp_in_ln.weight`（`bias=0`），并兼容 `small_to_mtp_projection`。
+   - **Stage 2 跨卡去重分片与 Zero-Shot 保持（`train_v3_ddp.py`）**：每个 epoch 先对单副本语料确定性洗牌并按 `rank::world_size` 分片后再分趟重复（彻底消除同一 microbatch 内重复样本碰撞），默认开启 `--anime-spk-drop 0.20` 随机置零角色残差 ID 以保持 `spk_proj` 的纯 ECAPA Zero-Shot 泛化。
 
 ---
 
