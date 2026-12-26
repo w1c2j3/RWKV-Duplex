@@ -25,7 +25,7 @@ def main(argv=None) -> int:
     if cmd == "export-mobile":
         from scripts.export_mobile_bundle import main as export_main
 
-        return export_main()
+        return export_main(rest)
 
     print(
         "Usage: python -m py_duplex [serve|voices|export-mobile] [options]\n"

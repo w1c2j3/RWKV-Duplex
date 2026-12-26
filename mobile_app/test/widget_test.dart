@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:rwkv_duplex_app/main.dart';
 import 'package:rwkv_duplex_app/models/duplex_models.dart';
 import 'package:rwkv_duplex_app/services/cloud_engine.dart';
@@ -10,7 +10,7 @@ import 'package:rwkv_duplex_app/services/duplex_engine.dart';
 
 void main() {
   group('VoicePersona & Hardware Models', () {
-    test('ships all 8 curated built-in anime characters with zero custom upload', () {
+    test('ships all 8 curated built-in anime characters with anchor prompts and zero custom upload', () {
       expect(VoicePersona.presets.length, 8);
       final ids = VoicePersona.presets.map((v) => v.id).toSet();
       expect(
@@ -29,6 +29,7 @@ void main() {
       for (final v in VoicePersona.presets) {
         expect(v.name.isNotEmpty, isTrue);
         expect(v.localPrompt.isNotEmpty, isTrue);
+        expect(v.anchorPromptText.isNotEmpty, isTrue);
       }
     });
 
@@ -50,21 +51,47 @@ void main() {
   });
 
   group('CloudDuplexEngine v4.2 Protocol', () {
-    test('normalizes LAN/Cloud URLs and appends token query', () {
-      final ws1 = CloudDuplexEngine.buildWebSocketUri('192.168.1.50:8765', authToken: 'sec123');
-      expect(ws1.scheme, 'ws');
-      expect(ws1.host, '192.168.1.50');
-      expect(ws1.port, 8765);
-      expect(ws1.path, '/ws');
-      expect(ws1.queryParameters['token'], 'sec123');
+    test('normalizes LAN/Cloud URLs without redundant query token on native IO by default', () {
+      final wsNative = CloudDuplexEngine.buildWebSocketUri(
+        '192.168.1.50:8765',
+        authToken: 'sec123',
+      );
+      expect(wsNative.scheme, 'ws');
+      expect(wsNative.host, '192.168.1.50');
+      expect(wsNative.port, 8765);
+      expect(wsNative.path, '/ws');
+      expect(wsNative.queryParameters, isEmpty);
 
-      final ws2 = CloudDuplexEngine.buildWebSocketUri('https://duplex.example.com/');
-      expect(ws2.scheme, 'wss');
-      expect(ws2.path, '/ws');
-      expect(ws2.queryParameters, isEmpty);
+      final wsWithQuery = CloudDuplexEngine.buildWebSocketUri(
+        '192.168.1.50:8765',
+        authToken: 'sec123',
+        includeQueryToken: true,
+      );
+      expect(wsWithQuery.queryParameters['token'], 'sec123');
+
+      final wsTls = CloudDuplexEngine.buildWebSocketUri('https://duplex.example.com/');
+      expect(wsTls.scheme, 'wss');
+      expect(wsTls.path, '/ws');
+      expect(wsTls.queryParameters, isEmpty);
     });
 
-    test('decodes ready, segment, audio, control, stop, finish events accurately', () async {
+    test('frames arbitrary PCM slices into exact 2560-byte WebSocket frames and maps 1013 close code', () {
+      final engine = CloudDuplexEngine(serverUrl: 'http://127.0.0.1:8765');
+      expect(engine.frameMicPcmChunks(Uint8List(1000)), isEmpty);
+      final first = engine.frameMicPcmChunks(Uint8List(2000));
+      expect(first.length, 1);
+      expect(first.single.length, 2560);
+      final second = engine.frameMicPcmChunks(Uint8List(2120));
+      expect(second.length, 1);
+      expect(second.single.length, 2560);
+
+      final busyMsg = CloudDuplexEngine.formatCloseReason(1013, '已有通话，请先在其他页面挂断');
+      expect(busyMsg, contains('1013'));
+      expect(busyMsg, contains('已有通话'));
+      engine.dispose();
+    });
+
+    test('decodes ready, segment, audio, control, voice context_reset, stop, finish events accurately', () async {
       final engine = CloudDuplexEngine(serverUrl: 'http://127.0.0.1:8765');
       final received = <DuplexEvent>[];
       final sub = engine.events.listen(received.add);
@@ -108,6 +135,11 @@ void main() {
         'soft_ducking': true,
         'backchannel': true,
       });
+      engine.handleServerMessage({
+        'type': 'voice',
+        'voice': 'kafka',
+        'context_reset': true,
+      });
       engine.handleServerMessage({'type': 'stop', 'id': 1});
       engine.handleServerMessage({
         'type': 'finish',
@@ -118,10 +150,12 @@ void main() {
       });
 
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      await sub.cancel();
       await engine.dispose();
+      // Late messages after dispose must never emit
+      engine.handleServerMessage({'type': 'notice', 'text': 'late'});
+      await sub.cancel();
 
-      expect(received.length, 7);
+      expect(received.length, 8);
       final ready = received[0] as EngineReadyEvent;
       expect(ready.modelBadge, contains('1.5B'));
       expect(ready.modelBadge, contains('W8A16'));
@@ -137,16 +171,21 @@ void main() {
 
       final ctrl = received[4] as CtrlTelemetryEvent;
       expect(ctrl.telemetry.softDucking, isTrue);
+      expect(ctrl.telemetry.isLocalEnergyVad, isFalse);
       expect(ctrl.telemetry.gain, closeTo(0.65, 1e-6));
 
-      final fin = received[6] as FinishTurnEvent;
+      final vc = received[5] as VoiceChangedEvent;
+      expect(vc.voiceId, 'kafka');
+      expect(vc.contextReset, isTrue);
+
+      final fin = received[7] as FinishTurnEvent;
       expect(fin.aborted, isTrue);
       expect(fin.parity, 0.0);
     });
   });
 
   group('RwkvDuplexApp Widget Smoke Test', () {
-    testWidgets('renders dual-mode switcher, 8 built-in voices, and stage without errors', (tester) async {
+    testWidgets('renders dual-mode switcher, distinguishes Cloud S_ctrl vs Local Energy-VAD cascade', (tester) async {
       await tester.pumpWidget(const RwkvDuplexApp());
       await tester.pump(const Duration(milliseconds: 50));
 
@@ -156,15 +195,16 @@ void main() {
       expect(find.text('三月七'), findsOneWidget);
       expect(find.text('芙宁娜'), findsOneWidget);
 
-      // Switch to Local Offline Mode
-      await tester.tap(find.text('本地'));
-      await tester.pump(const Duration(milliseconds: 250));
-      expect(find.textContaining('完全离线推理'), findsOneWidget);
-
-      // Open S_ctrl telemetry drawer
+      // Open telemetry drawer in Cloud mode -> shows S_ctrl neural head
       await tester.tap(find.byIcon(Icons.insights_rounded));
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('S_ctrl 决策头'), findsOneWidget);
+
+      // Switch to Local Offline Mode -> updates subtitle & telemetry to honest offline cascade
+      await tester.tap(find.text('本地'));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.textContaining('完全离线推理'), findsOneWidget);
+      expect(find.text('Energy-VAD 端侧遥测'), findsOneWidget);
     });
   });
 }

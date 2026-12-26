@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/duplex_models.dart';
 import '../services/cloud_engine.dart';
@@ -62,6 +62,9 @@ class _DuplexSettingsSheetState extends State<DuplexSettingsSheet> {
 
   @override
   void dispose() {
+    if (_syncing) {
+      widget.modelManager.cancelActiveSync();
+    }
     _syncSub?.cancel();
     _urlCtrl.dispose();
     _tokenCtrl.dispose();
@@ -129,6 +132,27 @@ class _DuplexSettingsSheetState extends State<DuplexSettingsSheet> {
         setState(() => _syncing = false);
       },
     );
+  }
+
+  Future<void> _cancelLanBundleSync() async {
+    if (!_syncing) return;
+    widget.modelManager.cancelActiveSync();
+    await _syncSub?.cancel();
+    _syncSub = null;
+    if (!mounted) return;
+    setState(() {
+      _syncing = false;
+      _syncProgress = const BundleSyncProgress(
+        currentFile: '已取消同步',
+        completedFiles: 0,
+        totalFiles: 0,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        done: true,
+        cancelled: true,
+        error: '已取消离线包同步，未完成临时文件已清理',
+      );
+    });
   }
 
   @override
@@ -285,7 +309,10 @@ class _DuplexSettingsSheetState extends State<DuplexSettingsSheet> {
                               spacing: 6,
                               runSpacing: 6,
                               children: [
-                                _PillBadge(text: _probe!.modelName.isEmpty ? 'RWKV-7' : _probe!.modelName, color: const Color(0xFF56B4FF)),
+                                _PillBadge(
+                                  text: _probe!.modelName.isEmpty ? 'RWKV-7' : _probe!.modelName,
+                                  color: const Color(0xFF56B4FF),
+                                ),
                                 if (_probe!.vramUsedMib > 0)
                                   _PillBadge(
                                     text: '显存 ${(_probe!.vramUsedMib / 1024).toStringAsFixed(2)} GiB',
@@ -306,7 +333,7 @@ class _DuplexSettingsSheetState extends State<DuplexSettingsSheet> {
 
                     // 3. Offline Local Models & LAN Bundle Sync
                     _SectionCard(
-                      title: '本地完全离线资源 (RWKV + 8声线包)',
+                      title: '本地完全离线资源 (SenseVoice + RWKV-7 + ZipVoice)',
                       icon: Icons.offline_bolt_rounded,
                       trailing: IconButton(
                         tooltip: '重新扫描本机目录',
@@ -330,23 +357,27 @@ class _DuplexSettingsSheetState extends State<DuplexSettingsSheet> {
                                   color: inv.hasTokenizer ? const Color(0xFF34D399) : const Color(0xFFF59E0B),
                                 ),
                                 _PillBadge(
-                                  text: '投影器 ONNX: ${inv.projectorsReady ? "已就绪" : "未同步"}',
-                                  color: inv.projectorsReady ? const Color(0xFF38BDF8) : Colors.white54,
+                                  text: 'SenseVoice INT8: ${inv.senseVoiceReady ? "已就绪" : "未同步"}',
+                                  color: inv.senseVoiceReady ? const Color(0xFF34D399) : Colors.white54,
+                                ),
+                                _PillBadge(
+                                  text: 'ZipVoice INT8: ${inv.zipVoiceReady ? "已就绪" : "未同步"}',
+                                  color: inv.zipVoiceReady ? const Color(0xFFA78BFA) : Colors.white54,
                                 ),
                                 _PillBadge(
                                   text: '角色锚点: ${inv.voiceAnchorPaths.length}/8',
                                   color: inv.voiceAnchorPaths.length == 8 ? const Color(0xFFFF7EB6) : Colors.white54,
                                 ),
                                 _PillBadge(
-                                  text: 'SparkTTS: ${inv.hasSparkTts ? "已就绪" : "可选"}',
-                                  color: inv.hasSparkTts ? const Color(0xFFA78BFA) : Colors.white54,
+                                  text: '投影器 ONNX: ${inv.projectorsReady ? "已就绪" : "未同步"}',
+                                  color: inv.projectorsReady ? const Color(0xFF38BDF8) : Colors.white54,
                                 ),
                               ],
                             ),
                             const SizedBox(height: 10),
                             if (inv.rwkvWeights.isNotEmpty) ...[
                               const Text(
-                                '选择本地推理权重（一加 15 优先推荐 QNN .so，通用推荐 .gguf）：',
+                                '选择本地推理权重（一加 15 优先 QNN .so，缺少 QNN 运行库时自动回退 .gguf）：',
                                 style: TextStyle(fontSize: 12, color: Colors.white70),
                               ),
                               const SizedBox(height: 6),
@@ -388,7 +419,10 @@ class _DuplexSettingsSheetState extends State<DuplexSettingsSheet> {
                                           ),
                                         ),
                                         const SizedBox(width: 6),
-                                        _PillBadge(text: '${w.backendBadge} · ${w.sizeLabel}', color: const Color(0xFF64E8B6)),
+                                        _PillBadge(
+                                          text: '${w.backendBadge} · ${w.sizeLabel}',
+                                          color: const Color(0xFF64E8B6),
+                                        ),
                                       ],
                                     ),
                                   ),
@@ -402,16 +436,35 @@ class _DuplexSettingsSheetState extends State<DuplexSettingsSheet> {
                                   border: Border.all(color: const Color(0x40F59E0B)),
                                 ),
                                 child: Text(
-                                  '尚未检测到本地 RWKV-7 权重。你可以先通过下方按钮从局域网一键同步 8声线+ONNX+词表包，并通过 adb push 将 RWKV-7 1.5B (.gguf 或 SM8850 QNN .so) 放入：\n${inv.rootDir}',
+                                  '尚未检测到本地 RWKV-7 权重。你可以先通过下方按钮从局域网一键同步 8声线+SenseVoice/ZipVoice INT8+词表包，并通过 adb push 将 RWKV-7 1.5B (.gguf 或 SM8850 QNN .so) 放入：\n${inv.rootDir}',
                                   style: const TextStyle(fontSize: 12, color: Color(0xFFFFD89B), height: 1.45),
                                 ),
                               ),
                           ],
                           const SizedBox(height: 12),
-                          FilledButton.icon(
-                            onPressed: _syncing ? null : _startLanBundleSync,
-                            icon: Icon(_syncing ? Icons.downloading_rounded : Icons.download_for_offline_rounded, size: 18),
-                            label: Text(_syncing ? '正在同步并校验 SHA-256…' : '从局域网一键同步离线基础包 (537 MB)'),
+                          Wrap(
+                            spacing: 10,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              FilledButton.icon(
+                                onPressed: _syncing ? null : _startLanBundleSync,
+                                icon: Icon(
+                                  _syncing ? Icons.downloading_rounded : Icons.download_for_offline_rounded,
+                                  size: 18,
+                                ),
+                                label: Text(_syncing ? '正在原子同步并校验 SHA-256…' : '从局域网一键同步离线基础包'),
+                              ),
+                              if (_syncing)
+                                OutlinedButton.icon(
+                                  onPressed: _cancelLanBundleSync,
+                                  icon: const Icon(Icons.cancel_outlined, size: 17, color: Color(0xFFFF7A90)),
+                                  label: const Text('取消同步', style: TextStyle(color: Color(0xFFFF7A90))),
+                                  style: OutlinedButton.styleFrom(
+                                    side: const BorderSide(color: Color(0x66FF7A90)),
+                                  ),
+                                ),
+                            ],
                           ),
                           if (_syncProgress != null) ...[
                             const SizedBox(height: 10),
