@@ -46,8 +46,13 @@ struct CachedWav {
 bool load_wav_cached(const std::string& path, CachedWav& cache) {
   if (cache.path == path && !cache.samples.empty()) return true;
   cache = CachedWav{};
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) return false;
+  const auto end_pos = f.tellg();
+  if (end_pos < 12) return false;
+  const uint64_t file_size = static_cast<uint64_t>(end_pos);
+  f.seekg(0, std::ios::beg);
+
   char riff[12];
   f.read(riff, 12);
   if (!f || std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
@@ -62,18 +67,30 @@ bool load_wav_cached(const std::string& path, CachedWav& cache) {
     f.read(cid, 4);
     f.read(reinterpret_cast<char*>(&csize), 4);
     if (!f) break;
+    const auto cur_pos = f.tellg();
+    const uint64_t rem_bytes =
+        (cur_pos >= 0 && static_cast<uint64_t>(cur_pos) <= file_size)
+            ? (file_size - static_cast<uint64_t>(cur_pos))
+            : 0ULL;
     if (std::memcmp(cid, "fmt ", 4) == 0 && csize >= 16) {
+      if (csize > rem_bytes) return false;
       std::vector<uint8_t> buf(csize);
       f.read(reinterpret_cast<char*>(buf.data()), csize);
+      if (!f) return false;
       std::memcpy(&audio_fmt, buf.data() + 0, 2);
       std::memcpy(&num_ch, buf.data() + 2, 2);
       std::memcpy(&sr, buf.data() + 4, 4);
       std::memcpy(&bits, buf.data() + 14, 2);
     } else if (std::memcmp(cid, "data", 4) == 0) {
-      raw_data.resize(csize);
-      f.read(reinterpret_cast<char*>(raw_data.data()), csize);
+      const size_t to_read = static_cast<size_t>(std::min<uint64_t>(csize, rem_bytes));
+      raw_data.resize(to_read);
+      if (to_read > 0) {
+        f.read(reinterpret_cast<char*>(raw_data.data()), static_cast<std::streamsize>(to_read));
+        raw_data.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
+      }
       break;
     } else {
+      if (csize > rem_bytes) break;
       f.seekg(static_cast<std::streamoff>(csize), std::ios::cur);
     }
     if (csize & 1u) f.seekg(1, std::ios::cur);
@@ -81,11 +98,16 @@ bool load_wav_cached(const std::string& path, CachedWav& cache) {
   if (sr == 0 || num_ch == 0 || raw_data.empty()) return false;
   if (audio_fmt == 1 && bits == 16) {
     const size_t n = raw_data.size() / 2;
+    if (n < static_cast<size_t>(num_ch)) return false;
     cache.samples.resize(n);
-    const auto* p = reinterpret_cast<const int16_t*>(raw_data.data());
-    for (size_t i = 0; i < n; ++i) cache.samples[i] = static_cast<float>(p[i]) * (1.0f / 32768.0f);
+    for (size_t i = 0; i < n; ++i) {
+      const uint16_t u = static_cast<uint16_t>(raw_data[i * 2]) |
+                         (static_cast<uint16_t>(raw_data[i * 2 + 1]) << 8);
+      cache.samples[i] = static_cast<float>(static_cast<int16_t>(u)) * (1.0f / 32768.0f);
+    }
   } else if (audio_fmt == 3 && bits == 32) {
     const size_t n = raw_data.size() / 4;
+    if (n < static_cast<size_t>(num_ch)) return false;
     cache.samples.resize(n);
     std::memcpy(cache.samples.data(), raw_data.data(), n * sizeof(float));
   } else {

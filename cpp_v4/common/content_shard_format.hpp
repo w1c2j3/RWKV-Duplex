@@ -1,13 +1,52 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace v4 {
+
+inline std::string trim_chat_str(const std::string& s) {
+  size_t a = 0;
+  while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+  size_t b = s.size();
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+  return s.substr(a, b - a);
+}
+
+inline std::string clean_chat_text_common(const std::string& text) {
+  std::string out;
+  out.reserve(text.size());
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '\r') {
+      if (i + 1 < text.size() && text[i + 1] == '\n') continue;
+      out.push_back('\n');
+    } else {
+      out.push_back(text[i]);
+    }
+  }
+  size_t pos = 0;
+  while ((pos = out.find("\n\n")) != std::string::npos) {
+    out.replace(pos, 2, "\n");
+  }
+  return trim_chat_str(out);
+}
+
+// Unified System prompt formatter shared between `duplex_train_content` and `DualStateDuplexEngine`:
+// Always produces `"System: " + clean_chat_text(body) + "\n\n"`, without double-prefixing `"System:"`.
+inline std::string format_system_prompt_block(const std::string& raw) {
+  std::string cleaned = clean_chat_text_common(raw);
+  if (cleaned.empty()) return "";
+  if (cleaned.size() >= 7 && cleaned.compare(0, 7, "System:") == 0) {
+    cleaned = trim_chat_str(cleaned.substr(7));
+  }
+  return "System: " + cleaned + "\n\n";
+}
 
 constexpr char kContentShardMagic[4] = {'V', '4', 'C', 'B'};
 constexpr uint32_t kContentShardVersion = 1;
@@ -82,6 +121,9 @@ class ContentShardWriter {
     out_.write(reinterpret_cast<const char*>(&num_turns), sizeof(uint32_t));
     out_.write(reinterpret_cast<const char*>(meta), sizeof(meta));
     for (const auto& t : rec.turns) {
+      if (t.audio_frames == 1) {
+        throw std::invalid_argument("ContentShardWriter: invalid audio_frames == 1 (must be 0 or >= 2)");
+      }
       if (t.audio_bf16.size() != static_cast<size_t>(t.audio_frames) * kContentFeatDim) {
         throw std::invalid_argument("ContentShardWriter: audio_bf16 size mismatch");
       }
@@ -108,6 +150,9 @@ class ContentShardWriter {
         out_.write(reinterpret_cast<const char*>(t.target_tokens.data()),
                    static_cast<std::streamsize>(t.target_tokens.size() * sizeof(int32_t)));
       }
+    }
+    if (!out_.good()) {
+      throw std::runtime_error("ContentShardWriter: write error on " + path_);
     }
     ++hdr_.num_samples;
   }
@@ -140,8 +185,18 @@ inline void index_content_shard(const std::string& path,
                                 uint32_t shard_id,
                                 std::vector<ContentSampleIndex>& out_index,
                                 int stack_k = 2) {
-  std::ifstream in(path, std::ios::binary);
+  if (stack_k <= 0) {
+    throw std::invalid_argument("index_content_shard: stack_k must be > 0");
+  }
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) throw std::runtime_error("index_content_shard: cannot open " + path);
+  const auto end_pos = in.tellg();
+  if (end_pos < static_cast<std::streamoff>(sizeof(ContentShardHeader))) {
+    throw std::runtime_error("index_content_shard: file smaller than header in " + path);
+  }
+  const uint64_t file_size = static_cast<uint64_t>(end_pos);
+  in.seekg(0, std::ios::beg);
+
   ContentShardHeader hdr{};
   in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
   if (!in || std::memcmp(hdr.magic, kContentShardMagic, 4) != 0 ||
@@ -150,32 +205,52 @@ inline void index_content_shard(const std::string& path,
   }
   out_index.reserve(out_index.size() + hdr.num_samples);
   for (uint32_t s = 0; s < hdr.num_samples; ++s) {
-    const uint64_t off = static_cast<uint64_t>(in.tellg());
+    const auto sample_pos = in.tellg();
+    if (sample_pos < 0) throw std::runtime_error("index_content_shard: tellg failed in " + path);
+    const uint64_t off = static_cast<uint64_t>(sample_pos);
     uint32_t num_turns = 0;
     uint8_t meta[4]{};
     in.read(reinterpret_cast<char*>(&num_turns), sizeof(uint32_t));
     in.read(reinterpret_cast<char*>(meta), sizeof(meta));
     if (!in) throw std::runtime_error("index_content_shard: truncated sample in " + path);
-    int total_len = 0;
+    uint64_t total_len = 0;
     for (uint32_t t = 0; t < num_turns; ++t) {
       uint32_t lens[4]{};
       in.read(reinterpret_cast<char*>(lens), sizeof(lens));
       if (!in) throw std::runtime_error("index_content_shard: truncated turn in " + path);
-      total_len += static_cast<int>(lens[0] + lens[2] + lens[3]);
-      if (lens[1] >= 2) {
-        const int n_ac = static_cast<int>(lens[1]) - 2;
-        total_len += 2 + 1 + (n_ac + stack_k - 1) / stack_k;
+      if (lens[1] == 1) {
+        throw std::runtime_error("index_content_shard: invalid audio_frames == 1 in " + path);
       }
-      const std::streamoff skip =
-          static_cast<std::streamoff>(lens[1]) * kContentFeatDim * sizeof(uint16_t) +
-          static_cast<std::streamoff>(lens[0] + lens[2] + lens[3]) * sizeof(int32_t);
-      in.seekg(skip, std::ios::cur);
+      total_len += static_cast<uint64_t>(lens[0]) +
+                   static_cast<uint64_t>(lens[2]) +
+                   static_cast<uint64_t>(lens[3]);
+      if (lens[1] >= 2) {
+        const uint64_t n_ac = static_cast<uint64_t>(lens[1] - 2);
+        const uint64_t uk = static_cast<uint64_t>(stack_k);
+        total_len += 2ULL + 1ULL + (n_ac + uk - 1ULL) / uk;
+      }
+      const auto cur_tell = in.tellg();
+      if (cur_tell < 0) throw std::runtime_error("index_content_shard: tellg failed in " + path);
+      const uint64_t cur_pos = static_cast<uint64_t>(cur_tell);
+      const uint64_t audio_bytes =
+          static_cast<uint64_t>(lens[1]) * static_cast<uint64_t>(kContentFeatDim) * sizeof(uint16_t);
+      const uint64_t tok_bytes =
+          (static_cast<uint64_t>(lens[0]) + static_cast<uint64_t>(lens[2]) + static_cast<uint64_t>(lens[3])) *
+          sizeof(int32_t);
+      if (audio_bytes > file_size || tok_bytes > file_size - audio_bytes) {
+        throw std::runtime_error("index_content_shard: turn byte count overflow in " + path);
+      }
+      const uint64_t skip = audio_bytes + tok_bytes;
+      if (cur_pos > file_size || skip > file_size - cur_pos) {
+        throw std::runtime_error("index_content_shard: truncated turn payload in " + path);
+      }
+      in.seekg(static_cast<std::streamoff>(cur_pos + skip), std::ios::beg);
       if (!in) throw std::runtime_error("index_content_shard: seek failed in " + path);
     }
     ContentSampleIndex idx{};
     idx.shard_id = shard_id;
     idx.byte_offset = off;
-    idx.approx_seq_len = static_cast<uint16_t>(std::min(65535, total_len));
+    idx.approx_seq_len = static_cast<uint16_t>(std::min<uint64_t>(65535ULL, total_len));
     idx.mode = meta[0];
     out_index.push_back(idx);
   }
@@ -196,6 +271,9 @@ inline ContentSampleRecord read_content_sample_at(std::ifstream& in, uint64_t by
     uint32_t lens[4]{};
     in.read(reinterpret_cast<char*>(lens), sizeof(lens));
     if (!in) throw std::runtime_error("read_content_sample_at: failed reading turn header");
+    if (lens[1] == 1) {
+      throw std::runtime_error("read_content_sample_at: invalid audio_frames == 1");
+    }
     auto& tr = rec.turns[t];
     tr.audio_frames = lens[1];
     tr.audio_bf16.resize(static_cast<size_t>(lens[1]) * kContentFeatDim);

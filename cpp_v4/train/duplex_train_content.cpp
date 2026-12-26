@@ -466,7 +466,7 @@ struct ContentTrainEngine {
       if (total_stacks > 0) {
         proj.forward_stacks_bf16(stream, d_stacked_pairs.p, total_stacks, d_z_body.p);
       }
-      proj.pack_audio_slots_bf16(stream, d_z_body.p, d_aud_src_idx.p, n_slots, d_z_compact.p);
+      proj.pack_audio_slots_bf16(stream, d_z_body.p, d_aud_src_idx.p, n_slots, d_z_compact.p, total_stacks);
       rwkv7_v3a_layer_norm_bf16_launch(stream, n_slots, C, d_z_compact.p,
                                        ln0.ln0_weight.p, ln0.ln0_bias.p, d_x0_aud_compact.p, kLnEps);
       v4::ContentAudioProjector::scatter_audio_x0_bf16(
@@ -664,7 +664,7 @@ bool run_g0_b_self_test(const std::string& model_pth,
 
     auto eval_local = [&]() -> double {
       proj.forward_stacks_bf16(stream, dp.p, ns, dzb.p);
-      proj.pack_audio_slots_bf16(stream, dzb.p, dsrc.p, nslots, dzc.p);
+      proj.pack_audio_slots_bf16(stream, dzb.p, dsrc.p, nslots, dzc.p, ns);
       std::vector<bf16> hz(static_cast<size_t>(nslots) * C_m);
       gpu_check(cudaMemcpyAsync(hz.data(), dzc.p, hz.size() * sizeof(bf16), cudaMemcpyDeviceToHost, stream), "loc");
       gpu_check(cudaStreamSynchronize(stream), "loc sync");
@@ -1055,8 +1055,14 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  cudaStream_t stream = nullptr;
-  gpu_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
+  struct ScopedTrainStream {
+    cudaStream_t s = nullptr;
+    ~ScopedTrainStream() {
+      if (s) (void)cudaStreamDestroy(s);
+    }
+  } stream_guard;
+  gpu_check(cudaStreamCreateWithFlags(&stream_guard.s, cudaStreamNonBlocking), "create stream");
+  cudaStream_t stream = stream_guard.s;
 
   std::printf("[train_content] Loading frozen RWKV-7 BF16 model: %s\n", model_pth.c_str());
   rwkv_bf16_training::Model bf16_model(model_pth);
@@ -1067,7 +1073,6 @@ int main(int argc, char** argv) {
 
   if (self_test_only) {
     const bool ok = run_g0_b_self_test(model_pth, vocab_txt, view, ln0, stream);
-    (void)cudaStreamDestroy(stream);
     return ok ? 0 : 1;
   }
 
@@ -1155,7 +1160,8 @@ int main(int argc, char** argv) {
       throw std::runtime_error("Failed to load vocab " + vocab_txt);
     }
     const std::string raw_sys = read_text_file(sys_prompt_file);
-    sys_tokens = encode_i32(tok, raw_sys);
+    const std::string sys_block = v4::format_system_prompt_block(raw_sys);
+    sys_tokens = encode_i32(tok, sys_block);
     eng.prefill_sys_state(sys_tokens);
     std::printf("[train_content] Prefilled S_sys initial state from %s (%zu tokens)\n",
                 sys_prompt_file.c_str(), sys_tokens.size());
@@ -1212,9 +1218,11 @@ int main(int argc, char** argv) {
     return {mean_ce, std::exp(std::min(mean_ce, 20.0))};
   };
 
-  // Pre-compute total optimizer steps for cosine schedule
+  // Pre-compute total optimizer steps for cosine schedule (including partial tail batch per epoch)
   const auto probe_plans = build_length_bucketed_batches(train_pool.index, batch_size, max_seq_len, seed);
-  const uint64_t steps_per_epoch = std::max<uint64_t>(1, probe_plans.size() / static_cast<size_t>(accum_steps));
+  const size_t eff_accum = static_cast<size_t>(std::max(1, accum_steps));
+  const uint64_t steps_per_epoch =
+      std::max<uint64_t>(1, (probe_plans.size() + eff_accum - 1) / eff_accum);
   const uint64_t total_opt_steps = steps_per_epoch * static_cast<uint64_t>(epochs);
   std::printf("[train_content] Plan: epochs=%d micro_batches/ep=%zu accum=%d total_opt_steps=%llu lr=%.2e\n",
               epochs, probe_plans.size(), accum_steps,
@@ -1236,16 +1244,103 @@ int main(int argc, char** argv) {
   uint64_t bad_steps = 0;
   const auto t_start = std::chrono::steady_clock::now();
 
-  proj.zero_grad(stream);
-  if (miss_trainer) miss_trainer->zero_gradient();
-
   for (int ep = 1; ep <= epochs; ++ep) {
+    proj.zero_grad(stream);
+    if (miss_trainer) miss_trainer->zero_gradient();
+
     const auto plans = build_length_bucketed_batches(
         train_pool.index, batch_size, max_seq_len, seed + static_cast<uint64_t>(ep) * 1337);
     double log_loss_sum = 0.0;
     int log_loss_cnt = 0;
     int micro_in_accum = 0;
     double accum_loss = 0.0;
+
+    auto do_content_opt_step = [&](int valid_micro) {
+      if (valid_micro <= 0) return;
+      if (valid_micro < accum_steps) {
+        const float tail_scale = static_cast<float>(accum_steps) / static_cast<float>(valid_micro);
+        proj.scale_grad(stream, tail_scale);
+        if (miss_trainer) {
+          v4::scale_f32_buffer_gpu(stream, miss_trainer->gradient_data(),
+                                   miss_trainer->gradient_size(), tail_scale);
+        }
+      }
+
+      const uint64_t next_step = opt_step + 1;
+      const float cur_lr = sched_lr(next_step, lr, min_lr);
+      const auto [pre_gnorm, proj_ok] = proj.compute_grad_norm(stream);
+      (void)pre_gnorm;
+      bool step_ok = proj_ok;
+      if (!proj_ok) {
+        proj.zero_grad(stream);
+        if (miss_trainer) miss_trainer->zero_gradient();
+        ++bad_steps;
+      } else {
+        if (miss_trainer) {
+          const float cur_mlr = sched_lr(next_step, miss_lr, miss_lr * 0.05f);
+          try {
+            miss_trainer->update(cur_mlr, next_step, max_grad_norm);
+          } catch (const std::runtime_error& ex) {
+            std::fprintf(stderr, "[train_content] WARN: skipping non-finite adapter gradient step (%s)\n",
+                         ex.what());
+            miss_trainer->zero_gradient();
+            proj.zero_grad(stream);
+            ++bad_steps;
+            step_ok = false;
+          }
+        }
+      }
+
+      float gnorm = pre_gnorm;
+      if (step_ok) {
+        const auto [applied_norm, ok] =
+            proj.clip_and_adamw_step(stream, next_step, cur_lr, weight_decay, max_grad_norm);
+        gnorm = applied_norm;
+        if (!ok) {
+          ++bad_steps;
+          step_ok = false;
+        } else {
+          opt_step = next_step;
+          if (miss_trainer && !sys_tokens.empty() && sys_refresh_every > 0 &&
+              (opt_step % static_cast<uint64_t>(sys_refresh_every) == 0)) {
+            eng.prefill_sys_state(sys_tokens);
+          }
+        }
+      }
+
+      log_loss_sum += accum_loss / std::max(1, valid_micro);
+      ++log_loss_cnt;
+
+      if (step_ok && (opt_step % 50 == 0 || opt_step == 1)) {
+        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        std::printf("[ep %d step %llu/%llu] train_ce=%.4f gnorm=%.3f lr=%.2e bad=%llu (%.1f s)\n",
+                    ep, static_cast<unsigned long long>(opt_step),
+                    static_cast<unsigned long long>(total_opt_steps),
+                    log_loss_sum / std::max(1, log_loss_cnt), gnorm, cur_lr,
+                    static_cast<unsigned long long>(bad_steps), el);
+        std::fflush(stdout);
+        log_loss_sum = 0.0;
+        log_loss_cnt = 0;
+      }
+
+      if (step_ok && eval_every_steps > 0 && (opt_step % static_cast<uint64_t>(eval_every_steps) == 0)) {
+        const auto [v_ce, v_ppl] = run_validation();
+        const bool improved = v_ce < best_val_ce;
+        if (improved) {
+          best_val_ce = v_ce;
+          proj.save_pth(out_dir + "/content_proj_best.pth", bf16_model.base_fingerprint());
+          if (miss_trainer) {
+            std::error_code ec;
+            fs::remove(out_dir + "/" + adapter_best_name, ec);
+            miss_trainer->export_adapter(out_dir + "/" + adapter_best_name);
+          }
+        }
+        std::printf("[EVAL ep %d step %llu] val_ce=%.4f val_ppl=%.3f best_ce=%.4f%s\n",
+                    ep, static_cast<unsigned long long>(opt_step), v_ce, v_ppl, best_val_ce,
+                    improved ? " *BEST*" : "");
+        std::fflush(stdout);
+      }
+    };
 
     for (size_t bi = 0; bi < plans.size(); ++bi) {
       std::vector<v4::ContentSampleRecord> batch;
@@ -1259,59 +1354,16 @@ int main(int argc, char** argv) {
       accum_loss += sr.mean_ce;
       ++micro_in_accum;
 
-      if (micro_in_accum >= accum_steps || bi + 1 == plans.size()) {
-        ++opt_step;
-        const float cur_lr = sched_lr(opt_step, lr, min_lr);
-        const auto [gnorm, ok] = proj.clip_and_adamw_step(stream, opt_step, cur_lr, weight_decay, max_grad_norm);
-        if (miss_trainer) {
-          if (ok) {
-            const float cur_mlr = sched_lr(opt_step, miss_lr, miss_lr * 0.05f);
-            miss_trainer->update(cur_mlr, opt_step, max_grad_norm);
-          } else {
-            miss_trainer->zero_gradient();
-          }
-          if (!sys_tokens.empty() && sys_refresh_every > 0 &&
-              (opt_step % static_cast<uint64_t>(sys_refresh_every) == 0)) {
-            eng.prefill_sys_state(sys_tokens);
-          }
-        }
-        if (!ok) ++bad_steps;
-
-        log_loss_sum += accum_loss / std::max(1, micro_in_accum);
-        ++log_loss_cnt;
+      if (micro_in_accum >= accum_steps) {
+        do_content_opt_step(micro_in_accum);
         accum_loss = 0.0;
         micro_in_accum = 0;
-
-        if (opt_step % 50 == 0 || opt_step == 1) {
-          const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-          std::printf("[ep %d step %llu/%llu] train_ce=%.4f gnorm=%.3f lr=%.2e bad=%llu (%.1f s)\n",
-                      ep, static_cast<unsigned long long>(opt_step),
-                      static_cast<unsigned long long>(total_opt_steps),
-                      log_loss_sum / std::max(1, log_loss_cnt), gnorm, cur_lr,
-                      static_cast<unsigned long long>(bad_steps), el);
-          std::fflush(stdout);
-          log_loss_sum = 0.0;
-          log_loss_cnt = 0;
-        }
-
-        if (eval_every_steps > 0 && (opt_step % static_cast<uint64_t>(eval_every_steps) == 0)) {
-          const auto [v_ce, v_ppl] = run_validation();
-          const bool improved = v_ce < best_val_ce;
-          if (improved) {
-            best_val_ce = v_ce;
-            proj.save_pth(out_dir + "/content_proj_best.pth", bf16_model.base_fingerprint());
-            if (miss_trainer) {
-              std::error_code ec;
-              fs::remove(out_dir + "/" + adapter_best_name, ec);
-              miss_trainer->export_adapter(out_dir + "/" + adapter_best_name);
-            }
-          }
-          std::printf("[EVAL ep %d step %llu] val_ce=%.4f val_ppl=%.3f best_ce=%.4f%s\n",
-                      ep, static_cast<unsigned long long>(opt_step), v_ce, v_ppl, best_val_ce,
-                      improved ? " *BEST*" : "");
-          std::fflush(stdout);
-        }
       }
+    }
+    if (micro_in_accum > 0) {
+      do_content_opt_step(micro_in_accum);
+      accum_loss = 0.0;
+      micro_in_accum = 0;
     }
 
     // End-of-epoch validation + save
@@ -1366,6 +1418,6 @@ int main(int argc, char** argv) {
     mf << m.toStyledString();
   }
 
-  (void)cudaStreamDestroy(stream);
+  gpu_check(cudaStreamSynchronize(stream), "final sync");
   return 0;
 }

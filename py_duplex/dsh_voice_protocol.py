@@ -8,11 +8,12 @@ Byte-exact wire compatibility with `RWKV-SearchReader/src/rwkv_search_reader/dsh
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import re
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 DSH_WIRE_VERSION = "dsh-rwkv-wire-think-v2.0"
 
@@ -69,7 +70,8 @@ POST_TOOL_REMINDER_THINK = (
 )
 
 POST_TOOL_REMINDER_VOICE = (
-    "Use the Tool results above to answer directly in March 7th's own natural, varied spoken Chinese (do not copy webpage headings or repeat stock openings like '刚帮你查了一下').\n"
+    "Use the Tool results above to answer directly in the character's own natural, varied spoken Chinese "
+    "(do not copy webpage headings or repeat stock openings like '刚帮你查了一下').\n"
     "Start with one tone tag ([自然], [轻松], [关切], or [认真]), give 2-3 fluent spoken sentences, "
     "and never read URLs, Markdown, or raw tool payload aloud. "
     "Call web_fetch or another web_search only if a key fact is still missing."
@@ -122,10 +124,14 @@ def collapse_block(text: str) -> str:
 
 
 def current_date_line(dt: datetime | None = None, tz_name: str = "Asia/Shanghai") -> str:
-    now = dt or datetime.now().astimezone()
+    zone = tz_name or "Asia/Shanghai"
+    try:
+        tz = ZoneInfo(zone)
+    except Exception:
+        tz = timezone(timedelta(hours=8))
+    now = dt.astimezone(tz) if dt is not None else datetime.now(tz)
     offset = now.strftime("%z")
     utc_str = f"UTC{offset[:3]}:{offset[3:]}" if len(offset) == 5 else "UTC+08:00"
-    zone = tz_name or str(now.tzinfo or "Asia/Shanghai")
     return f"Current date: {now.strftime('%Y-%m-%d')} ({zone}, {utc_str})."
 
 

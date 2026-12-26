@@ -14,7 +14,7 @@ namespace v4 {
 struct ContentProjectorConfig {
   int frame_dim = 512;      // SenseVoice hidden dim per raw 60ms frame
   int stack_k = 2;          // 2x temporal stacking -> 120ms (8.33 Hz) per audio token, 1024-dim input
-  int hidden_dim = 4096;    // Projector MLP hidden dim (e.g. 4096 for 2.9B, 2048 for 1.5B)
+  int hidden_dim = 4096;    // Projector MLP hidden dim (e.g. 4096 for 2.9B, 3072 for 1.5B)
   int model_dim = 2560;     // RWKV-7 hidden dim (2560 for 2.9B, 2048 for 1.5B)
   bool training_mode = true; // false = inference-only BF16 weights (no grads/AdamW/cuBLAS handle)
 };
@@ -59,12 +59,13 @@ class ContentAudioProjector {
                            int num_stacks,
                            bf16* d_z_body_bf16);
 
-  // 2. Packs pre-LN0 audio tokens `[num_aud_slots, C]` from `{aud_bos (-2), aud_eos (-3), z_body[k>=0]}`.
+  // 2. Packs pre-LN0 audio tokens `[num_aud_slots, C]` from `{aud_bos (-2), aud_eos (-3), z_body[0 <= k < num_stacks]}`.
   void pack_audio_slots_bf16(cudaStream_t stream,
                              const bf16* d_z_body_bf16,
                              const int32_t* d_aud_src_idx,
                              int num_aud_slots,
-                             bf16* d_z_compact_bf16) const;
+                             bf16* d_z_compact_bf16,
+                             int num_stacks = -1) const;
 
   // 3. Scatters post-LN0 audio embeddings into mixed `[B*T, C]` `d_x0` buffer.
   static void scatter_audio_x0_bf16(cudaStream_t stream,
@@ -100,6 +101,12 @@ class ContentAudioProjector {
                              half* d_out_embeds_f16);
 
   void zero_grad(cudaStream_t stream);
+
+  // Checks FP32 gradient L2 norm and finiteness on device without mutating parameters or moments.
+  std::pair<float, bool> compute_grad_norm(cudaStream_t stream);
+
+  // Scales accumulated FP32 gradients in-place (used for partial gradient-accumulation tail batches).
+  void scale_grad(cudaStream_t stream, float scale);
 
   std::pair<float, bool> clip_and_adamw_step(cudaStream_t stream,
                                              uint64_t step,

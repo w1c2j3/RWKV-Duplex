@@ -4,6 +4,23 @@ const $ = id => document.getElementById(id);
 const player = new Set();
 
 const CTRL_NAMES = ["IDLE", "KEEP", "TURN_END", "BACKCH", "BARGE"];
+const TOKEN_STORAGE_KEY = "rwkv_duplex_token";
+
+let authToken = sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+let authRequired = false;
+{
+  try {
+    const url = new URL(location.href);
+    const urlToken = url.searchParams.get("token");
+    if (urlToken !== null) {
+      authToken = urlToken.trim();
+      if (authToken) sessionStorage.setItem(TOKEN_STORAGE_KEY, authToken);
+      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      url.searchParams.delete("token");
+      history.replaceState(null, "", url.pathname + url.search + url.hash);
+    }
+  } catch {}
+}
 
 let socket = null;
 let ctx = null;
@@ -20,11 +37,14 @@ let current = null;
 
 let muted = false;
 let pendingMic = false;
+let submittingText = false;
+let configDebounceTimer = null;
 let nextTime = 0;
 let inputLevel = 0;
 let aiLevel = 0;
 let gateHoldFrames = 0;
 let currentGain = 1.0;
+let scheduledGain = 1.0;
 let softDucking = false;
 let stageMode = "idle"; // idle | listening | thinking | speaking | overlap | barge
 let bargeFlash = 0;
@@ -38,6 +58,29 @@ const userWave = new Float32Array(WAVE_POINTS);
 const aiWave = new Float32Array(WAVE_POINTS);
 let aiTimeBuf = null;
 let userTimeBuf = null;
+
+function authHeaders() {
+  return authToken ? { Authorization: "Bearer " + authToken } : {};
+}
+
+function promptForAccessToken(promptText = "此服务需要访问令牌（--token），请输入访问令牌：") {
+  const entered = window.prompt(promptText, authToken || "");
+  if (entered === null) return false;
+  authToken = entered.trim();
+  if (authToken) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, authToken);
+    authRequired = false;
+    return true;
+  }
+  sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  return false;
+}
+
+function ensureCtxRunning() {
+  if (ctx && ctx.state !== "running") {
+    ctx.resume().catch(() => {});
+  }
+}
 
 function log(text, level = "") {
   const line = document.createElement("div");
@@ -104,7 +147,10 @@ function controls() {
   $("hang").hidden = !socket;
   $("call").disabled = $("micBtn").disabled = $("start").disabled = pendingMic;
   const label = stream ? (muted ? "恢复麦克风" : "静音") : "开启麦克风";
-  $("call").querySelector("span").textContent = stream || socket ? label : "开始通话";
+  const callLabel = stream || socket ? label : "开始通话";
+  $("call").querySelector("span").textContent = callLabel;
+  $("call").title = callLabel;
+  $("call").setAttribute("aria-label", callLabel);
   $("micBtn").title = label;
   $("micBtn").setAttribute("aria-label", label);
   $("micBtn").classList.toggle("live", !!stream && !muted);
@@ -119,6 +165,21 @@ function controls() {
 
 function send(data) {
   if (socket?.readyState === 1) socket.send(JSON.stringify(data));
+}
+
+function sendVadConfigNow() {
+  const thresh = Number($("threshold").value);
+  if (Number.isFinite(thresh)) {
+    send({ type: "config", vad_threshold: thresh });
+  }
+}
+
+function scheduleVadConfigSync() {
+  clearTimeout(configDebounceTimer);
+  configDebounceTimer = setTimeout(() => {
+    configDebounceTimer = null;
+    sendVadConfigNow();
+  }, 120);
 }
 
 function setHasChat(yes) {
@@ -137,6 +198,16 @@ function bubble(role, label) {
   row.append(name, body);
   $("chatList").append(row);
   return { name, body };
+}
+
+function appendSessionDivider(text) {
+  const list = $("chatList");
+  if (!list.children.length) return;
+  const div = document.createElement("div");
+  div.className = "session-divider";
+  div.textContent = text;
+  list.append(div);
+  scrollChat();
 }
 
 function scrollChat() {
@@ -240,36 +311,68 @@ function flush() {
   }
 
   if (gain && ctx) {
-    gain.gain.cancelScheduledValues(ctx.currentTime);
-    gain.gain.setTargetAtTime(1, ctx.currentTime, 0.015);
+    const now = ctx.currentTime;
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setTargetAtTime(1, now, 0.015);
   }
+  scheduledGain = 1.0;
   setDuckBadge(false, 1.0);
 }
 
 function play(msg) {
   const turn = current;
   if (!turn || turn.id !== msg.id || turn.cancelled) return;
-  const raw = atob(msg.pcm);
+  const raw = msg.pcm ? atob(msg.pcm) : "";
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  const samples = new Int16Array(bytes.buffer);
-  if (!samples.length) return;
+  const samples = new Int16Array(bytes.buffer, 0, Math.floor(bytes.byteLength / 2));
+  const isLastChunk = msg.is_last !== false;
+
+  if (!samples.length) {
+    if (isLastChunk) {
+      send({ type: "played", id: turn.id, index: msg.index });
+      if (turn.body.children[msg.index]) {
+        turn.body.children[msg.index].className = "played";
+      }
+      turn.played = Math.max(turn.played || 0, msg.index + 1);
+      updateCaptionFromTurn(turn);
+    }
+    return;
+  }
+
+  if (!ctx) return;
+  ensureCtxRunning();
+
+  const now = ctx.currentTime;
+  const isFirstChunkOfTurn = !turn.firstAudioMeasured;
+  const isUnderrun = !isFirstChunkOfTurn && nextTime < now;
 
   const buf = ctx.createBuffer(1, samples.length, 24000);
   const output = buf.getChannelData(0);
   for (let i = 0; i < samples.length; i++) output[i] = samples[i] / 32768;
+
+  if (isUnderrun) {
+    // 2.7 ms (64 samples @ 24 kHz) cosine micro-fade-in prevents click after underrun gap
+    const fadeN = Math.min(output.length, 64);
+    for (let i = 0; i < fadeN; i++) {
+      output[i] *= 0.5 * (1 - Math.cos((Math.PI * i) / fadeN));
+    }
+  }
 
   const node = ctx.createBufferSource();
   node.buffer = buf;
   node.connect(ensureTurnGain() || gain);
   player.add(node);
 
-  // Small 35ms initial jitter cushion on the very first chunk keeps subsequent streaming chunks gapless.
-  const now = ctx.currentTime;
-  const isFirstChunkOfTurn = !turn.firstAudioMeasured;
-  nextTime = isFirstChunkOfTurn ? Math.max(now + 0.035, nextTime) : Math.max(now, nextTime);
+  // 35ms initial jitter cushion on chunk 0, and 30ms re-buffer cushion on mid-stream underrun
+  if (isFirstChunkOfTurn) {
+    nextTime = Math.max(now + 0.035, nextTime);
+  } else if (isUnderrun) {
+    nextTime = now + 0.030;
+  } else {
+    nextTime = Math.max(now, nextTime);
+  }
   const startAt = nextTime;
-  const isLastChunk = msg.is_last !== false;
 
   const segSpan = turn.body.children[msg.index];
   if (segSpan && segSpan.className === "pending") {
@@ -309,18 +412,29 @@ function play(msg) {
   setStageMode(softDucking ? "overlap" : "speaking");
 }
 
-function markEnd(played, aborted) {
+function markEnd(played, aborted, reason = "", turnId = undefined) {
   if (!current) return;
+  if (turnId !== undefined && current.id !== turnId) return;
   const { name, body } = current;
   if (current.placeholder || !body.children.length) {
-    body.textContent = aborted ? "已打断取消" : "本轮结束";
+    if (reason === "error") body.textContent = "本轮生成失败，请重试";
+    else if (reason === "empty") body.textContent = "未生成可播报语音";
+    else if (reason === "reset") body.textContent = "已切换会话并取消";
+    else body.textContent = aborted ? "已打断取消" : "本轮结束";
   } else {
     for (const [index, part] of [...body.children].entries()) {
       part.className = index < played ? "played" : "discard";
     }
   }
   updateCaptionFromTurn(current);
-  name.textContent = "RWKV-7 · " + (aborted ? "已打断回滚" : (current.emotion || "自然"));
+  let tagLabel = current.emotion || "自然";
+  if (aborted) {
+    if (reason === "error") tagLabel = "生成异常";
+    else if (reason === "empty") tagLabel = "无语音内容";
+    else if (reason === "reset") tagLabel = "已取消";
+    else tagLabel = "已打断回滚";
+  }
+  name.textContent = "RWKV-7 · " + tagLabel;
   current = null;
   idle();
 }
@@ -449,8 +563,11 @@ function receive(m) {
     case "control":
       $("ctrl").textContent = m.ms.toFixed(1) + " ms";
       updateProbBars(m.probs, m.action);
-      if (gain && ctx) {
-        gain.gain.setTargetAtTime(m.gain, ctx.currentTime, 0.015);
+      if (gain && ctx && Math.abs(m.gain - scheduledGain) > 0.004) {
+        scheduledGain = m.gain;
+        const now = ctx.currentTime;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setTargetAtTime(m.gain, now, 0.015);
       }
       setDuckBadge(!!m.soft_ducking || m.gain < 0.98, m.gain);
       if (m.backchannel) {
@@ -461,36 +578,73 @@ function receive(m) {
       }
       break;
 
-    case "stop":
-      if (current?.id === m.id) flush();
-      bargeFlash = 1.0;
-      status("打断回滚", "barge");
-      setStageMode("barge");
-      log("触发即时打断 · 清空音频队列并回滚 S_confirmed", "danger");
+    case "stop": {
+      if (!current || current.id !== m.id) break;
+      flush();
+      const reason = m.reason || "barge_in";
+      if (reason === "barge_in" || reason === "interrupt") {
+        bargeFlash = 1.0;
+        status("打断回滚", "barge");
+        setStageMode("barge");
+        log("触发即时打断 · 清空音频队列并回滚 S_confirmed", "danger");
+      } else if (reason === "error") {
+        status("生成异常", "thinking");
+      } else if (reason === "empty") {
+        status("无播报内容");
+      }
       break;
+    }
 
-    case "finish":
-      markEnd(m.played, m.aborted);
-      $("turns").textContent = m.history;
-      $("parity").textContent = m.parity.toFixed(6);
-      $("parity").className = m.parity === 0 ? "fast" : "mid";
+    case "finish": {
+      if (current && m.id !== undefined && current.id !== m.id) break;
+      const reason = m.reason || (m.aborted ? "barge_in" : "done");
+      markEnd(m.played, m.aborted, reason, m.id);
+      if (typeof m.history === "number") $("turns").textContent = m.history;
+      if (typeof m.parity === "number") {
+        $("parity").textContent = m.parity.toFixed(6);
+        $("parity").className = m.parity === 0 ? "fast" : "mid";
+      }
+      const summary = !m.aborted
+        ? "本轮播放完成"
+        : reason === "error"
+          ? "生成异常已回滚"
+          : reason === "empty"
+            ? "空回复已回滚"
+            : reason === "reset"
+              ? "会话切换已回滚"
+              : "打断回滚完成";
+      const parityStr = typeof m.parity === "number" ? m.parity.toFixed(6) : "0.000000";
       log(
-        (m.aborted ? "打断回滚完成" : "本轮播放完成") + ` · 确认 ${m.played} 段 · 误差 ${m.parity.toFixed(6)}`,
-        m.aborted ? "warn" : "accent"
+        `${summary} · 确认 ${m.played} 段 · 误差 ${parityStr}`,
+        m.aborted ? (reason === "error" ? "danger" : "warn") : "accent"
       );
       break;
+    }
 
     case "voice": {
       updateVoiceUi(null, m.voice);
-      if (m.context_reset) $("turns").textContent = "0";
       const cur = voiceCatalog.find(v => v.id === m.voice);
+      const vLabel = cur ? `${cur.name} (${cur.tag || cur.id})` : m.voice;
+      if (m.context_reset) {
+        $("turns").textContent = "0";
+        $("captionBar").hidden = true;
+        appendSessionDivider(`已切换至 ${cur ? cur.name : m.voice} · 新会话`);
+      }
       const suffix = m.context_reset ? " · 已同步人设并开启新会话" : "";
-      log(`声线已切换为 · ${cur ? `${cur.name} (${cur.tag || cur.id})` : m.voice}${suffix}`, "accent");
+      log(`声线已切换为 · ${vLabel}${suffix}`, "accent");
       break;
     }
 
     case "notice":
       log(m.text, "warn");
+      if (current && !current.cancelled && typeof m.text === "string") {
+        if (m.text.includes("正在联网搜索") || m.text.includes("正在读取网页")) {
+          status(m.text, "thinking");
+          if (current.placeholder) {
+            current.body.textContent = m.text + "…";
+          }
+        }
+      }
       break;
 
     case "idle":
@@ -520,8 +674,10 @@ function resetMetrics() {
 }
 
 function disconnect() {
+  clearTimeout(configDebounceTimer);
+  configDebounceTimer = null;
   flush();
-  markEnd(current?.played || 0, true);
+  markEnd(current?.played || 0, true, "reset");
   const old = socket;
   socket = ready = null;
   old?.close();
@@ -537,6 +693,7 @@ function disconnect() {
   inputLevel = 0;
   aiLevel = 0;
   gateHoldFrames = 0;
+  scheduledGain = 1.0;
   userWave.fill(0);
   aiWave.fill(0);
   $("fill").style.width = "0";
@@ -550,6 +707,12 @@ function disconnect() {
 }
 
 function connect() {
+  if (authRequired && !authToken) {
+    if (!promptForAccessToken()) {
+      notice("需要访问令牌（--token）才能连接服务。");
+      return Promise.reject(new Error("需要访问令牌"));
+    }
+  }
   if (!ctx) {
     ctx = new AudioContext();
     gain = ctx.createGain();
@@ -560,17 +723,27 @@ function connect() {
     gain.connect(aiAnalyser);
     aiAnalyser.connect(ctx.destination);
   }
-  ctx.resume();
+  ensureCtxRunning();
   if (ready) return ready;
   notice();
-  const ws = socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  const wsProto = location.protocol === "https:" ? "wss://" : "ws://";
+  const tokenQuery = authToken ? "?token=" + encodeURIComponent(authToken) : "";
+  const ws = socket = new WebSocket(wsProto + location.host + "/ws" + tokenQuery);
+  let openedReady = false;
   controls();
   status("连接中", "thinking");
   ready = new Promise((resolve, reject) => {
     ws.onmessage = event => {
       if (ws !== socket) return;
-      const m = JSON.parse(event.data);
+      let m;
+      try {
+        m = JSON.parse(event.data);
+      } catch {
+        return;
+      }
       if (m.type !== "ready") return receive(m);
+      openedReady = true;
+      authRequired = false;
       $("chatList").replaceChildren();
       $("captionBar").hidden = true;
       $("suggestions").hidden = false;
@@ -578,6 +751,7 @@ function connect() {
       const desiredVoice = activeVoiceId;
       formatModelBadge(m);
       updateVoiceUi(m.voices || [], desiredVoice || m.voice || "");
+      sendVadConfigNow();
       if (desiredVoice && desiredVoice !== m.voice && (m.voices || []).some(v => v.id === desiredVoice)) {
         send({ type: "voice", voice: desiredVoice });
       }
@@ -594,10 +768,26 @@ function connect() {
       log("引擎已连接 · " + (m.search ? "联网搜索已开启" : "本地 Zero-ASR 流式推理"), "accent");
       resolve(ws);
     };
-    ws.onclose = e => {
+    ws.onclose = async e => {
+      const wasActiveSocket = socket === ws;
       reject(new Error(e.reason || "连接已断开"));
-      if (socket !== ws) return;
+      if (!wasActiveSocket) return;
       disconnect();
+      if (!openedReady) {
+        try {
+          const probe = await fetch("/api/info", { headers: authHeaders() });
+          if (probe.status === 401) {
+            authRequired = true;
+            if (promptForAccessToken("访问令牌无效或缺失，请重新输入 --token 访问令牌：")) {
+              prefetchServerInfo();
+              notice("令牌已更新，请再次点击“开始通话”或发送消息。");
+              return;
+            }
+            notice("鉴权失败（HTTP 401）：需要有效的访问令牌（--token）。");
+            return;
+          }
+        } catch {}
+      }
       notice(e.reason || "连接中断，请确认服务运行后重新连接。");
     };
   });
@@ -606,6 +796,7 @@ function connect() {
 
 async function toggleMic() {
   if (stream) {
+    ensureCtxRunning();
     muted = !muted;
     stream.getAudioTracks()[0].enabled = !muted;
     if (muted) {
@@ -621,6 +812,7 @@ async function toggleMic() {
   let active, local;
   try {
     active = await connect();
+    ensureCtxRunning();
     if (!navigator.mediaDevices?.getUserMedia || !ctx.audioWorklet) {
       throw new Error("请用 localhost 或 HTTPS 打开页面");
     }
@@ -663,6 +855,8 @@ async function toggleMic() {
       local.getTracks().forEach(t => t.stop());
       return;
     }
+    muted = false;
+    gateHoldFrames = 0;
     stream = local;
     source = ctx.createMediaStreamSource(stream);
     userAnalyser = ctx.createAnalyser();
@@ -673,12 +867,15 @@ async function toggleMic() {
     source.connect(capture);
     stream.getAudioTracks()[0].onended = () => {
       stream = null;
+      muted = false;
+      gateHoldFrames = 0;
       inputLevel = 0;
       userWave.fill(0);
       $("fill").style.width = "0";
       source?.disconnect();
       userAnalyser?.disconnect();
       controls();
+      if (!current) idle();
       notice("麦克风已断开，可重新开启或使用文字输入。");
     };
     notice();
@@ -688,6 +885,7 @@ async function toggleMic() {
     local?.getTracks().forEach(t => t.stop());
     if (socket && active === socket) {
       stream = null;
+      muted = false;
       notice("无法开启麦克风，请检查录音权限和设备。仍可使用文字输入。");
       log(err.message, "warn");
     }
@@ -699,25 +897,45 @@ async function toggleMic() {
 
 $("form").onsubmit = async event => {
   event.preventDefault();
+  if (submittingText) return;
   const text = $("text").value.trim();
   if (!text) return;
-  try { await connect(); } catch { return; }
-  flush();
-  send({ type: "text", text });
-  $("text").value = "";
+  submittingText = true;
   $("send").disabled = true;
-  $("text").focus();
+  try {
+    await connect();
+  } catch {
+    submittingText = false;
+    $("send").disabled = !$("text").value.trim();
+    return;
+  }
+  try {
+    ensureCtxRunning();
+    flush();
+    send({ type: "text", text });
+    $("text").value = "";
+    $("send").disabled = true;
+    $("text").focus();
+  } finally {
+    submittingText = false;
+  }
 };
-$("text").oninput = () => { $("send").disabled = !$("text").value.trim(); };
+$("text").oninput = () => {
+  $("send").disabled = submittingText || !$("text").value.trim();
+};
 for (const button of $("suggestions").children) {
   button.onclick = () => {
+    if (submittingText) return;
     $("text").value = button.textContent;
     $("form").requestSubmit();
   };
 }
-$("threshold").oninput = e => { $("limit").value = Number(e.target.value).toFixed(3); };
-$("resetBtn").onclick = () => { flush(); send({ type: "reset" }); };
-$("interrupt").onclick = () => { flush(); send({ type: "interrupt" }); };
+$("threshold").oninput = e => {
+  $("limit").value = Number(e.target.value).toFixed(3);
+  if (socket?.readyState === 1) scheduleVadConfigSync();
+};
+$("resetBtn").onclick = () => { ensureCtxRunning(); flush(); send({ type: "reset" }); };
+$("interrupt").onclick = () => { ensureCtxRunning(); flush(); send({ type: "interrupt" }); };
 $("clear").onclick = () => $("logs").replaceChildren();
 $("call").onclick = $("start").onclick = $("micBtn").onclick = toggleMic;
 $("hang").onclick = disconnect;
@@ -732,6 +950,7 @@ $("voiceSelect").onchange = e => {
   activeVoiceId = vid;
   const cur = voiceCatalog.find(v => v.id === vid);
   $("aiVoiceLabel").textContent = cur ? `AI · ${cur.name}` : "AI";
+  flush();
   if (socket?.readyState === 1) send({ type: "voice", voice: vid });
 };
 window.addEventListener("keydown", e => {
@@ -742,10 +961,19 @@ window.addEventListener("keydown", e => {
 });
 window.addEventListener("pagehide", disconnect);
 
-async function prefetchServerInfo() {
+async function prefetchServerInfo(allowPrompt = true) {
   try {
-    const resp = await fetch("/api/info");
+    const resp = await fetch("/api/info", { headers: authHeaders() });
+    if (resp.status === 401) {
+      authRequired = true;
+      if (allowPrompt && promptForAccessToken()) {
+        return prefetchServerInfo(false);
+      }
+      notice("服务已启用访问令牌（--token）：点击“开始通话”输入令牌，或在 URL 附加 ?token=…");
+      return;
+    }
     if (!resp.ok) return;
+    authRequired = false;
     const info = await resp.json();
     if (info && info.ok) {
       formatModelBadge(info);
@@ -756,10 +984,10 @@ async function prefetchServerInfo() {
 
 log("控制台就绪 · 支持零转写流式语音与即时打断");
 controls();
-prefetchServerInfo();
+prefetchServerInfo(true);
 
 /* ============================================================================
- * 60fps Full-Duplex Visualizer:
+ * Frame-Rate-Independent Full-Duplex Visualizer:
  *   1. Reactive Organic Orb (GPT-4o Realtime / Gemini Live style)
  *   2. Mirrored Dual-Track Live Oscilloscope (Moshi / PersonaPlex style)
  * ========================================================================== */
@@ -769,8 +997,17 @@ const g = stageCanvas.getContext("2d");
 let smoothUser = 0;
 let smoothAi = 0;
 let phase = 0;
+let lastFrameTs = 0;
 
-function sampleAudioLevels() {
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) lastFrameTs = 0;
+});
+
+function sampleAudioLevels(dtScale) {
+  const blendKeep = Math.pow(0.45, dtScale);
+  const blendNew = 1 - blendKeep;
+  const idleDecay = Math.pow(0.82, dtScale);
+
   // Sample AI playback waveform directly from WebAudio AnalyserNode
   if (aiAnalyser && aiTimeBuf && player.size > 0) {
     aiAnalyser.getFloatTimeDomainData(aiTimeBuf);
@@ -778,31 +1015,33 @@ function sampleAudioLevels() {
     const step = aiTimeBuf.length / WAVE_POINTS;
     for (let i = 0; i < WAVE_POINTS; i++) {
       const v = aiTimeBuf[Math.floor(i * step)];
-      aiWave[i] = aiWave[i] * 0.45 + v * 0.55;
+      aiWave[i] = aiWave[i] * blendKeep + v * blendNew;
       sq += v * v;
     }
     aiLevel = Math.min(1, Math.sqrt(sq / WAVE_POINTS) * 3.8);
   } else {
-    aiLevel *= 0.82;
-    for (let i = 0; i < WAVE_POINTS; i++) aiWave[i] *= 0.82;
+    aiLevel *= idleDecay;
+    for (let i = 0; i < WAVE_POINTS; i++) aiWave[i] *= idleDecay;
   }
 
-  // Sample User mic waveform directly from WebAudio AnalyserNode (or smooth RMS fallback)
+  // Sample User mic waveform directly from WebAudio AnalyserNode
   if (userAnalyser && userTimeBuf && stream && !muted) {
     userAnalyser.getFloatTimeDomainData(userTimeBuf);
     const step = userTimeBuf.length / WAVE_POINTS;
     for (let i = 0; i < WAVE_POINTS; i++) {
       const v = userTimeBuf[Math.floor(i * step)];
-      userWave[i] = userWave[i] * 0.45 + v * 0.55;
+      userWave[i] = userWave[i] * blendKeep + v * blendNew;
     }
   } else {
-    for (let i = 0; i < WAVE_POINTS; i++) userWave[i] *= 0.82;
+    for (let i = 0; i < WAVE_POINTS; i++) userWave[i] *= idleDecay;
   }
 
   const uTarget = Math.min(1, inputLevel * 9.5);
-  smoothUser += (uTarget - smoothUser) * 0.22;
-  smoothAi += (aiLevel - smoothAi) * 0.24;
-  if (bargeFlash > 0.005) bargeFlash *= 0.91;
+  const kUser = 1 - Math.pow(1 - 0.22, dtScale);
+  const kAi = 1 - Math.pow(1 - 0.24, dtScale);
+  smoothUser += (uTarget - smoothUser) * kUser;
+  smoothAi += (aiLevel - smoothAi) * kAi;
+  if (bargeFlash > 0.005) bargeFlash *= Math.pow(0.91, dtScale);
   else bargeFlash = 0;
 }
 
@@ -850,8 +1089,18 @@ function drawOrganicBlob(cx, cy, baseR, amp, seed, color1, color2, alpha) {
   g.restore();
 }
 
-function renderStage() {
-  sampleAudioLevels();
+function renderStage(ts = performance.now()) {
+  if (document.hidden) {
+    lastFrameTs = 0;
+    requestAnimationFrame(renderStage);
+    return;
+  }
+
+  const dtMs = lastFrameTs > 0 ? Math.min(50, Math.max(1, ts - lastFrameTs)) : 16.667;
+  lastFrameTs = ts;
+  const dtScale = dtMs / 16.667;
+
+  sampleAudioLevels(dtScale);
 
   const w = stageCanvas.clientWidth;
   const h = stageCanvas.clientHeight;
@@ -870,7 +1119,7 @@ function renderStage() {
     const pal = getPalette();
     const combined = Math.min(1, smoothUser * 0.85 + smoothAi * 1.0);
     const speed = stageMode === "thinking" ? 0.055 : 0.022 + combined * 0.055;
-    phase += speed;
+    phase += speed * dtScale;
 
     // 1. Center Reactive Orb
     const cx = w * 0.5;

@@ -6,10 +6,12 @@
 
 #include "rwkv/bf16_training/runtime.hpp"
 #include "rwkv/inference/rwkv_tokenizer.hpp"
+#include "rwkv/io/fingerprint.hpp"
 #include "rwkv/io/pth_archive.hpp"
 #include "rwkv/io/pth_tensor.hpp"
 #include "rwkv/runtime/rwkv_adapter.hpp"
 #include "rwkv/runtime/rwkv_server_backend.hpp"
+#include "rwkv_quantized.hpp"
 #include <filesystem>
 
 #include <json/json.h>
@@ -36,8 +38,13 @@ struct WavAudio {
 };
 
 WavAudio load_wav_pcm(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) throw std::runtime_error("Cannot open WAV: " + path);
+  const auto end_pos = f.tellg();
+  if (end_pos < 12) throw std::runtime_error("WAV file too small: " + path);
+  const uint64_t file_size = static_cast<uint64_t>(end_pos);
+  f.seekg(0, std::ios::beg);
+
   char riff[12];
   f.read(riff, 12);
   if (!f || std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
@@ -52,9 +59,15 @@ WavAudio load_wav_pcm(const std::string& path) {
     f.read(cid, 4);
     f.read(reinterpret_cast<char*>(&csize), 4);
     if (!f) break;
+    const auto cur_pos = f.tellg();
+    const uint64_t rem_bytes =
+        (cur_pos >= 0 && static_cast<uint64_t>(cur_pos) <= file_size)
+            ? (file_size - static_cast<uint64_t>(cur_pos))
+            : 0ULL;
     if (std::memcmp(cid, "fmt ", 4) == 0) {
+      if (csize > rem_bytes) throw std::runtime_error("Truncated WAV fmt chunk: " + path);
       std::vector<uint8_t> fmt(csize);
-      f.read(reinterpret_cast<char*>(fmt.data()), csize);
+      if (csize > 0) f.read(reinterpret_cast<char*>(fmt.data()), csize);
       if (csize >= 16) {
         std::memcpy(&audio_fmt, fmt.data() + 0, 2);
         std::memcpy(&num_ch, fmt.data() + 2, 2);
@@ -62,52 +75,73 @@ WavAudio load_wav_pcm(const std::string& path) {
         std::memcpy(&bits_per_sample, fmt.data() + 14, 2);
       }
     } else if (std::memcmp(cid, "data", 4) == 0) {
-      raw_data.resize(csize);
-      f.read(reinterpret_cast<char*>(raw_data.data()), csize);
+      const size_t to_read = static_cast<size_t>(std::min<uint64_t>(csize, rem_bytes));
+      raw_data.resize(to_read);
+      if (to_read > 0) {
+        f.read(reinterpret_cast<char*>(raw_data.data()), static_cast<std::streamsize>(to_read));
+        raw_data.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
+      }
+      break;
     } else {
-      f.seekg(csize, std::ios::cur);
+      if (csize > rem_bytes) break;
+      f.seekg(static_cast<std::streamoff>(csize), std::ios::cur);
     }
-    if (csize & 1) f.seekg(1, std::ios::cur);
+    if ((csize & 1u) != 0u) f.seekg(1, std::ios::cur);
   }
   if (num_ch == 0 || sample_rate == 0 || raw_data.empty()) {
     throw std::runtime_error("Empty/corrupt WAV: " + path);
   }
+  if (!((audio_fmt == 1 && bits_per_sample == 16) || (audio_fmt == 3 && bits_per_sample == 32))) {
+    throw std::runtime_error("Unsupported WAV format (fmt=" + std::to_string(audio_fmt) +
+                             ", bits=" + std::to_string(bits_per_sample) + "): " + path);
+  }
+  const size_t bps = static_cast<size_t>(bits_per_sample / 8);
+  const size_t frames = raw_data.size() / (bps * static_cast<size_t>(num_ch));
+  if (frames == 0) {
+    throw std::runtime_error("WAV has zero complete PCM frames: " + path);
+  }
   WavAudio out;
   out.sample_rate = static_cast<int>(sample_rate);
   out.channels = static_cast<int>(num_ch);
-  const size_t bps = bits_per_sample / 8;
-  const size_t frames = raw_data.size() / (bps * num_ch);
   out.ch_pcm.assign(num_ch, std::vector<float>(frames, 0.0f));
   if (audio_fmt == 1 && bits_per_sample == 16) {
-    const int16_t* s = reinterpret_cast<const int16_t*>(raw_data.data());
     for (size_t i = 0; i < frames; ++i) {
       for (int c = 0; c < num_ch; ++c) {
-        out.ch_pcm[c][i] = static_cast<float>(s[i * num_ch + c]) / 32768.0f;
+        const size_t off = (i * static_cast<size_t>(num_ch) + static_cast<size_t>(c)) * 2;
+        const uint16_t u = static_cast<uint16_t>(raw_data[off]) |
+                           (static_cast<uint16_t>(raw_data[off + 1]) << 8);
+        out.ch_pcm[c][i] = static_cast<float>(static_cast<int16_t>(u)) * (1.0f / 32768.0f);
       }
     }
-  } else if (audio_fmt == 3 && bits_per_sample == 32) {
-    const float* s = reinterpret_cast<const float*>(raw_data.data());
-    for (size_t i = 0; i < frames; ++i) {
-      for (int c = 0; c < num_ch; ++c) out.ch_pcm[c][i] = s[i * num_ch + c];
-    }
   } else {
-    throw std::runtime_error("Unsupported WAV format");
+    for (size_t i = 0; i < frames; ++i) {
+      for (int c = 0; c < num_ch; ++c) {
+        float v = 0.0f;
+        std::memcpy(&v, raw_data.data() + (i * static_cast<size_t>(num_ch) + static_cast<size_t>(c)) * 4, 4);
+        out.ch_pcm[c][i] = v;
+      }
+    }
   }
   return out;
 }
 
 std::vector<float> resample_to_16k(const std::vector<float>& src, int sr) {
-  if (sr == 16000) return src;
+  if (sr <= 0) {
+    throw std::invalid_argument("resample_to_16k: sample_rate must be > 0");
+  }
+  if (src.empty() || sr == 16000) return src;
   if (sr == 48000) {
+    // 3-tap anti-alias decimation matching duplex_extract_ctrl & duplex_extract_content bit-for-bit!
     const size_t n = src.size() / 3;
     std::vector<float> dst(n);
     for (size_t i = 0; i < n; ++i) {
-      dst[i] = (src[3 * i] + src[3 * i + 1] + src[3 * i + 2]) * (1.0f / 3.0f);
+      const size_t j = i * 3;
+      dst[i] = 0.25f * src[j] + 0.50f * src[j + 1] + 0.25f * src[j + 2];
     }
     return dst;
   }
   const double ratio = 16000.0 / static_cast<double>(sr);
-  const size_t n = static_cast<size_t>(std::floor(src.size() * ratio));
+  const size_t n = static_cast<size_t>(std::floor(static_cast<double>(src.size()) * ratio));
   std::vector<float> dst(n);
   for (size_t i = 0; i < n; ++i) {
     const double p = static_cast<double>(i) / ratio;
@@ -370,54 +404,24 @@ int run_ood_parity(const v4::DualStateConfig& cfg) {
 }
 
 int run_fix_miss_fp(const std::string& miss_pth, const std::string& base_pth) {
-  auto arch = llm_infer::PthArchive::open(miss_pth, false);
-  if (!arch.ok()) throw std::runtime_error("open miss pth failed");
-  const auto* ent = arch.value().find_entry("archive/miss.json");
-  if (!ent) throw std::runtime_error("missing archive/miss.json");
-  auto meta_res = arch.value().read_stored_entry(*ent);
-  if (!meta_res.ok()) throw std::runtime_error("read archive/miss.json failed");
-  Json::CharReaderBuilder rb;
-  Json::Value m;
-  std::string errs;
-  std::istringstream iss(std::string(reinterpret_cast<const char*>(meta_res.value().data()), meta_res.value().size()));
-  if (!Json::parseFromStream(rb, iss, &m, &errs)) throw std::runtime_error("bad miss.json: " + errs);
-  auto recs_res = llm_infer::parse_pth_tensor_records(arch.value());
-  if (!recs_res.ok()) throw std::runtime_error("parse tensors failed");
-  std::map<std::string, llm_infer::TensorRecord> rmap;
-  for (const auto& r : recs_res.value()) rmap[r.name] = r;
-
-  std::vector<rwkv7_miss::HostTensor> ts;
-  std::vector<uint16_t> data;
-  const bool is_bf16 = (m["dtype"].asString() == "bfloat16");
-  for (const auto& v : m["targets"]) {
-    rwkv7_miss::HostTensor t{};
-    t.layer = v["layer"].asInt();
-    t.in = v["in_features"].asInt();
-    t.out = v["shape"][0].asInt();
-    t.rank = v["shape"][1].asInt();
-    const std::string tname = v["target"].asString();
-    auto it = std::find(rwkv7_miss::target_names.begin(), rwkv7_miss::target_names.end(), tname);
-    if (it == rwkv7_miss::target_names.end()) throw std::runtime_error("bad target: " + tname);
-    t.target = static_cast<int>(it - rwkv7_miss::target_names.begin());
-    t.offset = data.size();
-    auto rit = rmap.find(v["name"].asString());
-    if (rit == rmap.end()) throw std::runtime_error("missing tensor: " + v["name"].asString());
-    auto td = llm_infer::load_tensor_select(arch.value(), rit->second, is_bf16, !is_bf16, false);
-    if (!td.ok()) throw std::runtime_error("load tensor failed");
-    const auto& bits = is_bf16 ? td.value().values_bf16 : td.value().values_f16;
-    data.insert(data.end(), bits.begin(), bits.end());
-    ts.push_back(t);
+  if (miss_pth.empty() || base_pth.empty()) {
+    throw std::invalid_argument("fix-miss-fp requires --ctrl-miss/--content-miss and --model");
   }
-  m["base_fingerprint"] = rwkv7_miss::fingerprint_file(base_pth);
+  auto pkg_in = rwkv7_miss::load_package(miss_pth);
+  Json::Value m = pkg_in->manifest;
+  m["base_fingerprint"] = llm_infer::is_quantized_archive(base_pth)
+                              ? rwkv7_miss::source_fingerprint(base_pth)
+                              : rwkv7_miss::fingerprint_file(base_pth);
   const std::string tmp = miss_pth + ".repack";
   std::error_code ec;
   std::filesystem::remove(tmp, ec);
-  rwkv7_miss::save_adapter_pth(tmp, m, ts, data);
-  // Verify load_package passes 100%!
+  rwkv7_miss::save_adapter_pth(tmp, m, pkg_in->tensors, pkg_in->data);
+  // Verify load_package passes 100% (both MiSS and NoRA)!
   auto pkg = rwkv7_miss::load_package(tmp);
   std::filesystem::rename(tmp, miss_pth);
-  std::printf("[fix-miss-fp] Repacked & verified %s (tensors=%zu, fp=%s)\n",
-              miss_pth.c_str(), pkg->tensors.size(), pkg->base.substr(0, 16).c_str());
+  std::printf("[fix-miss-fp] Repacked & verified %s (method=%s, tensors=%zu, fp=%s)\n",
+              miss_pth.c_str(), pkg->manifest["method"].asCString(),
+              pkg->tensors.size(), pkg->base.substr(0, 16).c_str());
   return 0;
 }
 
@@ -427,24 +431,31 @@ int run_shard_eval(const v4::DualStateConfig& cfg, const std::string& shard_path
   std::printf("[shard-eval] Loaded %s: seqs=%zu steps=%zu hop=%ums\n",
               shard_path.c_str(), ds.seq_lengths.size(), ds.steps.size(), ds.header.hop_lfr * 60);
 
-  cudaStream_t stream = nullptr;
-  rwkv_bf16_training::gpu_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "eval stream");
+  struct ScopedEvalStream {
+    cudaStream_t s = nullptr;
+    ~ScopedEvalStream() {
+      if (s) (void)cudaStreamDestroy(s);
+    }
+  } stream_guard;
+  rwkv_bf16_training::gpu_check(cudaStreamCreateWithFlags(&stream_guard.s, cudaStreamNonBlocking), "eval stream");
+  cudaStream_t stream = stream_guard.s;
 
 #ifndef _WIN32
   if (cfg.gpu_embedding) {
     setenv("RWKV_GPU_EMBEDDING", "1", 1);
     setenv("RWKV_HIP_GPU_EMB", "1", 1);
   } else {
-    setenv("RWKV_GPU_EMBEDDING", "0", 0);
-    setenv("RWKV_HIP_GPU_EMB", "0", 0);
+    setenv("RWKV_GPU_EMBEDDING", "0", 1);
+    setenv("RWKV_HIP_GPU_EMB", "0", 1);
   }
 #endif
   rwkv7_server::ModelBackend backend(cfg.model_pth, /*use_wkv32=*/cfg.use_wkv32, /*chunk_load=*/true, cfg.cmix_sparse);
   v4::CtrlHeadConfig hcfg = v4::CtrlBranchModule::peek_pth_config(cfg.ctrl_adapter_pth);
   hcfg.model_dim = backend.hidden_size();
   if (cfg.ctrl_hidden_dim > 0) hcfg.hidden_dim = cfg.ctrl_hidden_dim;
-  hcfg.use_emo_branch = cfg.use_emo_branch;
+  hcfg.use_emo_branch = cfg.use_emo_branch && hcfg.use_emo_branch;
   hcfg.use_prosody_branch = cfg.use_prosody_branch && hcfg.use_prosody_branch;
+  hcfg.num_agent_states = std::max(hcfg.num_agent_states, v4::kNumAgentStates);
   hcfg.training_mode = false;
   v4::CtrlBranchModule ctrl(hcfg, 12345);
   ctrl.load_pth(cfg.ctrl_adapter_pth);
@@ -583,7 +594,6 @@ int run_shard_eval(const v4::DualStateConfig& cfg, const std::string& shard_path
   report_op("bc=3.0x, tc=1.0x", 3.0f, 1.0f);
   report_op("bc=4.0x, tc=1.2x", 4.0f, 1.2f);
   report_op("bc=5.0x, tc=0.8x", 5.0f, 0.8f);
-  (void)cudaStreamDestroy(stream);
   return 0;
 }
 
@@ -826,7 +836,17 @@ int run_benchmark_val(const v4::DualStateConfig& cfg,
   return 0;
 }
 
-std::vector<float> b64_to_pcm_i16(const std::string& b64) {
+std::vector<float> b64_to_pcm_i16(const std::string& b64, int sample_rate = 16000) {
+  if (sample_rate <= 0 || sample_rate > 192000) {
+    throw std::invalid_argument("b64_to_pcm_i16: sample_rate must be in 1..192000");
+  }
+  constexpr size_t kMaxDurationSec = 120;
+  const size_t max_in_samples = kMaxDurationSec * static_cast<size_t>(std::max(16000, sample_rate));
+  const size_t max_in_bytes = max_in_samples * sizeof(int16_t);
+  if ((b64.size() / 4) * 3 > max_in_bytes + 64) {
+    throw std::invalid_argument("pcm_i16_b64 payload exceeds 120s maximum duration");
+  }
+
   static const int8_t kDec[256] = {
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -846,7 +866,7 @@ std::vector<float> b64_to_pcm_i16(const std::string& b64) {
       -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
   };
   std::vector<uint8_t> bytes;
-  bytes.reserve((b64.size() * 3) / 4);
+  bytes.reserve(std::min((b64.size() * 3) / 4, max_in_bytes));
   uint32_t val = 0;
   int valb = -8;
   for (unsigned char c : b64) {
@@ -856,16 +876,29 @@ std::vector<float> b64_to_pcm_i16(const std::string& b64) {
     val = (val << 6) + static_cast<uint32_t>(d);
     valb += 6;
     if (valb >= 0) {
+      if (bytes.size() >= max_in_bytes) {
+        throw std::invalid_argument("pcm_i16_b64 decoded payload exceeds 120s maximum duration");
+      }
       bytes.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
       valb -= 8;
     }
   }
+  if ((bytes.size() & 1u) != 0u) {
+    throw std::invalid_argument("pcm_i16_b64 decoded byte count is odd (invalid int16 PCM)");
+  }
   const size_t n = bytes.size() / 2;
   std::vector<float> pcm(n);
   for (size_t i = 0; i < n; ++i) {
-    int16_t s = 0;
-    std::memcpy(&s, bytes.data() + i * 2, 2);
-    pcm[i] = static_cast<float>(s) / 32768.0f;
+    const uint16_t u = static_cast<uint16_t>(bytes[i * 2]) |
+                       (static_cast<uint16_t>(bytes[i * 2 + 1]) << 8);
+    const int16_t s = static_cast<int16_t>(u);
+    pcm[i] = static_cast<float>(s) * (1.0f / 32768.0f);
+  }
+  if (sample_rate != 16000) {
+    pcm = resample_to_16k(pcm, sample_rate);
+  }
+  if (pcm.size() > kMaxDurationSec * 16000ULL) {
+    throw std::invalid_argument("PCM payload exceeds 120s @ 16kHz limit");
   }
   return pcm;
 }
@@ -942,175 +975,188 @@ int run_serve_stdio(const v4::DualStateConfig& cfg) {
     if (!Json::parseFromStream(rb, iss, &req, &errs) || !req.isObject()) {
       Json::Value resp(Json::objectValue);
       resp["ok"] = false;
-      resp["error"] = "invalid json: " + errs;
+      resp["error"] = v4::sanitize_utf8("invalid json: " + errs);
       emit(resp);
       continue;
     }
     const std::string cmd = req.get("cmd", "").asString();
-    if (cmd == "quit") {
-      Json::Value resp(Json::objectValue);
-      resp["ok"] = true;
-      emit(resp);
-      break;
-    } else if (cmd == "reset") {
-      eng.reset_session();
-      Json::Value resp(Json::objectValue);
-      resp["ok"] = true;
-      emit(resp);
-    } else if (cmd == "set_system_prompt") {
-      const std::string sp = req.get("system_prompt", "").asString();
-      const auto t0 = std::chrono::steady_clock::now();
-      eng.set_system_prompt(sp);
-      Json::Value resp(Json::objectValue);
-      resp["ok"] = true;
-      resp["ms"] = std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - t0)
-                       .count();
-      emit(resp);
-    } else if (cmd == "step") {
-      const int ag = std::clamp(req.get("agent_state", 0).asInt(), 0, v4::kNumAgentStates - 1);
-      const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString());
-      double e = 0.0;
-      for (float x : pcm) e += double(x) * x;
-      const double rms = pcm.empty() ? 0.0 : std::sqrt(e / double(pcm.size()));
-      const auto dec = eng.push_audio_16k(
-          pcm.data(), pcm.size(), static_cast<v4::AgentState>(ag));
-      Json::Value resp(Json::objectValue);
-      resp["ok"] = true;
-      resp["action"] = static_cast<int>(dec.action);
-      resp["ctrl_ms"] = dec.ctrl_ms;
-      resp["rms"] = rms;
-      resp["triggered_turn_complete"] = dec.triggered_turn_complete;
-      resp["triggered_barge_in"] = dec.triggered_barge_in;
-      resp["ignored_backchannel"] = dec.ignored_backchannel;
-      resp["soft_ducking"] = dec.soft_ducking;
-      resp["tts_gain"] = dec.tts_gain;
-      Json::Value ps(Json::arrayValue);
-      for (int c = 0; c < v4::kNumCtrlClasses; ++c) ps.append(dec.probs[c]);
-      resp["probs"] = ps;
-      emit(resp);
-    } else if (cmd == "asr") {
-      const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString());
-      const auto res = eng.transcribe_pcm_16k(pcm.data(), pcm.size());
-      Json::Value resp(Json::objectValue);
-      resp["ok"] = true;
-      resp["text"] = res.text;
-      resp["emotion"] = res.emotion;
-      resp["ms"] = res.ms;
-      emit(resp);
-    } else if (cmd == "begin_turn") {
-      const std::string text = req.get("user_text", "").asString();
-      const int max_tok = req.get("max_tokens", 220).asInt();
-      const float temp = req.get("temperature", 0.45).asFloat();
-      const bool stream_mode = req.get("stream", false).asBool();
-      const auto t_req = std::chrono::steady_clock::now();
-      v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
-      if (stream_mode) {
-        cb = [&](const v4::SpokenSegment& seg) -> bool {
-          Json::Value ev(Json::objectValue);
-          ev["event"] = "segment";
-          ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
-          ev["seg_idx"] = seg.seg_idx;
-          ev["emotion"] = seg.emotion;
-          ev["text"] = seg.text;
-          ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - t_req)
-                                 .count();
-          emit(ev);
-          return true;
-        };
+    try {
+      if (cmd == "quit") {
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = true;
+        emit(resp);
+        break;
+      } else if (cmd == "reset") {
+        eng.reset_session();
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = true;
+        emit(resp);
+      } else if (cmd == "set_system_prompt") {
+        const std::string sp = req.get("system_prompt", "").asString();
+        const auto t0 = std::chrono::steady_clock::now();
+        eng.set_system_prompt(sp);
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = true;
+        resp["ms"] = std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+        emit(resp);
+      } else if (cmd == "step") {
+        const int ag = std::clamp(req.get("agent_state", 0).asInt(), 0, v4::kNumAgentStates - 1);
+        const int sr = req.get("sample_rate", 16000).asInt();
+        const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString(), sr);
+        double e = 0.0;
+        for (float x : pcm) e += double(x) * x;
+        const double rms = pcm.empty() ? 0.0 : std::sqrt(e / double(pcm.size()));
+        const auto dec = eng.push_audio_16k(
+            pcm.data(), pcm.size(), static_cast<v4::AgentState>(ag));
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = true;
+        resp["action"] = static_cast<int>(dec.action);
+        resp["ctrl_ms"] = dec.ctrl_ms;
+        resp["rms"] = rms;
+        resp["triggered_turn_complete"] = dec.triggered_turn_complete;
+        resp["triggered_barge_in"] = dec.triggered_barge_in;
+        resp["ignored_backchannel"] = dec.ignored_backchannel;
+        resp["soft_ducking"] = dec.soft_ducking;
+        resp["tts_gain"] = dec.tts_gain;
+        Json::Value ps(Json::arrayValue);
+        for (int c = 0; c < v4::kNumCtrlClasses; ++c) ps.append(dec.probs[c]);
+        resp["probs"] = ps;
+        emit(resp);
+      } else if (cmd == "asr") {
+        const int sr = req.get("sample_rate", 16000).asInt();
+        const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString(), sr);
+        const auto res = eng.transcribe_pcm_16k(pcm.data(), pcm.size());
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = true;
+        resp["text"] = res.text;
+        resp["emotion"] = res.emotion;
+        resp["ms"] = res.ms;
+        emit(resp);
+      } else if (cmd == "begin_turn") {
+        const std::string text = req.get("user_text", "").asString();
+        const int max_tok = req.get("max_tokens", 220).asInt();
+        const float temp = req.get("temperature", 0.45).asFloat();
+        const bool stream_mode = req.get("stream", false).asBool();
+        const auto t_req = std::chrono::steady_clock::now();
+        v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
+        if (stream_mode) {
+          cb = [&](const v4::SpokenSegment& seg) -> bool {
+            Json::Value ev(Json::objectValue);
+            ev["event"] = "segment";
+            ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
+            ev["seg_idx"] = seg.seg_idx;
+            ev["emotion"] = seg.emotion;
+            ev["text"] = seg.text;
+            ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_req)
+                                   .count();
+            emit(ev);
+            return true;
+          };
+        }
+        const auto out = eng.run_content_turn(text, max_tok, temp, std::move(cb));
+        Json::Value resp = turn_output_to_json(out);
+        if (stream_mode) resp["event"] = "turn_done";
+        resp["ok"] = true;
+        emit(resp);
+      } else if (cmd == "begin_turn_audio") {
+        // Stage B True Zero-ASR: raw PCM -> SenseVoice continuous features -> ContentAudioProjector -> RWKV-7 S_content!
+        const int sr = req.get("sample_rate", 16000).asInt();
+        const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString(), sr);
+        const int max_tok = req.get("max_tokens", 220).asInt();
+        const float temp = req.get("temperature", 0.45).asFloat();
+        const bool stream_mode = req.get("stream", false).asBool();
+        const auto t_req = std::chrono::steady_clock::now();
+        v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
+        if (stream_mode) {
+          cb = [&](const v4::SpokenSegment& seg) -> bool {
+            Json::Value ev(Json::objectValue);
+            ev["event"] = "segment";
+            ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
+            ev["seg_idx"] = seg.seg_idx;
+            ev["emotion"] = seg.emotion;
+            ev["text"] = seg.text;
+            ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_req)
+                                   .count();
+            emit(ev);
+            return true;
+          };
+        }
+        const auto out = eng.run_content_turn_audio(pcm.data(), pcm.size(), max_tok, temp, std::move(cb));
+        Json::Value resp = turn_output_to_json(out);
+        if (stream_mode) resp["event"] = "turn_done";
+        resp["ok"] = true;
+        emit(resp);
+      } else if (cmd == "tool_result") {
+        const std::string tname = req.get("tool_name", "web_search").asString();
+        const bool tok = req.get("ok", true).asBool();
+        const std::string tres = req.get("result", "").asString();
+        const int max_tok = req.get("max_tokens", 220).asInt();
+        const float temp = req.get("temperature", 0.45).asFloat();
+        const bool stream_mode = req.get("stream", false).asBool();
+        const auto t_req = std::chrono::steady_clock::now();
+        v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
+        if (stream_mode) {
+          cb = [&](const v4::SpokenSegment& seg) -> bool {
+            Json::Value ev(Json::objectValue);
+            ev["event"] = "segment";
+            ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
+            ev["seg_idx"] = seg.seg_idx;
+            ev["emotion"] = seg.emotion;
+            ev["text"] = seg.text;
+            ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t_req)
+                                   .count();
+            emit(ev);
+            return true;
+          };
+        }
+        const auto out = eng.continue_after_tool(tname, tok, tres, max_tok, temp, std::move(cb));
+        Json::Value resp = turn_output_to_json(out);
+        if (stream_mode) resp["event"] = "turn_done";
+        resp["ok"] = true;
+        emit(resp);
+      } else if (cmd == "confirm_played") {
+        const uint64_t tid = req.get("turn_id", 0).asUInt64();
+        const int sidx = req.get("seg_idx", 0).asInt();
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = true;
+        resp["advanced"] = eng.confirm_played(tid, sidx);
+        emit(resp);
+      } else if (cmd == "finalize") {
+        const bool aborted = req.get("aborted", false).asBool();
+        const bool verify_parity = req.get("verify_parity", false).asBool();
+        eng.finalize_or_abort_turn(aborted);
+        const float pdiff = verify_parity ? eng.verify_confirmed_state_parity() : 0.0f;
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = true;
+        resp["confirmed_turns"] = static_cast<int>(eng.confirmed_history().size());
+        resp["parity_diff"] = pdiff;
+        Json::Value hist(Json::arrayValue);
+        for (const auto& h : eng.confirmed_history()) {
+          Json::Value hj(Json::objectValue);
+          hj["turn_id"] = static_cast<Json::UInt64>(h.turn_id);
+          hj["user"] = v4::sanitize_utf8(h.user_text);
+          hj["assistant"] = v4::sanitize_utf8(h.confirmed_assistant_text);
+          hist.append(hj);
+        }
+        resp["history"] = hist;
+        emit(resp);
+      } else {
+        Json::Value resp(Json::objectValue);
+        resp["ok"] = false;
+        resp["cmd"] = v4::sanitize_utf8(cmd);
+        resp["error"] = v4::sanitize_utf8("unknown cmd: " + cmd);
+        emit(resp);
       }
-      const auto out = eng.run_content_turn(text, max_tok, temp, std::move(cb));
-      Json::Value resp = turn_output_to_json(out);
-      if (stream_mode) resp["event"] = "turn_done";
-      resp["ok"] = true;
-      emit(resp);
-    } else if (cmd == "begin_turn_audio") {
-      // Stage B True Zero-ASR: raw 16kHz PCM -> SenseVoice continuous features -> ContentAudioProjector -> RWKV-7 S_content!
-      const auto pcm = b64_to_pcm_i16(req.get("pcm_i16_b64", "").asString());
-      const int max_tok = req.get("max_tokens", 220).asInt();
-      const float temp = req.get("temperature", 0.45).asFloat();
-      const bool stream_mode = req.get("stream", false).asBool();
-      const auto t_req = std::chrono::steady_clock::now();
-      v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
-      if (stream_mode) {
-        cb = [&](const v4::SpokenSegment& seg) -> bool {
-          Json::Value ev(Json::objectValue);
-          ev["event"] = "segment";
-          ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
-          ev["seg_idx"] = seg.seg_idx;
-          ev["emotion"] = seg.emotion;
-          ev["text"] = seg.text;
-          ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - t_req)
-                                 .count();
-          emit(ev);
-          return true;
-        };
-      }
-      const auto out = eng.run_content_turn_audio(pcm.data(), pcm.size(), max_tok, temp, std::move(cb));
-      Json::Value resp = turn_output_to_json(out);
-      if (stream_mode) resp["event"] = "turn_done";
-      resp["ok"] = true;
-      emit(resp);
-    } else if (cmd == "tool_result") {
-      const std::string tname = req.get("tool_name", "web_search").asString();
-      const bool tok = req.get("ok", true).asBool();
-      const std::string tres = req.get("result", "").asString();
-      const int max_tok = req.get("max_tokens", 220).asInt();
-      const float temp = req.get("temperature", 0.45).asFloat();
-      const bool stream_mode = req.get("stream", false).asBool();
-      const auto t_req = std::chrono::steady_clock::now();
-      v4::DualStateDuplexEngine::SegmentCallback cb = nullptr;
-      if (stream_mode) {
-        cb = [&](const v4::SpokenSegment& seg) -> bool {
-          Json::Value ev(Json::objectValue);
-          ev["event"] = "segment";
-          ev["turn_id"] = static_cast<Json::UInt64>(seg.turn_id);
-          ev["seg_idx"] = seg.seg_idx;
-          ev["emotion"] = seg.emotion;
-          ev["text"] = seg.text;
-          ev["elapsed_ms"] = std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - t_req)
-                                 .count();
-          emit(ev);
-          return true;
-        };
-      }
-      const auto out = eng.continue_after_tool(tname, tok, tres, max_tok, temp, std::move(cb));
-      Json::Value resp = turn_output_to_json(out);
-      if (stream_mode) resp["event"] = "turn_done";
-      resp["ok"] = true;
-      emit(resp);
-    } else if (cmd == "confirm_played") {
-      const uint64_t tid = req.get("turn_id", 0).asUInt64();
-      const int sidx = req.get("seg_idx", 0).asInt();
-      Json::Value resp(Json::objectValue);
-      resp["ok"] = true;
-      resp["advanced"] = eng.confirm_played(tid, sidx);
-      emit(resp);
-    } else if (cmd == "finalize") {
-      const bool aborted = req.get("aborted", false).asBool();
-      eng.finalize_or_abort_turn(aborted);
-      const float pdiff = eng.verify_confirmed_state_parity();
-      Json::Value resp(Json::objectValue);
-      resp["ok"] = true;
-      resp["confirmed_turns"] = static_cast<int>(eng.confirmed_history().size());
-      resp["parity_diff"] = pdiff;
-      Json::Value hist(Json::arrayValue);
-      for (const auto& h : eng.confirmed_history()) {
-        Json::Value hj(Json::objectValue);
-        hj["turn_id"] = static_cast<Json::UInt64>(h.turn_id);
-        hj["user"] = h.user_text;
-        hj["assistant"] = h.confirmed_assistant_text;
-        hist.append(hj);
-      }
-      resp["history"] = hist;
-      emit(resp);
-    } else {
+    } catch (const std::exception& ex) {
       Json::Value resp(Json::objectValue);
       resp["ok"] = false;
-      resp["error"] = "unknown cmd: " + cmd;
+      resp["cmd"] = v4::sanitize_utf8(cmd);
+      resp["error"] = v4::sanitize_utf8(ex.what());
       emit(resp);
     }
   }
@@ -1503,6 +1549,15 @@ int main(int argc, char** argv) {
     else if (a == "--start") start_sec = std::stod(need("--start"));
     else if (a == "--end") end_sec = std::stod(need("--end"));
     else if (a == "--ch") channel = std::stoi(need("--ch"));
+    else if (a == "--help" || a == "-h") {
+      std::printf("Usage: duplex_v4_cli --mode <serve-stdio|golden|golden-audio|ood-parity|ood-audio|"
+                  "cer-eval|eval-shard|benchmark-val|wav-eval|ctc-check|fix-miss-fp|teacher-gen> "
+                  "--model <model.pth|.rwkvq> --vocab <vocab.txt> [options]\n");
+      return 0;
+    } else {
+      std::fprintf(stderr, "[duplex_v4_cli] Unknown flag: %s (try --help)\n", a.c_str());
+      return 2;
+    }
   }
 
   try {
@@ -1516,7 +1571,8 @@ int main(int argc, char** argv) {
     } else if (mode == "eval-shard") {
       return run_shard_eval(cfg, shard_path);
     } else if (mode == "fix-miss-fp") {
-      return run_fix_miss_fp(cfg.ctrl_miss_pth, cfg.model_pth);
+      const std::string target_pth = !cfg.ctrl_miss_pth.empty() ? cfg.ctrl_miss_pth : cfg.content_miss_pth;
+      return run_fix_miss_fp(target_pth, cfg.model_pth);
     } else if (mode == "benchmark-val") {
       return run_benchmark_val(cfg, data_dir, max_files);
     } else if (mode == "wav-eval") {

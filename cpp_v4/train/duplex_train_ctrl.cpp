@@ -951,8 +951,14 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  cudaStream_t stream = nullptr;
-  gpu_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
+  struct ScopedTrainStream {
+    cudaStream_t s = nullptr;
+    ~ScopedTrainStream() {
+      if (s) (void)cudaStreamDestroy(s);
+    }
+  } stream_guard;
+  gpu_check(cudaStreamCreateWithFlags(&stream_guard.s, cudaStreamNonBlocking), "create stream");
+  cudaStream_t stream = stream_guard.s;
 
   std::printf("[train_ctrl] Loading unfolded LN0 & raw emb RMS from %s...\n", model_pth.c_str());
   auto ln0 = v4::load_unfolded_ln0_from_pth(model_pth);
@@ -1117,12 +1123,16 @@ int main(int argc, char** argv) {
   }
   const size_t est_windows_per_ep =
       std::max<size_t>(1, train_ds.steps.size() / static_cast<size_t>(batch_size * seq_len));
+  const size_t est_steps_per_ep =
+      (est_windows_per_ep + static_cast<size_t>(std::max(1, grad_accum)) - 1) /
+      static_cast<size_t>(std::max(1, grad_accum));
   const uint64_t total_opt_steps =
-      std::max<uint64_t>(1, (est_windows_per_ep * static_cast<size_t>(epochs)) / static_cast<size_t>(grad_accum));
+      std::max<uint64_t>(1, est_steps_per_ep * static_cast<size_t>(epochs));
   const uint64_t warmup_steps = std::max<uint64_t>(10, total_opt_steps / 20);
 
   std::mt19937 rng(static_cast<uint32_t>(seed));
   uint64_t opt_step = 0;
+  uint64_t bad_steps = 0;
   double best_score = -1e9;
   bool any_gate_passed = false;
 
@@ -1151,6 +1161,64 @@ int main(int argc, char** argv) {
     uint64_t ep_steps = 0;
     auto t_ep0 = std::chrono::steady_clock::now();
 
+    auto do_ctrl_opt_step = [&](int valid_accum) {
+      if (valid_accum <= 0) return;
+      if (valid_accum < grad_accum) {
+        const float tail_scale = static_cast<float>(grad_accum) / static_cast<float>(valid_accum);
+        ctrl.scale_grad(stream, tail_scale);
+        if (miss_trainer) {
+          v4::scale_f32_buffer_gpu(stream, miss_trainer->gradient_data(),
+                                   miss_trainer->gradient_size(), tail_scale);
+        }
+      }
+      const uint64_t next_step = opt_step + 1;
+      float lr_scale = 1.0f;
+      if (next_step <= warmup_steps) {
+        lr_scale = static_cast<float>(next_step) / static_cast<float>(warmup_steps);
+      } else {
+        const double prog = std::min(1.0, static_cast<double>(next_step - warmup_steps) /
+                                              static_cast<double>(std::max<uint64_t>(1, total_opt_steps - warmup_steps)));
+        lr_scale = static_cast<float>(0.05 + 0.95 * 0.5 * (1.0 + std::cos(3.141592653589793 * prog)));
+      }
+
+      // Check both `ctrl` and `miss_trainer` finiteness BEFORE mutating `ctrl` weights so they never desync!
+      const auto [pre_gnorm, ctrl_ok] = ctrl.compute_grad_norm(stream);
+      if (!ctrl_ok) {
+        ctrl.zero_grad(stream);
+        if (miss_trainer) miss_trainer->zero_gradient();
+        ++bad_steps;
+        return;
+      }
+      if (miss_trainer) {
+        try {
+          miss_trainer->update(miss_lr * lr_scale, next_step, max_grad_norm);
+        } catch (const std::runtime_error& ex) {
+          std::fprintf(stderr, "[train_ctrl] WARN: skipping non-finite adapter gradient step (%s)\n", ex.what());
+          miss_trainer->zero_gradient();
+          ctrl.zero_grad(stream);
+          ++bad_steps;
+          return;
+        }
+      }
+      const auto [gnorm, ok] =
+          ctrl.clip_and_adamw_step(stream, next_step, lr * lr_scale, weight_decay, max_grad_norm);
+      (void)pre_gnorm;
+      if (!ok) {
+        ++bad_steps;
+        return;
+      }
+      opt_step = next_step;
+      if (opt_step % 25 == 0) {
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ep0).count();
+        std::printf("[Ep %02d | step %4llu] tr_loss=%.4f  gnorm=%.3f  lr=%.2e  bad=%llu  %.0f steps/s\n",
+                    ep, static_cast<unsigned long long>(opt_step),
+                    ep_loss_sum / std::max(1.0, ep_w_sum), gnorm, lr * lr_scale,
+                    static_cast<unsigned long long>(bad_steps),
+                    static_cast<double>(ep_steps) / std::max(1e-3, sec));
+        std::fflush(stdout);
+      }
+    };
+
     while (true) {
       double wsum = 0.0;
       bool active = false;
@@ -1169,33 +1237,13 @@ int main(int argc, char** argv) {
       ++accum;
 
       if (accum >= grad_accum) {
-        ++opt_step;
-        float lr_scale = 1.0f;
-        if (opt_step <= warmup_steps) {
-          lr_scale = static_cast<float>(opt_step) / static_cast<float>(warmup_steps);
-        } else {
-          const double prog = std::min(1.0, static_cast<double>(opt_step - warmup_steps) /
-                                                static_cast<double>(std::max<uint64_t>(1, total_opt_steps - warmup_steps)));
-          lr_scale = static_cast<float>(0.05 + 0.95 * 0.5 * (1.0 + std::cos(3.141592653589793 * prog)));
-        }
-        auto [gnorm, ok] = ctrl.clip_and_adamw_step(stream, opt_step, lr * lr_scale, weight_decay, max_grad_norm);
-        if (miss_trainer) {
-          if (ok) {
-            miss_trainer->update(miss_lr * lr_scale, opt_step, max_grad_norm);
-          } else {
-            miss_trainer->zero_gradient();
-          }
-        }
+        do_ctrl_opt_step(accum);
         accum = 0;
-        if (opt_step % 25 == 0) {
-          const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ep0).count();
-          std::printf("[Ep %02d | step %4llu] tr_loss=%.4f  gnorm=%.3f  lr=%.2e  %.0f steps/s\n",
-                      ep, static_cast<unsigned long long>(opt_step),
-                      ep_loss_sum / std::max(1.0, ep_w_sum), gnorm, lr * lr_scale,
-                      static_cast<double>(ep_steps) / std::max(1e-3, sec));
-          std::fflush(stdout);
-        }
       }
+    }
+    if (accum > 0) {
+      do_ctrl_opt_step(accum);
+      accum = 0;
     }
 
     const double ep_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ep0).count();
@@ -1267,7 +1315,7 @@ int main(int argc, char** argv) {
   if (miss_trainer && is_nora) {
     miss_trainer->print_adapter_health("final");
   }
-  gpu_check(cudaStreamDestroy(stream), "destroy stream");
+  gpu_check(cudaStreamSynchronize(stream), "final sync");
   std::printf("[train_ctrl] Finished! any_gate_passed=%s best_score=%.4f\n",
               any_gate_passed ? "true" : "false", best_score);
   return any_gate_passed ? 0 : 3;

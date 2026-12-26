@@ -6,10 +6,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -74,22 +76,36 @@ struct StTensorMeta {
 
 struct SafeTensorsReader {
   std::string path;
+  uint64_t file_size = 0;
   uint64_t base_offset = 0;
   std::map<std::string, StTensorMeta> entries;
 
   explicit SafeTensorsReader(const std::string& p) : path(p) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
       throw std::runtime_error("SenseVoiceHipEncoder: cannot open " + path);
     }
+    const auto end_pos = f.tellg();
+    if (end_pos < 8) {
+      throw std::runtime_error("SenseVoiceHipEncoder: safetensors file too small: " + path);
+    }
+    file_size = static_cast<uint64_t>(end_pos);
+    f.seekg(0, std::ios::beg);
+    if (!f) {
+      throw std::runtime_error("SenseVoiceHipEncoder: seekg failed on " + path);
+    }
     uint64_t hdr_len = 0;
     f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || hdr_len == 0 || hdr_len > (64ULL << 20)) {
+    if (!f || f.gcount() != 8 || hdr_len == 0 || hdr_len > (64ULL << 20) ||
+        hdr_len > file_size - 8ULL) {
       throw std::runtime_error("SenseVoiceHipEncoder: invalid safetensors header: " + path);
     }
-    std::string hdr(hdr_len, '\0');
+    std::string hdr(static_cast<size_t>(hdr_len), '\0');
     f.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
-    base_offset = 8 + hdr_len;
+    if (!f || static_cast<uint64_t>(f.gcount()) != hdr_len) {
+      throw std::runtime_error("SenseVoiceHipEncoder: truncated safetensors header: " + path);
+    }
+    base_offset = 8ULL + hdr_len;
     parse_header(hdr);
   }
 
@@ -117,9 +133,17 @@ struct SafeTensorsReader {
     };
     auto read_u64 = [&]() -> uint64_t {
       skip_ws();
+      const size_t start = i;
       uint64_t v = 0;
       while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-        v = v * 10 + static_cast<uint64_t>(s[i++] - '0');
+        const uint64_t d = static_cast<uint64_t>(s[i++] - '0');
+        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) {
+          throw std::runtime_error("safetensors JSON: integer overflow in " + path);
+        }
+        v = v * 10ULL + d;
+      }
+      if (i == start) {
+        throw std::runtime_error("safetensors JSON: expected integer in " + path);
       }
       return v;
     };
@@ -145,14 +169,18 @@ struct SafeTensorsReader {
         ++i;
         skip_ws();
         while (i < s.size() && s[i] != ']') {
+          const size_t before = i;
           skip_val();
           skip_ws();
           if (i < s.size() && s[i] == ',') ++i;
           skip_ws();
+          if (i == before) throw std::runtime_error("safetensors JSON: malformed array");
         }
         if (i < s.size()) ++i;
       } else {
+        const size_t before = i;
         while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;
+        if (i == before) throw std::runtime_error("safetensors JSON: unexpected token");
       }
     };
 
@@ -180,23 +208,42 @@ struct SafeTensorsReader {
           if (fk == "dtype") {
             m.dtype = read_str();
           } else if (fk == "shape") {
-            ++i;  // '['
+            if (i >= s.size() || s[i] != '[') {
+              throw std::runtime_error("safetensors JSON: expected '[' for shape");
+            }
+            ++i;
             skip_ws();
             while (i < s.size() && s[i] != ']') {
-              m.shape.push_back(static_cast<int64_t>(read_u64()));
+              const uint64_t dim_u = read_u64();
+              if (dim_u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("safetensors JSON: shape dimension overflow");
+              }
+              m.shape.push_back(static_cast<int64_t>(dim_u));
               skip_ws();
               if (i < s.size() && s[i] == ',') ++i;
               skip_ws();
             }
-            if (i < s.size()) ++i;
+            if (i >= s.size() || s[i] != ']') {
+              throw std::runtime_error("safetensors JSON: unterminated shape array");
+            }
+            ++i;
           } else if (fk == "data_offsets") {
-            ++i;  // '['
+            if (i >= s.size() || s[i] != '[') {
+              throw std::runtime_error("safetensors JSON: expected '[' for data_offsets");
+            }
+            ++i;
             m.begin = read_u64();
             skip_ws();
-            if (i < s.size() && s[i] == ',') ++i;
+            if (i >= s.size() || s[i] != ',') {
+              throw std::runtime_error("safetensors JSON: expected ',' in data_offsets");
+            }
+            ++i;
             m.end = read_u64();
             skip_ws();
-            if (i < s.size() && s[i] == ']') ++i;
+            if (i >= s.size() || s[i] != ']') {
+              throw std::runtime_error("safetensors JSON: expected ']' in data_offsets");
+            }
+            ++i;
           } else {
             skip_val();
           }
@@ -217,42 +264,133 @@ struct SafeTensorsReader {
     return entries.find(name) != entries.end();
   }
 
+  size_t validate_and_calc_numel(const std::string& name,
+                                 const StTensorMeta& m,
+                                 size_t elem_bytes) const {
+    if (m.end < m.begin) {
+      throw std::runtime_error("SenseVoice safetensors invalid data_offsets (end < begin) for " + name);
+    }
+    if (base_offset > file_size || m.end > file_size - base_offset) {
+      throw std::runtime_error("SenseVoice safetensors data_offsets exceed file_size for " + name);
+    }
+    const uint64_t nbytes64 = m.end - m.begin;
+    if (elem_bytes == 0 || (nbytes64 % static_cast<uint64_t>(elem_bytes)) != 0ULL) {
+      throw std::runtime_error("SenseVoice safetensors unaligned byte length for " + name);
+    }
+    if (nbytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        nbytes64 > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+      throw std::runtime_error("SenseVoice safetensors tensor too large for " + name);
+    }
+    uint64_t numel = 1;
+    for (int64_t dim : m.shape) {
+      if (dim < 0) {
+        throw std::runtime_error("SenseVoice safetensors negative shape dim for " + name);
+      }
+      const uint64_t udim = static_cast<uint64_t>(dim);
+      if (udim == 0ULL) {
+        numel = 0ULL;
+        break;
+      }
+      if (numel > std::numeric_limits<uint64_t>::max() / udim) {
+        throw std::runtime_error("SenseVoice safetensors shape product overflow for " + name);
+      }
+      numel *= udim;
+    }
+    if (numel != nbytes64 / static_cast<uint64_t>(elem_bytes)) {
+      throw std::runtime_error("SenseVoice safetensors shape/byte count mismatch for " + name);
+    }
+    return static_cast<size_t>(numel);
+  }
+
   std::vector<float> load_f32(const std::string& name) const {
     auto it = entries.find(name);
     if (it == entries.end()) {
       throw std::runtime_error("SenseVoice safetensors missing tensor: " + name);
     }
     const auto& m = it->second;
-    const size_t nbytes = static_cast<size_t>(m.end - m.begin);
-    std::ifstream f(path, std::ios::binary);
-    f.seekg(static_cast<std::streamoff>(base_offset + m.begin));
+    size_t elem_bytes = 0;
     if (m.dtype == "F32") {
-      std::vector<float> out(nbytes / 4);
-      f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nbytes));
+      elem_bytes = 4;
+    } else if (m.dtype == "F16" || m.dtype == "BF16") {
+      elem_bytes = 2;
+    } else {
+      throw std::runtime_error("Unsupported safetensors dtype " + m.dtype + " for " + name);
+    }
+    const size_t numel = validate_and_calc_numel(name, m, elem_bytes);
+    const size_t nbytes = numel * elem_bytes;
+
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+      throw std::runtime_error("SenseVoice safetensors cannot open " + path + " for " + name);
+    }
+    f.seekg(static_cast<std::streamoff>(base_offset + m.begin), std::ios::beg);
+    if (!f) {
+      throw std::runtime_error("SenseVoice safetensors seekg failed for " + name);
+    }
+    if (m.dtype == "F32") {
+      std::vector<float> out(numel);
+      if (nbytes > 0) {
+        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nbytes));
+        if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
+          throw std::runtime_error("SenseVoice safetensors short read for " + name);
+        }
+      }
       return out;
     }
     if (m.dtype == "F16") {
-      std::vector<uint16_t> raw(nbytes / 2);
-      f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
+      std::vector<uint16_t> raw(numel);
+      if (nbytes > 0) {
+        f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
+        if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
+          throw std::runtime_error("SenseVoice safetensors short read for " + name);
+        }
+      }
       std::vector<float> out(raw.size());
       for (size_t k = 0; k < raw.size(); ++k) out[k] = f16_to_f32_host(raw[k]);
       return out;
     }
-    if (m.dtype == "BF16") {
-      std::vector<uint16_t> raw(nbytes / 2);
+    std::vector<uint16_t> raw(numel);
+    if (nbytes > 0) {
       f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
-      std::vector<float> out(raw.size());
-      for (size_t k = 0; k < raw.size(); ++k) {
-        bf16 b{};
-        std::memcpy(&b, &raw[k], sizeof(b));
-        out[k] = to_float(b);
+      if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
+        throw std::runtime_error("SenseVoice safetensors short read for " + name);
       }
-      return out;
     }
-    throw std::runtime_error("Unsupported safetensors dtype " + m.dtype + " for " + name);
+    std::vector<float> out(raw.size());
+    for (size_t k = 0; k < raw.size(); ++k) {
+      bf16 b{};
+      std::memcpy(&b, &raw[k], sizeof(b));
+      out[k] = to_float(b);
+    }
+    return out;
   }
 
   std::vector<bf16> load_bf16(const std::string& name) const {
+    auto it = entries.find(name);
+    if (it == entries.end()) {
+      throw std::runtime_error("SenseVoice safetensors missing tensor: " + name);
+    }
+    const auto& m = it->second;
+    if (m.dtype == "BF16") {
+      const size_t numel = validate_and_calc_numel(name, m, 2);
+      const size_t nbytes = numel * 2;
+      std::ifstream f(path, std::ios::binary);
+      if (!f) {
+        throw std::runtime_error("SenseVoice safetensors cannot open " + path + " for " + name);
+      }
+      f.seekg(static_cast<std::streamoff>(base_offset + m.begin), std::ios::beg);
+      if (!f) {
+        throw std::runtime_error("SenseVoice safetensors seekg failed for " + name);
+      }
+      std::vector<bf16> out(numel);
+      if (nbytes > 0) {
+        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nbytes));
+        if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
+          throw std::runtime_error("SenseVoice safetensors short read for " + name);
+        }
+      }
+      return out;
+    }
     auto f = load_f32(name);
     std::vector<bf16> out(f.size());
     for (size_t k = 0; k < f.size(); ++k) out[k] = to_bf16(f[k]);
@@ -323,11 +461,12 @@ struct Radix2FFT512 {
 // GPU Kernels (Unified HIP & CUDA via rwkv_bf16_training runtime)
 // ---------------------------------------------------------------------------
 
+// Note: `x` and `y` may alias in-place (`d_x.p -> d_x.p`), so `__restrict__` MUST NOT be put on `x`/`y`.
 __global__ void sv_ln_bf16_kernel(
-    const bf16* __restrict__ x,
+    const bf16* x,
     const float* __restrict__ w,
     const float* __restrict__ b,
-    bf16* __restrict__ y,
+    bf16* y,
     int C) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
@@ -645,39 +784,75 @@ struct SenseVoiceHipEncoder::Impl {
   DeviceBuffer<float> ctc_b;
 
   // Dynamic GPU workspaces sized on demand
+  size_t workspace_cap_rows = 0;
   DeviceBuffer<bf16> d_in560, d_x, d_norm, d_qkv, d_q, d_k, d_v, d_vmask, d_fsmn, d_ctx, d_proj, d_ffn;
   DeviceBuffer<uint8_t> d_valid;
   DeviceBuffer<bf16> d_ctc_logits;
   DeviceBuffer<int32_t> d_ctc_ids;
 
-  // Cached GPU Graph for B=1 fixed-shape streaming windows (eliminates 842 kernel launches/step!)
-#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_GPU_BACKEND_HIP)
-  hipGraphExec_t single_graph_exec = nullptr;
+  // Dual-bucket cached GPU Graphs for B=1 fixed-shape streaming windows (L_pad == 28 and L_pad == 62)
+#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_USE_HIP)
+  using SvGraphExec_t = hipGraphExec_t;
 #else
-  cudaGraphExec_t single_graph_exec = nullptr;
+  using SvGraphExec_t = cudaGraphExec_t;
 #endif
-  int single_graph_L = 0;
-  const void* single_graph_x_ptr = nullptr;
-  const void* single_graph_in_ptr = nullptr;
-  const void* single_graph_valid_ptr = nullptr;
+
+  struct SingleGraphSlot {
+    SvGraphExec_t exec = nullptr;
+    int L = 0;
+    cudaStream_t stream = nullptr;
+    std::array<const void*, 13> bound_ptrs{};
+
+    void destroy() noexcept {
+      if (exec) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_USE_HIP)
+        (void)hipGraphExecDestroy(exec);
+#else
+        (void)cudaGraphExecDestroy(exec);
+#endif
+        exec = nullptr;
+      }
+      L = 0;
+      stream = nullptr;
+      bound_ptrs.fill(nullptr);
+    }
+  };
+
+  std::array<SingleGraphSlot, 2> single_graphs;  // [0]: L_pad == 28, [1]: L_pad == 62
   bool single_graph_failed = false;
 
-  void destroy_single_graph() {
-    if (single_graph_exec) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_GPU_BACKEND_HIP)
-      (void)hipGraphExecDestroy(single_graph_exec);
-#else
-      (void)cudaGraphExecDestroy(single_graph_exec);
-#endif
-      single_graph_exec = nullptr;
-    }
-    single_graph_L = 0;
-    single_graph_x_ptr = nullptr;
-    single_graph_in_ptr = nullptr;
-    single_graph_valid_ptr = nullptr;
+  std::array<const void*, 13> current_workspace_ptrs() const noexcept {
+    return {
+        static_cast<const void*>(d_in560.p),
+        static_cast<const void*>(d_x.p),
+        static_cast<const void*>(d_norm.p),
+        static_cast<const void*>(d_qkv.p),
+        static_cast<const void*>(d_q.p),
+        static_cast<const void*>(d_k.p),
+        static_cast<const void*>(d_v.p),
+        static_cast<const void*>(d_vmask.p),
+        static_cast<const void*>(d_fsmn.p),
+        static_cast<const void*>(d_ctx.p),
+        static_cast<const void*>(d_proj.p),
+        static_cast<const void*>(d_ffn.p),
+        static_cast<const void*>(d_valid.p),
+    };
   }
 
-  ~Impl() { destroy_single_graph(); }
+  bool has_any_graph() const noexcept {
+    return single_graphs[0].exec != nullptr || single_graphs[1].exec != nullptr;
+  }
+
+  void destroy_all_graphs(bool sync_first = false) noexcept {
+    if (sync_first && has_any_graph()) {
+      (void)cudaDeviceSynchronize();
+    }
+    for (auto& slot : single_graphs) {
+      slot.destroy();
+    }
+  }
+
+  ~Impl() { destroy_all_graphs(/*sync_first=*/true); }
 
   explicit Impl(const std::string& st_path_in, int max_b, bool load_ctc, bool load_tp_encoders)
       : max_batch(std::max(1, max_b)) {
@@ -693,14 +868,36 @@ struct SenseVoiceHipEncoder::Impl {
     }
     const int num_enc = (meta.size() >= 4) ? static_cast<int>(std::lround(meta[3])) : 49;
     const int num_tp = (meta.size() >= 5) ? static_cast<int>(std::lround(meta[4])) : 20;
+    if (num_enc < 0 || num_enc > 256 || num_tp < 0 || num_tp > 256) {
+      throw std::runtime_error("SenseVoiceHipEncoder: invalid layer counts in frontend.meta");
+    }
 
     query_prefix = st.load_f32("frontend.query_prefix");
+    if (query_prefix.size() != static_cast<size_t>(kSvPrefixTokens) * kSvLfrDim) {
+      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.query_prefix size");
+    }
     sinusoidal_pe = st.load_f32("frontend.sinusoidal_pe");
+    if (sinusoidal_pe.empty() || (sinusoidal_pe.size() % static_cast<size_t>(kSvLfrDim)) != 0) {
+      throw std::runtime_error("SenseVoiceHipEncoder: invalid frontend.sinusoidal_pe size");
+    }
     max_pe_len = static_cast<int>(sinusoidal_pe.size() / kSvLfrDim);
+    if (max_pe_len < 1) {
+      throw std::runtime_error("SenseVoiceHipEncoder: max_pe_len must be >= 1");
+    }
     mel_banks = st.load_f32("frontend.mel_banks");
+    if (mel_banks.size() != 80ULL * 257ULL) {
+      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.mel_banks size");
+    }
     povey_window = st.load_f32("frontend.window");
+    if (povey_window.size() != 400ULL) {
+      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.window size");
+    }
     cmvn_neg_mean = st.load_f32("frontend.cmvn_neg_mean");
     cmvn_inv_std = st.load_f32("frontend.cmvn_inv_std");
+    if (cmvn_neg_mean.size() != static_cast<size_t>(kSvLfrDim) ||
+        cmvn_inv_std.size() != static_cast<size_t>(kSvLfrDim)) {
+      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.cmvn_* size");
+    }
 
     enc0.load(st, "encoder.encoders0.0.", kSvLfrDim);
     encoders.resize(num_enc);
@@ -709,6 +906,10 @@ struct SenseVoiceHipEncoder::Impl {
     }
     upload_vec(after_norm_w, st.load_f32("encoder.after_norm.weight"), "sv after_norm_w");
     upload_vec(after_norm_b, st.load_f32("encoder.after_norm.bias"), "sv after_norm_b");
+    if (after_norm_w.n != static_cast<size_t>(kSvHiddenDim) ||
+        after_norm_b.n != static_cast<size_t>(kSvHiddenDim)) {
+      throw std::runtime_error("SenseVoiceHipEncoder: invalid encoder.after_norm size");
+    }
 
     if (load_tp_encoders && num_tp > 0) {
       tp_encoders.resize(num_tp);
@@ -717,12 +918,19 @@ struct SenseVoiceHipEncoder::Impl {
       }
       upload_vec(tp_norm_w, st.load_f32("encoder.tp_norm.weight"), "sv tp_norm_w");
       upload_vec(tp_norm_b, st.load_f32("encoder.tp_norm.bias"), "sv tp_norm_b");
+      if (tp_norm_w.n != static_cast<size_t>(kSvHiddenDim) ||
+          tp_norm_b.n != static_cast<size_t>(kSvHiddenDim)) {
+        throw std::runtime_error("SenseVoiceHipEncoder: invalid encoder.tp_norm size");
+      }
     }
 
     if (load_ctc && st.has("ctc.weight") && st.has("ctc.bias")) {
       auto cb = st.load_f32("ctc.bias");
       auto cw = st.load_bf16("ctc.weight");
       ctc_vocab = static_cast<int>(cb.size());
+      if (ctc_vocab <= 0 || cw.size() != static_cast<size_t>(ctc_vocab) * kSvHiddenDim) {
+        throw std::runtime_error("SenseVoiceHipEncoder: mismatched ctc.weight / ctc.bias shape");
+      }
       ctc_vocab_padded = (ctc_vocab + 7) & ~7;
       if (ctc_vocab_padded != ctc_vocab) {
         cw.resize(static_cast<size_t>(ctc_vocab_padded) * kSvHiddenDim, to_bf16(0.0f));
@@ -731,23 +939,50 @@ struct SenseVoiceHipEncoder::Impl {
       upload_vec(ctc_b, cb, "sv ctc_b");
       has_ctc = true;
     }
+
+    // Pre-allocate workspace up to at least (max(1, max_batch), 62) so streaming L_pad=28 -> 62
+    // transition never reallocates device buffers or invalidates captured graphs.
+    ensure_workspace(std::max(1, max_batch), 62);
   }
 
   void ensure_workspace(int B, int L) {
-    const size_t rows = static_cast<size_t>(B) * L;
-    if (d_in560.n < rows * kSvLfrDim) d_in560.resize(rows * kSvLfrDim, "sv d_in560");
-    if (d_x.n < rows * kSvHiddenDim) d_x.resize(rows * kSvHiddenDim, "sv d_x");
-    if (d_norm.n < rows * kSvLfrDim) d_norm.resize(rows * kSvLfrDim, "sv d_norm");
-    if (d_qkv.n < rows * 3 * kSvHiddenDim) d_qkv.resize(rows * 3 * kSvHiddenDim, "sv d_qkv");
-    if (d_q.n < rows * kSvHiddenDim) d_q.resize(rows * kSvHiddenDim, "sv d_q");
-    if (d_k.n < rows * kSvHiddenDim) d_k.resize(rows * kSvHiddenDim, "sv d_k");
-    if (d_v.n < rows * kSvHiddenDim) d_v.resize(rows * kSvHiddenDim, "sv d_v");
-    if (d_vmask.n < rows * kSvHiddenDim) d_vmask.resize(rows * kSvHiddenDim, "sv d_vmask");
-    if (d_fsmn.n < rows * kSvHiddenDim) d_fsmn.resize(rows * kSvHiddenDim, "sv d_fsmn");
-    if (d_ctx.n < rows * kSvHiddenDim) d_ctx.resize(rows * kSvHiddenDim, "sv d_ctx");
-    if (d_proj.n < rows * kSvHiddenDim) d_proj.resize(rows * kSvHiddenDim, "sv d_proj");
-    if (d_ffn.n < rows * kFfnDim) d_ffn.resize(rows * kFfnDim, "sv d_ffn");
-    if (d_valid.n < rows) d_valid.resize(rows, "sv d_valid");
+    if (B <= 0 || L <= 0) return;
+    const size_t rows = static_cast<size_t>(B) * static_cast<size_t>(L);
+    const bool need_realloc =
+        (rows > workspace_cap_rows) ||
+        (d_in560.n < rows * kSvLfrDim) ||
+        (d_x.n < rows * kSvHiddenDim) ||
+        (d_norm.n < rows * kSvLfrDim) ||
+        (d_qkv.n < rows * 3 * kSvHiddenDim) ||
+        (d_q.n < rows * kSvHiddenDim) ||
+        (d_k.n < rows * kSvHiddenDim) ||
+        (d_v.n < rows * kSvHiddenDim) ||
+        (d_vmask.n < rows * kSvHiddenDim) ||
+        (d_fsmn.n < rows * kSvHiddenDim) ||
+        (d_ctx.n < rows * kSvHiddenDim) ||
+        (d_proj.n < rows * kSvHiddenDim) ||
+        (d_ffn.n < rows * kFfnDim) ||
+        (d_valid.n < rows);
+    if (!need_realloc) return;
+
+    // Synchronize and destroy all cached graph execs BEFORE freeing/reallocating bound buffers!
+    destroy_all_graphs(/*sync_first=*/true);
+
+    const size_t new_rows = std::max(rows, workspace_cap_rows);
+    d_in560.resize(new_rows * kSvLfrDim, "sv d_in560");
+    d_x.resize(new_rows * kSvHiddenDim, "sv d_x");
+    d_norm.resize(new_rows * kSvLfrDim, "sv d_norm");
+    d_qkv.resize(new_rows * 3 * kSvHiddenDim, "sv d_qkv");
+    d_q.resize(new_rows * kSvHiddenDim, "sv d_q");
+    d_k.resize(new_rows * kSvHiddenDim, "sv d_k");
+    d_v.resize(new_rows * kSvHiddenDim, "sv d_v");
+    d_vmask.resize(new_rows * kSvHiddenDim, "sv d_vmask");
+    d_fsmn.resize(new_rows * kSvHiddenDim, "sv d_fsmn");
+    d_ctx.resize(new_rows * kSvHiddenDim, "sv d_ctx");
+    d_proj.resize(new_rows * kSvHiddenDim, "sv d_proj");
+    d_ffn.resize(new_rows * kFfnDim, "sv d_ffn");
+    d_valid.resize(new_rows, "sv d_valid");
+    workspace_cap_rows = new_rows;
   }
 
   void run_block(cudaStream_t stream,
@@ -757,50 +992,68 @@ struct SenseVoiceHipEncoder::Impl {
                  const bf16* x_in,
                  bool has_residual,
                  const uint8_t* valid_mask,
-                 bf16* x_out) {
+                 bf16* x_out,
+                 bool capturing) {
     const int rows = B * L;
     const size_t elems_512 = static_cast<size_t>(rows) * kSvHiddenDim;
     const size_t elems_ffn = static_cast<size_t>(rows) * kFfnDim;
+    auto check_launch = [&](const char* what) {
+      if (!capturing) gpu_check(cudaGetLastError(), what);
+    };
 
     sv_ln_bf16_kernel<<<rows, 256, 0, stream>>>(x_in, blk.norm1_w.p, blk.norm1_b.p, d_norm.p, blk.in_dim);
+    check_launch("sv norm1");
     rwkv7_v3a_linear_bf16_orig_launch(stream, rows, blk.in_dim, 3 * kSvHiddenDim, d_norm.p, blk.qkv_w.p, d_qkv.p);
+    check_launch("sv qkv linear");
 
     sv_split_qkv_bias_bf16_kernel<<<static_cast<int>((elems_512 + 255) / 256), 256, 0, stream>>>(
         d_qkv.p, blk.qkv_b.p, valid_mask, d_q.p, d_k.p, d_v.p, d_vmask.p, rows);
+    check_launch("sv split_qkv");
 
     sv_fsmn_depthwise_bf16_kernel<<<static_cast<int>((elems_512 + 255) / 256), 256, 0, stream>>>(
         d_vmask.p, blk.fsmn_w.p, d_fsmn.p, B, L);
+    check_launch("sv fsmn");
 
     const dim3 sdpa_grid(L, kHeads, B);
     sv_mha_sdpa_bf16_kernel<<<sdpa_grid, kHeadDim, 0, stream>>>(
         d_q.p, d_k.p, d_v.p, valid_mask, d_ctx.p, L);
+    check_launch("sv mha_sdpa");
 
     rwkv7_v3a_linear_bf16_orig_launch(stream, rows, kSvHiddenDim, kSvHiddenDim, d_ctx.p, blk.out_w.p, d_proj.p);
+    check_launch("sv out linear");
 
     sv_add_bias_fsmn_res_bf16_kernel<<<static_cast<int>((elems_512 + 255) / 256), 256, 0, stream>>>(
         d_proj.p, blk.out_b.p, d_fsmn.p, has_residual ? x_in : nullptr, x_out, elems_512);
+    check_launch("sv add_bias_fsmn_res");
 
     sv_ln_bf16_kernel<<<rows, 256, 0, stream>>>(x_out, blk.norm2_w.p, blk.norm2_b.p, d_norm.p, kSvHiddenDim);
+    check_launch("sv norm2");
     rwkv7_v3a_linear_bf16_orig_launch(stream, rows, kSvHiddenDim, kFfnDim, d_norm.p, blk.ffn_w1.p, d_ffn.p);
+    check_launch("sv ffn_w1");
     sv_bias_relu_bf16_kernel<<<static_cast<int>((elems_ffn + 255) / 256), 256, 0, stream>>>(
         d_ffn.p, blk.ffn_b1.p, elems_ffn, kFfnDim);
+    check_launch("sv bias_relu");
     rwkv7_v3a_linear_bf16_orig_launch(stream, rows, kFfnDim, kSvHiddenDim, d_ffn.p, blk.ffn_w2.p, d_proj.p);
+    check_launch("sv ffn_w2");
     sv_bias_res_bf16_kernel<<<static_cast<int>((elems_512 + 255) / 256), 256, 0, stream>>>(
         d_proj.p, blk.ffn_b2.p, x_out, elems_512, kSvHiddenDim);
+    check_launch("sv bias_res");
   }
 
-  void enqueue_all_layers(cudaStream_t stream, int B, int L, const uint8_t* vmask) {
+  void enqueue_all_layers(cudaStream_t stream, int B, int L, const uint8_t* vmask, bool capturing = false) {
     const int rows = B * L;
-    run_block(stream, B, L, enc0, d_in560.p, false, vmask, d_x.p);
+    run_block(stream, B, L, enc0, d_in560.p, false, vmask, d_x.p, capturing);
     for (const auto& blk : encoders) {
-      run_block(stream, B, L, blk, d_x.p, true, vmask, d_x.p);
+      run_block(stream, B, L, blk, d_x.p, true, vmask, d_x.p, capturing);
     }
     sv_ln_bf16_kernel<<<rows, 256, 0, stream>>>(d_x.p, after_norm_w.p, after_norm_b.p, d_x.p, kSvHiddenDim);
+    if (!capturing) gpu_check(cudaGetLastError(), "sv after_norm");
     if (!tp_encoders.empty()) {
       for (const auto& blk : tp_encoders) {
-        run_block(stream, B, L, blk, d_x.p, true, vmask, d_x.p);
+        run_block(stream, B, L, blk, d_x.p, true, vmask, d_x.p, capturing);
       }
       sv_ln_bf16_kernel<<<rows, 256, 0, stream>>>(d_x.p, tp_norm_w.p, tp_norm_b.p, d_x.p, kSvHiddenDim);
+      if (!capturing) gpu_check(cudaGetLastError(), "sv tp_norm");
     }
   }
 
@@ -811,8 +1064,8 @@ struct SenseVoiceHipEncoder::Impl {
                         int L,
                         const std::vector<bf16>& h_in,
                         const std::vector<uint8_t>* h_valid) {
-    if (L <= 0 || L > kSvMaxSeqLen) {
-      throw std::invalid_argument("SenseVoiceHipEncoder: invalid seq len " + std::to_string(L));
+    if (B <= 0 || L <= 0 || L > kSvMaxSeqLen) {
+      throw std::invalid_argument("SenseVoiceHipEncoder: invalid batch/seq len " + std::to_string(L));
     }
     ensure_workspace(B, L);
     gpu_check(cudaMemcpyAsync(d_in560.p, h_in.data(), h_in.size() * sizeof(bf16),
@@ -826,16 +1079,22 @@ struct SenseVoiceHipEncoder::Impl {
       vmask = d_valid.p;
     }
 
-    enqueue_all_layers(stream, B, L, vmask);
+    enqueue_all_layers(stream, B, L, vmask, /*capturing=*/false);
     gpu_check(cudaGetLastError(), "sv encode_batch_gpu");
   }
 
-  // Graph-accelerated B=1 single-window forward (captures all 842 kernel launches into 1 GPU graph!)
+  // Dual-bucket Graph-accelerated B=1 single-window forward (`L_pad == 28` and `L_pad == 62`).
   void encode_single_graph_gpu(cudaStream_t stream,
                                int L_pad,
                                const std::vector<bf16>& h_in,
                                const std::vector<uint8_t>& h_valid) {
-    ensure_workspace(1, L_pad);
+    const int slot_idx = (L_pad == 28) ? 0 : ((L_pad == 62) ? 1 : -1);
+    if (slot_idx < 0) {
+      encode_batch_gpu(stream, 1, L_pad, h_in, &h_valid);
+      return;
+    }
+
+    ensure_workspace(std::max(1, max_batch), std::max(L_pad, 62));
     gpu_check(cudaMemcpyAsync(d_in560.p, h_in.data(), h_in.size() * sizeof(bf16),
                               cudaMemcpyHostToDevice, stream),
               "sv graph upload in560");
@@ -843,53 +1102,75 @@ struct SenseVoiceHipEncoder::Impl {
                               cudaMemcpyHostToDevice, stream),
               "sv graph upload valid");
 
-    const bool ptrs_match =
-        single_graph_exec != nullptr &&
-        single_graph_L == L_pad &&
-        single_graph_x_ptr == static_cast<const void*>(d_x.p) &&
-        single_graph_in_ptr == static_cast<const void*>(d_in560.p) &&
-        single_graph_valid_ptr == static_cast<const void*>(d_valid.p);
+    auto& slot = single_graphs[static_cast<size_t>(slot_idx)];
+    const auto cur_ptrs = current_workspace_ptrs();
+    const bool slot_ready =
+        slot.exec != nullptr &&
+        slot.L == L_pad &&
+        slot.stream == stream &&
+        slot.bound_ptrs == cur_ptrs;
 
-    if (ptrs_match) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_GPU_BACKEND_HIP)
-      gpu_check(hipGraphLaunch(single_graph_exec, stream), "sv hipGraphLaunch");
+    if (slot_ready) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_USE_HIP)
+      gpu_check(hipGraphLaunch(slot.exec, stream), "sv hipGraphLaunch");
 #else
-      gpu_check(cudaGraphLaunch(single_graph_exec, stream), "sv cudaGraphLaunch");
+      gpu_check(cudaGraphLaunch(slot.exec, stream), "sv cudaGraphLaunch");
 #endif
       return;
     }
 
     if (single_graph_failed || stream == nullptr) {
-      enqueue_all_layers(stream, 1, L_pad, d_valid.p);
+      enqueue_all_layers(stream, 1, L_pad, d_valid.p, /*capturing=*/false);
       gpu_check(cudaGetLastError(), "sv single eager");
       return;
     }
 
-    // Warmup once eagerly so hipBLASLt / kernels are initialized before graph capture
-    destroy_single_graph();
-    enqueue_all_layers(stream, 1, L_pad, d_valid.p);
+    // Warmup once eagerly on this slot so BLAS/kernels are initialized before graph capture
+    if (slot.exec != nullptr) {
+      (void)cudaStreamSynchronize(stream);
+      slot.destroy();
+    }
+    enqueue_all_layers(stream, 1, L_pad, d_valid.p, /*capturing=*/false);
+    gpu_check(cudaGetLastError(), "sv graph warmup");
     gpu_check(cudaStreamSynchronize(stream), "sv graph warmup sync");
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_GPU_BACKEND_HIP)
+#if defined(__HIP_PLATFORM_AMD__) || defined(RWKV_USE_HIP)
     hipGraph_t graph = nullptr;
     const hipError_t b_err = hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal);
     if (b_err == hipSuccess) {
-      enqueue_all_layers(stream, 1, L_pad, d_valid.p);
-      const hipError_t e_err = hipStreamEndCapture(stream, &graph);
-      if (e_err == hipSuccess && graph != nullptr) {
-        hipGraphExec_t exec = nullptr;
-        const hipError_t i_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-        (void)hipGraphDestroy(graph);
-        if (i_err == hipSuccess && exec != nullptr) {
-          single_graph_exec = exec;
-          single_graph_L = L_pad;
-          single_graph_x_ptr = d_x.p;
-          single_graph_in_ptr = d_in560.p;
-          single_graph_valid_ptr = d_valid.p;
-          return;
+      bool capture_ended = false;
+      try {
+        enqueue_all_layers(stream, 1, L_pad, d_valid.p, /*capturing=*/true);
+        capture_ended = true;
+        const hipError_t e_err = hipStreamEndCapture(stream, &graph);
+        if (e_err == hipSuccess && graph != nullptr) {
+          hipGraphExec_t exec = nullptr;
+          const hipError_t i_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+          (void)hipGraphDestroy(graph);
+          graph = nullptr;
+          if (i_err == hipSuccess && exec != nullptr) {
+            slot.exec = exec;
+            slot.L = L_pad;
+            slot.stream = stream;
+            slot.bound_ptrs = cur_ptrs;
+            return;
+          }
+          if (exec != nullptr) (void)hipGraphExecDestroy(exec);
+        } else if (graph != nullptr) {
+          (void)hipGraphDestroy(graph);
+          graph = nullptr;
         }
-      } else if (graph != nullptr) {
-        (void)hipGraphDestroy(graph);
+      } catch (...) {
+        if (!capture_ended) {
+          hipGraph_t partial = nullptr;
+          (void)hipStreamEndCapture(stream, &partial);
+          if (partial != nullptr) (void)hipGraphDestroy(partial);
+        }
+        if (graph != nullptr) {
+          (void)hipGraphDestroy(graph);
+          graph = nullptr;
+        }
+        (void)hipGetLastError();
       }
     }
     (void)hipGetLastError();
@@ -897,31 +1178,50 @@ struct SenseVoiceHipEncoder::Impl {
     cudaGraph_t graph = nullptr;
     const cudaError_t b_err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
     if (b_err == cudaSuccess) {
-      enqueue_all_layers(stream, 1, L_pad, d_valid.p);
-      const cudaError_t e_err = cudaStreamEndCapture(stream, &graph);
-      if (e_err == cudaSuccess && graph != nullptr) {
-        cudaGraphExec_t exec = nullptr;
+      bool capture_ended = false;
+      try {
+        enqueue_all_layers(stream, 1, L_pad, d_valid.p, /*capturing=*/true);
+        capture_ended = true;
+        const cudaError_t e_err = cudaStreamEndCapture(stream, &graph);
+        if (e_err == cudaSuccess && graph != nullptr) {
+          cudaGraphExec_t exec = nullptr;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
-        const cudaError_t i_err = cudaGraphInstantiate(&exec, graph, 0);
+          const cudaError_t i_err = cudaGraphInstantiate(&exec, graph, 0);
 #else
-        const cudaError_t i_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+          const cudaError_t i_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
 #endif
-        (void)cudaGraphDestroy(graph);
-        if (i_err == cudaSuccess && exec != nullptr) {
-          single_graph_exec = exec;
-          single_graph_L = L_pad;
-          single_graph_x_ptr = d_x.p;
-          single_graph_in_ptr = d_in560.p;
-          single_graph_valid_ptr = d_valid.p;
-          return;
+          (void)cudaGraphDestroy(graph);
+          graph = nullptr;
+          if (i_err == cudaSuccess && exec != nullptr) {
+            slot.exec = exec;
+            slot.L = L_pad;
+            slot.stream = stream;
+            slot.bound_ptrs = cur_ptrs;
+            return;
+          }
+          if (exec != nullptr) (void)cudaGraphExecDestroy(exec);
+        } else if (graph != nullptr) {
+          (void)cudaGraphDestroy(graph);
+          graph = nullptr;
         }
-      } else if (graph != nullptr) {
-        (void)cudaGraphDestroy(graph);
+      } catch (...) {
+        if (!capture_ended) {
+          cudaGraph_t partial = nullptr;
+          (void)cudaStreamEndCapture(stream, &partial);
+          if (partial != nullptr) (void)cudaGraphDestroy(partial);
+        }
+        if (graph != nullptr) {
+          (void)cudaGraphDestroy(graph);
+          graph = nullptr;
+        }
+        (void)cudaGetLastError();
       }
     }
     (void)cudaGetLastError();
 #endif
     single_graph_failed = true;
+    enqueue_all_layers(stream, 1, L_pad, d_valid.p, /*capturing=*/false);
+    gpu_check(cudaGetLastError(), "sv single eager fallback");
   }
 };
 
@@ -1094,8 +1394,12 @@ std::vector<SenseVoiceWindowOutput> SenseVoiceHipEncoder::encode_lfr_steps(
     const int m_hi = std::min(total_lfr, m_lo + hop_lfr);
     const int win_hi = std::min(total_lfr, m_hi + lookahead_lfr);
     const int win_lo = std::max(0, win_hi - max_keep);
-    const int p_lo = kSvPrefixTokens + std::max(0, m_lo - win_lo);
-    const int p_hi = kSvPrefixTokens + std::max(1, m_hi - win_lo);
+    const int L_i = std::min(kSvMaxSeqLen, kSvPrefixTokens + (win_hi - win_lo));
+    const int p_hi = std::clamp(kSvPrefixTokens + std::max(1, m_hi - win_lo),
+                                std::min(kSvPrefixTokens + 1, L_i), L_i);
+    const int p_lo = std::clamp(kSvPrefixTokens + std::max(0, m_lo - win_lo),
+                                std::min(kSvPrefixTokens, p_hi),
+                                std::max(kSvPrefixTokens, p_hi - 1));
     specs.push_back({win_lo, win_hi, p_lo, p_hi});
   }
 
@@ -1143,6 +1447,10 @@ std::vector<SenseVoiceWindowOutput> SenseVoiceHipEncoder::encode_lfr_steps(
 
     for (int bi = 0; bi < B; ++bi) {
       const auto& sp = specs[s0 + bi];
+      const int L_i = std::min(kSvMaxSeqLen, kSvPrefixTokens + (sp.win_hi - sp.win_lo));
+      const int p_hi = std::clamp(sp.pool_hi_rel, std::min(kSvPrefixTokens + 1, L_i), L_i);
+      const int p_lo = std::clamp(sp.pool_lo_rel, std::min(kSvPrefixTokens, p_hi),
+                                  std::max(kSvPrefixTokens, p_hi - 1));
       const size_t b_off = static_cast<size_t>(bi) * max_L;
       auto& res = results[s0 + bi];
 
@@ -1151,12 +1459,12 @@ std::vector<SenseVoiceWindowOutput> SenseVoiceHipEncoder::encode_lfr_steps(
         const bf16* src_p = h_out.data() + (b_off + 1 + p) * kSvHiddenDim;
         std::memcpy(res.prefix_bf16.data() + p * kSvHiddenDim, src_p, kSvHiddenDim * sizeof(bf16));
       }
-      // Mean-pool ONLY the newly matured acoustic rows [pool_lo_rel, pool_hi_rel)
-      const int cnt = std::max(1, sp.pool_hi_rel - sp.pool_lo_rel);
+      // Mean-pool ONLY the newly matured acoustic rows [p_lo, p_hi)
+      const int cnt = std::max(1, p_hi - p_lo);
       const float inv_cnt = 1.0f / static_cast<float>(cnt);
       for (int c = 0; c < kSvHiddenDim; ++c) {
         float acc = 0.0f;
-        for (int pos = sp.pool_lo_rel; pos < sp.pool_hi_rel; ++pos) {
+        for (int pos = p_lo; pos < p_hi; ++pos) {
           acc += to_float(h_out[(b_off + pos) * kSvHiddenDim + c]);
         }
         const bf16 pooled = to_bf16(acc * inv_cnt);
@@ -1212,8 +1520,11 @@ SenseVoiceWindowOutput SenseVoiceHipEncoder::encode_single_window(
     const bf16* src_p = h_out.data() + static_cast<size_t>(1 + p) * kSvHiddenDim;
     std::memcpy(res.prefix_bf16.data() + p * kSvHiddenDim, src_p, kSvHiddenDim * sizeof(bf16));
   }
-  const int p_hi = std::max(kSvPrefixTokens + 1, L_actual - std::max(0, lookahead_lfr));
-  const int p_lo = std::max(kSvPrefixTokens, p_hi - std::max(1, pool_count));
+  const int p_hi = std::clamp(L_actual - std::max(0, lookahead_lfr),
+                              std::min(kSvPrefixTokens + 1, L_actual), L_actual);
+  const int p_lo = std::clamp(p_hi - std::max(1, pool_count),
+                              std::min(kSvPrefixTokens, p_hi),
+                              std::max(kSvPrefixTokens, p_hi - 1));
   const float inv_cnt = 1.0f / static_cast<float>(std::max(1, p_hi - p_lo));
   for (int c = 0; c < kSvHiddenDim; ++c) {
     float acc = 0.0f;
@@ -1263,10 +1574,14 @@ void SenseVoiceHipEncoder::encode_single_window_to_device(
     impl_->encode_batch_gpu(stream, 1, L_actual, h_in, &h_valid);
   }
 
-  const int p_hi = std::max(kSvPrefixTokens + 1, L_actual - std::max(0, lookahead_lfr));
-  const int p_lo = std::max(kSvPrefixTokens, p_hi - std::max(1, pool_count));
+  const int p_hi = std::clamp(L_actual - std::max(0, lookahead_lfr),
+                              std::min(kSvPrefixTokens + 1, L_actual), L_actual);
+  const int p_lo = std::clamp(p_hi - std::max(1, pool_count),
+                              std::min(kSvPrefixTokens, p_hi),
+                              std::max(kSvPrefixTokens, p_hi - 1));
   sv_extract_window_pool_bf16_kernel<<<(kSvHiddenDim + 255) / 256, 256, 0, stream>>>(
       impl_->d_x.p, p_lo, p_hi, d_acoustic_out, d_prefix_out);
+  gpu_check(cudaGetLastError(), "sv extract_window_pool");
 }
 
 std::vector<int32_t> SenseVoiceHipEncoder::decode_full_lfr_ctc_ids(
@@ -1275,7 +1590,13 @@ std::vector<int32_t> SenseVoiceHipEncoder::decode_full_lfr_ctc_ids(
     cudaStream_t stream) {
   if (!impl_->has_ctc || lfr_frames.empty()) return {};
 
-  const int n_ac = std::min(static_cast<int>(lfr_frames.size()), kSvMaxSeqLen - kSvPrefixTokens);
+  constexpr int kMaxAcFrames = kSvMaxSeqLen - kSvPrefixTokens;
+  if (static_cast<int>(lfr_frames.size()) > kMaxAcFrames) {
+    std::fprintf(stderr,
+                 "[SenseVoiceHipEncoder] WARNING: decode_full_lfr_ctc_ids got %zu LFR frames (> %d / 30.48s); truncating to %d\n",
+                 lfr_frames.size(), kMaxAcFrames, kMaxAcFrames);
+  }
+  const int n_ac = std::min(static_cast<int>(lfr_frames.size()), kMaxAcFrames);
   const int L = kSvPrefixTokens + n_ac;
   std::vector<bf16> h_in(static_cast<size_t>(L) * kSvLfrDim);
   for (int pos = 0; pos < L; ++pos) {
@@ -1301,9 +1622,11 @@ std::vector<int32_t> SenseVoiceHipEncoder::decode_full_lfr_ctc_ids(
   }
   rwkv7_v3a_linear_bf16_orig_launch(stream, L, kSvHiddenDim, impl_->ctc_vocab_padded,
                                     impl_->d_x.p, impl_->ctc_w.p, impl_->d_ctc_logits.p);
+  gpu_check(cudaGetLastError(), "sv ctc linear");
   sv_ctc_argmax_bf16_kernel<<<L, 256, 0, stream>>>(
       impl_->d_ctc_logits.p, impl_->ctc_b.p, impl_->ctc_vocab, impl_->ctc_vocab_padded,
       impl_->d_ctc_ids.p);
+  gpu_check(cudaGetLastError(), "sv ctc argmax");
 
   std::vector<int32_t> raw_ids(L);
   gpu_check(cudaMemcpyAsync(raw_ids.data(), impl_->d_ctc_ids.p, L * sizeof(int32_t),
@@ -1329,7 +1652,13 @@ SenseVoiceFullOutput SenseVoiceHipEncoder::encode_full_lfr_features(
   SenseVoiceFullOutput out{};
   if (lfr_frames.empty()) return out;
 
-  const int n_ac = std::min(static_cast<int>(lfr_frames.size()), kSvMaxSeqLen - kSvPrefixTokens);
+  constexpr int kMaxAcFrames = kSvMaxSeqLen - kSvPrefixTokens;
+  if (static_cast<int>(lfr_frames.size()) > kMaxAcFrames) {
+    std::fprintf(stderr,
+                 "[SenseVoiceHipEncoder] WARNING: encode_full_lfr_features got %zu LFR frames (> %d / 30.48s); truncating to %d\n",
+                 lfr_frames.size(), kMaxAcFrames, kMaxAcFrames);
+  }
+  const int n_ac = std::min(static_cast<int>(lfr_frames.size()), kMaxAcFrames);
   const int L = kSvPrefixTokens + n_ac;
   std::vector<bf16> h_in(static_cast<size_t>(L) * kSvLfrDim);
   for (int pos = 0; pos < L; ++pos) {
@@ -1377,10 +1706,18 @@ std::vector<SenseVoiceFullOutput> SenseVoiceHipEncoder::encode_batch_lfr_feature
   if (batch_lfrs.empty()) return results;
 
   // Gather non-empty indices so empty utterances never hit GPU
+  constexpr int kMaxAcFrames = kSvMaxSeqLen - kSvPrefixTokens;
   std::vector<size_t> active;
   active.reserve(batch_lfrs.size());
   for (size_t i = 0; i < batch_lfrs.size(); ++i) {
-    if (!batch_lfrs[i].empty()) active.push_back(i);
+    if (!batch_lfrs[i].empty()) {
+      if (static_cast<int>(batch_lfrs[i].size()) > kMaxAcFrames) {
+        std::fprintf(stderr,
+                     "[SenseVoiceHipEncoder] WARNING: batch item %zu has %zu LFR frames (> %d / 30.48s); truncating to %d\n",
+                     i, batch_lfrs[i].size(), kMaxAcFrames, kMaxAcFrames);
+      }
+      active.push_back(i);
+    }
   }
   const int B_max = std::max(1, impl_->max_batch);
 

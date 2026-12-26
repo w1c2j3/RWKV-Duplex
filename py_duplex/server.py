@@ -1,11 +1,11 @@
 """Unified Full-Duplex Web & Mobile Server (`v4.2-stream`) for RWKV-Duplex.
 
 Serves:
-  - `GET /`               : Full-Duplex Web Console (`web/index.html`)
-  - `GET /ws`             : Full-Duplex Binary PCM16 + JSON WebSocket
-  - `GET /api/info`       : Runtime probe (model, VRAM, streaming mode, voices) for Mobile & Web
-  - `GET /api/voices`     : Canonical built-in 8-character voice catalog
-  - `GET /mobile-bundle/` : Offline mobile ONNX + 8-voice pack & SHA-256 `manifest.json`
+  - `GET /`                         : Full-Duplex Web Console (`web/index.html`)
+  - `GET /ws`                       : Full-Duplex Binary PCM16 + JSON WebSocket
+  - `GET /api/info`                 : Runtime probe (model, VRAM, streaming mode, voices) for Mobile & Web
+  - `GET /api/voices`               : Canonical built-in 8-character voice catalog
+  - `GET /mobile-bundle/{rel_path}` : Authenticated offline mobile ONNX + 8-voice pack & SHA-256 `manifest.json`
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import base64
 import hmac
 import json
 import logging
+import math
 import queue
 import threading
 from collections import deque
@@ -30,7 +31,7 @@ from aiohttp import WSMsgType, web
 from py_duplex.audio_utils import FRAME_BYTES, pcm16_rms, pcm_f32_to_i16_b64
 from py_duplex.config import BUNDLE_DIR, WEB_DIR, DuplexConfig, resolve_engine_command
 from py_duplex.dsh_live_tools import DshLiveToolExecutor
-from py_duplex.engine_client import V4Client
+from py_duplex.engine_client import EngineProcessError, V4Client
 from py_duplex.tts_synth import AssistantSynth
 from py_duplex.voices import (
     VOICE_PERSONAS,
@@ -40,6 +41,19 @@ from py_duplex.voices import (
 )
 
 MAX_FRAMES = 30 * 1000 // 80
+DEFAULT_VAD_THRESH = 0.012
+MIN_VAD_THRESH = 0.003
+MAX_VAD_THRESH = 0.08
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+        "script-src 'self'; connect-src 'self' ws: wss:; worker-src 'self'; "
+        "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    ),
+}
 log = logging.getLogger("duplex")
 
 
@@ -60,29 +74,42 @@ async def _await_uninterruptible(fut):
 def _config_from_args(args: Any) -> DuplexConfig:
     if isinstance(args, DuplexConfig):
         return args
+    defaults = DuplexConfig()
+    models_raw = getattr(args, "models_dir", None)
+    remote_gpu = getattr(args, "remote_gpu_id", None)
+    cmix_raw = getattr(args, "cmix_sparse", None)
     return DuplexConfig(
-        profile=getattr(args, "profile", "auto"),
-        gpu_id=getattr(args, "gpu_id", 0),
+        profile=getattr(args, "profile", None) or defaults.profile,
+        gpu_id=int(getattr(args, "gpu_id", defaults.gpu_id)),
+        remote_gpu_id=int(remote_gpu) if remote_gpu is not None else None,
         ssh_host=getattr(args, "ssh_host", None),
-        models_dir=Path(getattr(args, "models_dir", DuplexConfig().models_dir)),
+        remote_dir=getattr(args, "remote_dir", None) or defaults.remote_dir,
+        models_dir=Path(models_raw) if models_raw is not None else defaults.models_dir,
         cli_bin=getattr(args, "cli_bin", None),
         model=getattr(args, "model", None),
+        vocab=getattr(args, "vocab", None),
+        sensevoice=getattr(args, "sensevoice", None),
         ctrl_adapter=getattr(args, "ctrl_adapter", None),
         ctrl_miss=getattr(args, "ctrl_miss", None),
         content_proj=getattr(args, "content_proj", None),
+        content_miss=getattr(args, "content_miss", None),
         sys_prompt_file=getattr(args, "sys_prompt_file", None),
-        wkv16=bool(getattr(args, "wkv16", False)),
-        no_sv_tp=bool(getattr(args, "no_sv_tp", False)),
-        voice=getattr(args, "voice", "march7th"),
-        tts_backend=getattr(args, "tts_backend", "qwen"),
-        tts_size=getattr(args, "tts_size", "0.6B"),
+        sv_left_ctx=int(getattr(args, "sv_left_ctx", defaults.sv_left_ctx)),
+        lookahead_lfr=int(getattr(args, "lookahead_lfr", defaults.lookahead_lfr)),
+        cmix_sparse=str(cmix_raw) if cmix_raw else defaults.cmix_sparse,
+        wkv16=bool(getattr(args, "wkv16", defaults.wkv16)),
+        gpu_embedding=bool(getattr(args, "gpu_embedding", defaults.gpu_embedding)),
+        no_sv_tp=bool(getattr(args, "no_sv_tp", defaults.no_sv_tp)),
+        voice=getattr(args, "voice", None) or defaults.voice,
+        tts_backend=getattr(args, "tts_backend", None) or defaults.tts_backend,
+        tts_size=getattr(args, "tts_size", None) or defaults.tts_size,
         tts_model=getattr(args, "tts_model", None),
-        tts_max_seq_len=int(getattr(args, "tts_max_seq_len", 256)),
-        tts_chunk_size=int(getattr(args, "tts_chunk_size", 4)),
-        host=getattr(args, "host", "127.0.0.1"),
-        port=int(getattr(args, "port", 8765)),
+        tts_max_seq_len=int(getattr(args, "tts_max_seq_len", defaults.tts_max_seq_len)),
+        tts_chunk_size=int(getattr(args, "tts_chunk_size", defaults.tts_chunk_size)),
+        host=getattr(args, "host", None) or defaults.host,
+        port=int(getattr(args, "port", defaults.port)),
         token=str(getattr(args, "token", "") or ""),
-        search=bool(getattr(args, "search", False)),
+        search=bool(getattr(args, "search", defaults.search)),
     )
 
 
@@ -98,6 +125,7 @@ class Runtime:
         self.busy = False
         self.engine: Optional[V4Client] = None
         self.synth: Optional[AssistantSynth] = None
+        self._active_system_prompt: Optional[str] = None
 
     def engine_info(self):
         ready = getattr(self.engine, "ready_info", None) or {}
@@ -119,6 +147,11 @@ class Runtime:
             "voices": voices,
             "voice": active_voice,
         }
+
+    def has_voice(self, voice_id: str) -> bool:
+        if self.synth is None:
+            return False
+        return bool(self.synth.has_voice(voice_id))
 
     def set_voice(self, voice_id: str) -> bool:
         if self.synth is None:
@@ -144,31 +177,94 @@ class Runtime:
             tts_model=self.cfg.tts_model,
         )
 
+    def _desired_persona_prompt(self) -> Optional[str]:
+        if self._active_system_prompt:
+            return self._active_system_prompt
+        if self.cfg.sys_prompt_file:
+            return None
+        active_vid = (getattr(self.synth, "active_speaker", None) or self.cfg.voice or "").strip().lower()
+        if active_vid in VOICE_PERSONAS:
+            return build_persona_system_prompt(active_vid)
+        return None
+
+    def _restart_engine_on_native_thread(self) -> None:
+        old = self.engine
+        self.engine = None
+        if old is not None:
+            with suppress(Exception):
+                old._force_terminate()
+        cmd = resolve_engine_command(self.cfg)
+        new_eng = V4Client(cmd, self.cfg.gpu_id)
+        self.engine = new_eng
+        if new_eng.ready_info.get("supports_system_prompt"):
+            prompt = self._desired_persona_prompt()
+            if prompt:
+                new_eng.call({"cmd": "set_system_prompt", "system_prompt": prompt})
+
+    def _call_sync_with_recovery(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.engine is not None
+        if self.engine.proc.poll() is not None:
+            log.error(
+                "Native duplex_v4_cli exited unexpectedly (returncode=%s); restarting V4Client...",
+                self.engine.proc.returncode,
+            )
+            self._restart_engine_on_native_thread()
+        assert self.engine is not None
+        try:
+            return self.engine.call(payload)
+        except EngineProcessError as exc:
+            log.error("Native duplex_v4_cli failed during '%s': %s; restarting V4Client...", payload.get("cmd"), exc)
+            try:
+                self._restart_engine_on_native_thread()
+            except Exception:
+                log.exception("Failed to restart V4Client after crash")
+            raise
+
     async def lifespan(self, app):
         loop = asyncio.get_running_loop()
         cmd = resolve_engine_command(self.cfg)
         self.engine = await loop.run_in_executor(self.native, V4Client, cmd, self.cfg.gpu_id)
         try:
             await loop.run_in_executor(self.voice, self.load_voice)
-            # Sync initial character persona prompt at startup if engine supports it
+            # Sync initial character persona prompt at startup unless --sys-prompt-file is explicitly configured
             if (
-                self.engine.ready_info.get("supports_system_prompt")
+                not self.cfg.sys_prompt_file
+                and self.engine.ready_info.get("supports_system_prompt")
                 and self.cfg.voice.lower() in VOICE_PERSONAS
             ):
-                await self.call(
-                    "set_system_prompt",
-                    system_prompt=build_persona_system_prompt(self.cfg.voice),
-                )
+                prompt = build_persona_system_prompt(self.cfg.voice)
+                self._active_system_prompt = prompt
+                await self.call("set_system_prompt", system_prompt=prompt)
             yield
         finally:
-            await loop.run_in_executor(self.native, self.engine.close)
-            self.native.shutdown()
-            self.voice.shutdown()
+            if self.tools is not None:
+                with suppress(Exception):
+                    self.tools.close()
+            if self.engine is not None:
+                try:
+                    await asyncio.wait_for(
+                        loop.run_in_executor(self.native, self.engine.close),
+                        timeout=4.0,
+                    )
+                except Exception:
+                    proc = getattr(self.engine, "proc", None)
+                    if proc is not None and proc.poll() is None:
+                        with suppress(Exception):
+                            proc.terminate()
+                        try:
+                            await asyncio.to_thread(proc.wait, 2.0)
+                        except Exception:
+                            with suppress(Exception):
+                                proc.kill()
+                            with suppress(Exception):
+                                await asyncio.to_thread(proc.wait, 1.0)
+            self.native.shutdown(wait=False, cancel_futures=True)
+            self.voice.shutdown(wait=False, cancel_futures=True)
 
     async def call(self, cmd, **kwargs):
         assert self.engine is not None
         return await asyncio.get_running_loop().run_in_executor(
-            self.native, self.engine.call, dict(cmd=cmd, **kwargs)
+            self.native, self._call_sync_with_recovery, dict(cmd=cmd, **kwargs)
         )
 
     async def call_stream(self, cmd, **kwargs):
@@ -178,8 +274,24 @@ class Runtime:
 
         def worker():
             try:
+                assert self.engine is not None
+                if self.engine.proc.poll() is not None:
+                    log.error(
+                        "Native duplex_v4_cli exited before '%s' stream (returncode=%s); restarting V4Client...",
+                        cmd,
+                        self.engine.proc.returncode,
+                    )
+                    self._restart_engine_on_native_thread()
+                assert self.engine is not None
                 for kind, obj in self.engine.call_stream(dict(cmd=cmd, **kwargs)):
                     loop.call_soon_threadsafe(q.put_nowait, (kind, obj))
+            except EngineProcessError as exc:
+                log.error("Native duplex_v4_cli crashed during streaming '%s': %s; restarting V4Client...", cmd, exc)
+                try:
+                    self._restart_engine_on_native_thread()
+                except Exception:
+                    log.exception("Failed to restart V4Client after stream crash")
+                loop.call_soon_threadsafe(q.put_nowait, ("err", exc))
             except Exception as exc:
                 loop.call_soon_threadsafe(q.put_nowait, ("err", exc))
             finally:
@@ -281,6 +393,11 @@ class Runtime:
                         if is_last and full_raw is not None:
                             prev_raw = full_raw
                             prev_txt = clean_txt
+                    if chunk_idx == 0 and not cancel_ev.is_set():
+                        # Empty/tag-only segment produced 0 audio samples -> emit completion marker
+                        loop.call_soon_threadsafe(
+                            q.put_nowait, ("chunk", seg_idx, 0, True, "")
+                        )
             except Exception as exc:
                 loop.call_soon_threadsafe(q.put_nowait, ("err", exc, 0, False, ""))
             finally:
@@ -310,13 +427,19 @@ class Session:
         self.ws = ws
         self.job = None
         self._cancel_ev = None
+        self._turn_lock = asyncio.Lock()
+        self._finalize_lock = asyncio.Lock()
         self.serial = 0
         self.active = False
         self.turn_id = 0
         self.turn_done = False
         self.native_busy = False
+        self.vad_thresh = DEFAULT_VAD_THRESH
         self.chunks_sent = 0
         self.sent = self.played = self.total = 0
+        self._pending_confirms: list[tuple[int, int]] = []
+        self._empty_segments: set[int] = set()
+        self._pcm_buf = bytearray()
         self.preroll = deque(maxlen=5)
         self._turn_audio_frames = []
         self.clear_input()
@@ -336,71 +459,150 @@ class Session:
             self.job.cancel()
             with suppress(asyncio.CancelledError):
                 await self.job
-        self.job = None
+            self.job = None
         self._cancel_ev = None
 
-    async def finish(self, aborted):
+    async def _flush_pending_confirms(self):
+        if not self._pending_confirms or self.native_busy:
+            return
+        pending = list(self._pending_confirms)
+        self._pending_confirms.clear()
+        for tid, sidx in pending:
+            await self.rt.call("confirm_played", turn_id=(tid or self.turn_id), seg_idx=sidx)
+
+    async def _confirm_one_segment(self, seg_idx: int):
+        self.played += 1
+        if self.native_busy:
+            self._pending_confirms.append((self.turn_id, seg_idx))
+        else:
+            await self._flush_pending_confirms()
+            await self.rt.call("confirm_played", turn_id=self.turn_id, seg_idx=seg_idx)
+
+    async def finish(
+        self,
+        aborted: bool,
+        *,
+        turn_id: Optional[int] = None,
+        reason: str = "",
+    ):
+        if turn_id is not None and self.serial != turn_id:
+            return
         if not self.active:
             return
+        fin_serial = self.serial
+        fin_reason = reason or ("barge_in" if aborted else "done")
         self.active = False
         if aborted:
-            await self.emit("stop", id=self.serial)
+            await self.emit("stop", id=fin_serial, reason=fin_reason)
         await self.cancel_job()
-        result = await self.rt.call("finalize", aborted=aborted)
-        await self.emit(
-            "finish",
-            id=self.serial,
-            played=self.played,
-            aborted=aborted,
-            parity=result["parity_diff"],
-            history=result["confirmed_turns"],
-        )
-        self._turn_audio_frames = []
-        self.clear_input()
+        async with self._finalize_lock:
+            try:
+                await self._flush_pending_confirms()
+                result = await self.rt.call("finalize", aborted=aborted)
+            except EngineProcessError as exc:
+                log.warning("Engine unavailable during finalize(aborted=%s): %s", aborted, exc)
+                self._pending_confirms.clear()
+                result = {"parity_diff": 0.0, "confirmed_turns": 0}
+            await self.emit(
+                "finish",
+                id=fin_serial,
+                played=self.played,
+                aborted=aborted,
+                reason=fin_reason,
+                parity=result.get("parity_diff", 0.0),
+                history=result.get("confirmed_turns", 0),
+            )
+            if self.serial == fin_serial:
+                self._turn_audio_frames = []
+                self._pending_confirms.clear()
+                self._empty_segments.clear()
+                self.clear_input()
+
+    async def _abort_and_drain_turn(self, reason: str = "reset"):
+        await self.finish(True, reason=reason)
+        if self._finalize_lock.locked():
+            async with self._finalize_lock:
+                pass
+        await self.cancel_job()
 
     async def begin(self, text=None):
-        await self.finish(True)
-        self.serial += 1
-        self.active = True
-        self.turn_id = 0
-        self.turn_done = False
-        self.native_busy = False
-        self.chunks_sent = 0
-        self.sent = self.played = self.total = 0
-        if text is None:
-            self._turn_audio_frames = list(self.frames)
-            payload = dict(
-                cmd="begin_turn_audio",
-                pcm_i16_b64=base64.b64encode(b"".join(self.frames)).decode("ascii"),
-            )
-            label = f"语音消息 · {len(self.frames)*0.08:.1f} 秒"
-        else:
-            self._turn_audio_frames = []
-            payload = dict(cmd="begin_turn", user_text=text)
-            label = text
-        self.clear_input()
-        await self.emit("begin", id=self.serial, text=label)
-        self.job = asyncio.create_task(self.respond(payload))
+        async with self._turn_lock:
+            captured_frames = list(self.frames) if text is None else []
+            await self._abort_and_drain_turn(reason="reset")
+            self.serial += 1
+            my_serial = self.serial
+            self.active = True
+            self.turn_id = 0
+            self.turn_done = False
+            self.native_busy = False
+            self.chunks_sent = 0
+            self.sent = self.played = self.total = 0
+            self._pending_confirms.clear()
+            self._empty_segments.clear()
+            if text is None:
+                self._turn_audio_frames = captured_frames
+                payload = dict(
+                    cmd="begin_turn_audio",
+                    pcm_i16_b64=base64.b64encode(b"".join(captured_frames)).decode("ascii"),
+                )
+                label = f"语音消息 · {len(captured_frames)*0.08:.1f} 秒"
+            else:
+                self._turn_audio_frames = []
+                payload = dict(cmd="begin_turn", user_text=text)
+                label = text
+            self.clear_input()
+            await self.emit("begin", id=my_serial, text=label)
+            self.job = asyncio.create_task(self.respond(payload, turn_serial=my_serial))
 
     async def _run_tool_step(self, turn, attempt):
-        name = turn["tool_name"]
-        ok, result = False, "当前无法联网，请直接说明限制，依据已有信息回答，不再请求工具。"
+        name = str(turn.get("tool_name") or "")
+        raw_args = turn.get("tool_args_json")
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else {}
+        except Exception:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+
         if name == "no_tool":
-            ok, result = True, json.loads(turn["tool_args_json"]).get("reason", "")
-        elif self.rt.tools and name in {"web_search", "web_fetch"} and attempt < 2:
+            return name, True, str(args.get("reason") or "")
+
+        if self.rt.tools and name in {"web_search", "web_fetch"}:
+            if attempt >= 2:
+                return (
+                    name,
+                    False,
+                    "工具调用次数已达上限，请直接基于已有检索结果自然回答，不要再调用工具。",
+                )
             await self.emit("notice", text="正在联网搜索" if name == "web_search" else "正在读取网页")
             try:
                 result, ok, _ = await asyncio.wait_for(
-                    asyncio.to_thread(self.rt.tools.execute, name, json.loads(turn["tool_args_json"])),
+                    asyncio.to_thread(self.rt.tools.execute, name, args),
                     12,
                 )
-            except (ValueError, TimeoutError, OSError):
+                return name, ok, result
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("Live tool '%s' execution failed", name, exc_info=True)
                 await self.emit("notice", text="搜索不可用，正在生成本地回复")
-        elif attempt == 0:
-            await self.emit("notice", text="本次会话未执行联网请求")
-        return name, ok, result
+                return (
+                    name,
+                    False,
+                    "当前无法联网，请直接说明限制，依据已有信息回答，不再请求工具。",
+                )
 
-    async def _respond_streaming(self, payload):
+        if attempt >= 2:
+            return (
+                name,
+                False,
+                "工具调用次数已达上限，请直接基于已有检索结果自然回答，不要再调用工具。",
+            )
+        if attempt == 0:
+            await self.emit("notice", text="本次会话未执行联网请求")
+        return name, False, "当前无法联网，请直接说明限制，依据已有信息回答，不再请求工具。"
+
+    async def _respond_streaming(self, payload, my_serial: int):
         seg_queue: queue.Queue = queue.Queue()
         cancel_ev = threading.Event()
         self._cancel_ev = cancel_ev
@@ -408,17 +610,22 @@ class Session:
         async def pump_tts():
             async with aclosing(self.rt.tts_chunk_stream(seg_queue, cancel_ev)) as stream:
                 async for seg_idx, chunk_idx, is_last, pcm_b64 in stream:
-                    self.chunks_sent += 1
+                    if pcm_b64:
+                        self.chunks_sent += 1
                     if is_last:
                         self.sent += 1
+                        if not pcm_b64:
+                            self._empty_segments.add(seg_idx)
                     await self.emit(
                         "audio",
-                        id=self.serial,
+                        id=my_serial,
                         index=seg_idx,
                         chunk=chunk_idx,
                         is_last=is_last,
                         pcm=pcm_b64,
                     )
+                    if is_last and not pcm_b64 and self.played == seg_idx:
+                        await self._confirm_one_segment(seg_idx)
 
         tts_task = asyncio.create_task(pump_tts())
         try:
@@ -432,7 +639,7 @@ class Session:
                                 self.turn_id = ev_data["turn_id"]
                                 await self.emit(
                                     "segment",
-                                    id=self.serial,
+                                    id=my_serial,
                                     index=ev_data["seg_idx"],
                                     text=ev_data["text"],
                                     emotion=ev_data.get("emotion", "自然"),
@@ -443,6 +650,7 @@ class Session:
                                 turn_resp = ev_data
                 finally:
                     self.native_busy = False
+                await self._flush_pending_confirms()
                 return turn_resp
 
             turn = await run_stream_call(dict(**payload, max_tokens=240, temperature=0.4))
@@ -467,7 +675,7 @@ class Session:
                 seg_queue.put(None)
                 await tts_task
                 await self.emit("notice", text="模型未返回可播放内容，请换个问法重试")
-                await self.finish(True)
+                await self.finish(True, turn_id=my_serial, reason="empty")
                 return
 
             self.turn_id = turn["turn_id"]
@@ -475,7 +683,7 @@ class Session:
             self.turn_done = True
             await self.emit(
                 "answer",
-                id=self.serial,
+                id=my_serial,
                 segments=[s["text"] for s in segments],
                 prefill=turn["prefill_ms"],
                 decode=turn["decode_ms"],
@@ -485,8 +693,10 @@ class Session:
             )
             seg_queue.put(None)
             await tts_task
-            if self.active and self.played == self.total:
-                await self.finish(False)
+            while self.played < self.sent and self.played in self._empty_segments:
+                await self._confirm_one_segment(self.played)
+            if self.active and self.serial == my_serial and self.played == self.total:
+                await self.finish(False, turn_id=my_serial, reason="done")
         finally:
             cancel_ev.set()
             seg_queue.put(None)
@@ -495,14 +705,15 @@ class Session:
             with suppress(asyncio.CancelledError):
                 await tts_task
 
-    async def respond(self, payload):
+    async def respond(self, payload, turn_serial: Optional[int] = None):
+        my_serial = self.serial if turn_serial is None else turn_serial
         try:
             has_stream = (
                 callable(getattr(type(self.rt), "call_stream", None))
                 and callable(getattr(type(self.rt), "tts_chunk_stream", None))
             )
             if has_stream:
-                await self._respond_streaming(payload)
+                await self._respond_streaming(payload, my_serial)
                 return
 
             turn = await self.rt.call(**payload, max_tokens=240, temperature=0.4)
@@ -521,14 +732,14 @@ class Session:
             segments = turn["segments"]
             if not segments:
                 await self.emit("notice", text="模型未返回可播放内容，请换个问法重试")
-                await self.finish(True)
+                await self.finish(True, turn_id=my_serial, reason="empty")
                 return
             self.turn_id = turn["turn_id"]
             self.total = len(segments)
             self.turn_done = True
             await self.emit(
                 "answer",
-                id=self.serial,
+                id=my_serial,
                 segments=[s["text"] for s in segments],
                 prefill=turn["prefill_ms"],
                 decode=turn["decode_ms"],
@@ -539,38 +750,52 @@ class Session:
             if callable(getattr(type(self.rt), "audio_stream", None)):
                 async with aclosing(self.rt.audio_stream(segments)) as stream:
                     async for seg, audio in stream:
-                        self.chunks_sent += 1
+                        sidx = int(seg["seg_idx"])
+                        if audio:
+                            self.chunks_sent += 1
+                        else:
+                            self._empty_segments.add(sidx)
                         self.sent += 1
                         await self.emit(
                             "audio",
-                            id=self.serial,
-                            index=seg["seg_idx"],
+                            id=my_serial,
+                            index=sidx,
                             chunk=0,
                             is_last=True,
                             pcm=audio,
                         )
+                        if not audio and self.played == sidx:
+                            await self._confirm_one_segment(sidx)
             else:
                 clips = await self.rt.audio(segments)
                 for seg, audio in zip(segments, clips, strict=True):
-                    self.chunks_sent += 1
+                    sidx = int(seg["seg_idx"])
+                    if audio:
+                        self.chunks_sent += 1
+                    else:
+                        self._empty_segments.add(sidx)
                     self.sent += 1
                     await self.emit(
                         "audio",
-                        id=self.serial,
-                        index=seg["seg_idx"],
+                        id=my_serial,
+                        index=sidx,
                         chunk=0,
                         is_last=True,
                         pcm=audio,
                     )
-            if self.active and self.played == self.total:
-                await self.finish(False)
+                    if not audio and self.played == sidx:
+                        await self._confirm_one_segment(sidx)
+            while self.played < self.sent and self.played in self._empty_segments:
+                await self._confirm_one_segment(self.played)
+            if self.active and self.serial == my_serial and self.played == self.total:
+                await self.finish(False, turn_id=my_serial, reason="done")
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("Generation failed")
             if not self.ws.closed:
                 await self.emit("notice", text="本轮生成失败，请重试或查看服务日志")
-                await self.finish(True)
+                await self.finish(True, turn_id=my_serial, reason="error")
 
     async def frame(self, pcm):
         if len(pcm) != FRAME_BYTES:
@@ -578,7 +803,7 @@ class Session:
         speaking = self.chunks_sent > 0 or self.sent > 0
         if self.native_busy:
             rms = pcm16_rms(pcm)
-            voiced = rms >= 0.015
+            voiced = rms >= self.vad_thresh
             if self.frames or voiced:
                 if not self.frames:
                     self.frames.extend(self.preroll)
@@ -590,7 +815,7 @@ class Session:
                 self.preroll.append(pcm)
             if self.active and not speaking and self.voiced >= 2:
                 overlap = (self._turn_audio_frames + self.frames)[-MAX_FRAMES:]
-                await self.finish(True)
+                await self.finish(True, reason="barge_in")
                 self.frames = overlap
                 await self.emit("listening")
             elif self.quiet >= 7 or len(self.frames) >= MAX_FRAMES:
@@ -617,7 +842,7 @@ class Session:
                 action=dec.get("action", 0),
                 probs=dec.get("probs"),
             )
-        voiced = dec["rms"] >= 0.015
+        voiced = dec["rms"] >= self.vad_thresh
         if self.frames or voiced:
             if not self.frames:
                 self.frames.extend(self.preroll)
@@ -633,7 +858,7 @@ class Session:
             if dec["triggered_barge_in"] or (not speaking and self.voiced >= 2):
                 prior = self._turn_audio_frames if not speaking else []
                 overlap = (prior + self.frames)[-MAX_FRAMES:]
-                await self.finish(True)
+                await self.finish(True, reason="barge_in")
                 self.frames = overlap
                 await self.emit("listening")
             elif self.quiet >= 7 or len(self.frames) >= MAX_FRAMES:
@@ -645,42 +870,116 @@ class Session:
             await self.begin()
 
     async def command(self, data):
+        if not isinstance(data, dict):
+            return
         kind = data.get("type")
         if kind == "text":
-            text = data["text"].strip()
+            raw_text = data.get("text")
+            if not isinstance(raw_text, str):
+                return
+            text = raw_text.strip()
             if text and len(text) <= 1000:
                 await self.begin(text)
         elif kind == "played" and self.active and data.get("id") == self.serial:
-            if data.get("index") == self.played and self.played < self.sent:
-                await self.rt.call("confirm_played", turn_id=self.turn_id, seg_idx=self.played)
-                self.played += 1
+            idx = data.get("index")
+            if isinstance(idx, int) and not isinstance(idx, bool) and self.played <= idx < self.sent:
+                while self.played < idx and self.played in self._empty_segments:
+                    await self._confirm_one_segment(self.played)
+                if idx == self.played and self.played < self.sent:
+                    await self._confirm_one_segment(idx)
+                    while self.played < self.sent and self.played in self._empty_segments:
+                        await self._confirm_one_segment(self.played)
                 if self.turn_done and self.played == self.total:
-                    await self.finish(False)
+                    await self.finish(False, turn_id=self.serial, reason="done")
         elif kind == "voice":
             vid = str(data.get("voice", "")).strip().lower()
             set_fn = getattr(self.rt, "set_voice", None)
-            if vid and callable(set_fn) and set_fn(vid):
-                info = self.rt.engine_info() if callable(getattr(type(self.rt), "engine_info", None)) else {}
+            if not vid or not callable(set_fn):
+                return
+            has_voice_method = callable(getattr(type(self.rt), "has_voice", None))
+            async with self._turn_lock:
+                if has_voice_method:
+                    if not self.rt.has_voice(vid):
+                        return
+                    await self._abort_and_drain_turn(reason="reset")
+                    if not set_fn(vid):
+                        return
+                else:
+                    info_pre = (
+                        self.rt.engine_info()
+                        if callable(getattr(type(self.rt), "engine_info", None))
+                        else {}
+                    )
+                    known_voices = info_pre.get("voices")
+                    if isinstance(known_voices, list) and known_voices:
+                        if not any(isinstance(v, dict) and v.get("id") == vid for v in known_voices):
+                            return
+                        await self._abort_and_drain_turn(reason="reset")
+                        if not set_fn(vid):
+                            return
+                    else:
+                        if self.active:
+                            await self._abort_and_drain_turn(reason="reset")
+                        if not set_fn(vid):
+                            return
+
+                info = (
+                    self.rt.engine_info()
+                    if callable(getattr(type(self.rt), "engine_info", None))
+                    else {}
+                )
                 persona_reset = False
                 if info.get("supports_system_prompt") and vid in VOICE_PERSONAS:
-                    await self.finish(True)
-                    await self.rt.call("set_system_prompt", system_prompt=build_persona_system_prompt(vid))
+                    prompt = build_persona_system_prompt(vid)
+                    if hasattr(self.rt, "_active_system_prompt"):
+                        self.rt._active_system_prompt = prompt
+                    await self.rt.call("set_system_prompt", system_prompt=prompt)
                     persona_reset = True
                 if persona_reset:
                     await self.emit("voice", voice=vid, context_reset=True)
                     spec = get_voice(vid)
-                    await self.emit("notice", text=f"已切换至 {spec.name_zh}（{spec.tag}）· 已同步人设并开启新会话")
+                    await self.emit(
+                        "notice",
+                        text=f"已切换至 {spec.name_zh}（{spec.tag}）· 已同步人设并开启新会话",
+                    )
                 else:
                     await self.emit("voice", voice=vid)
+        elif kind == "config":
+            raw_vt = data.get("vad_threshold")
+            if (
+                isinstance(raw_vt, (int, float))
+                and not isinstance(raw_vt, bool)
+                and math.isfinite(raw_vt)
+            ):
+                self.vad_thresh = max(MIN_VAD_THRESH, min(MAX_VAD_THRESH, float(raw_vt)))
         elif kind == "interrupt":
-            await self.finish(True)
-            self.clear_input()
-            await self.emit("idle")
+            async with self._turn_lock:
+                await self._abort_and_drain_turn(reason="interrupt")
+                self.clear_input()
+                await self.emit("idle")
         elif kind == "reset":
-            await self.finish(True)
-            self.clear_input()
-            await self.rt.call("reset")
-            await self.emit("reset")
+            async with self._turn_lock:
+                await self._abort_and_drain_turn(reason="reset")
+                self.clear_input()
+                self._pcm_buf.clear()
+                await self.rt.call("reset")
+                await self.emit("reset")
+
+    async def _handle_binary_message(self, raw_bytes: bytes):
+        if not raw_bytes or len(raw_bytes) % 2 != 0:
+            self._pcm_buf.clear()
+            await self.emit("notice", text="忽略长度异常的二进制音频帧")
+            return
+        if not self._pcm_buf and len(raw_bytes) == FRAME_BYTES:
+            await self.frame(raw_bytes)
+            return
+        if len(self._pcm_buf) + len(raw_bytes) > FRAME_BYTES * 16:
+            self._pcm_buf.clear()
+        self._pcm_buf.extend(raw_bytes)
+        while len(self._pcm_buf) >= FRAME_BYTES:
+            chunk = bytes(self._pcm_buf[:FRAME_BYTES])
+            del self._pcm_buf[:FRAME_BYTES]
+            await self.frame(chunk)
 
     async def run(self):
         try:
@@ -689,12 +988,25 @@ class Session:
             await self.emit("ready", search=bool(self.rt.tools), **info)
             async for msg in self.ws:
                 if msg.type == WSMsgType.BINARY:
-                    await self.frame(msg.data)
+                    await self._handle_binary_message(msg.data)
                 elif msg.type == WSMsgType.TEXT:
-                    await self.command(json.loads(msg.data))
+                    try:
+                        payload = json.loads(msg.data)
+                    except (ValueError, TypeError):
+                        await self.emit("notice", text="忽略无效的 JSON 消息")
+                        continue
+                    if not isinstance(payload, dict):
+                        await self.emit("notice", text="忽略非对象格式的控制消息")
+                        continue
+                    await self.command(payload)
         finally:
             await self.cancel_job()
-            await self.rt.call("reset")
+            try:
+                await self.rt.call("reset")
+            except EngineProcessError as exc:
+                log.warning("Engine reset skipped during session teardown: %s", exc)
+            except Exception:
+                log.warning("Unexpected error resetting engine during session teardown", exc_info=True)
 
 
 def _check_request_auth(request, expected_token: str) -> bool:
@@ -702,25 +1014,45 @@ def _check_request_auth(request, expected_token: str) -> bool:
         return True
     auth = request.headers.get("Authorization", "")
     got = auth[7:].strip() if auth.lower().startswith("bearer ") else request.query.get("token", "")
-    return bool(got) and hmac.compare_digest(got, expected_token)
+    if not got:
+        return False
+    return hmac.compare_digest(got.encode("utf-8"), expected_token.encode("utf-8"))
 
 
 def create_app(args: Any) -> web.Application:
     rt = Runtime(args)
-    app = web.Application()
-    app.cleanup_ctx.append(rt.lifespan)
-    allow_lan = rt.cfg.host not in {"127.0.0.1", "localhost", "::1"}
+    allow_lan = rt.cfg.host not in LOCAL_HOSTS
     expected_token = rt.cfg.token.strip()
 
+    @web.middleware
+    async def security_middleware(request: web.Request, handler):
+        try:
+            if not allow_lan and request.url.host not in LOCAL_HOSTS:
+                raise web.HTTPForbidden()
+            origin = request.headers.get("Origin")
+            if origin and urlsplit(origin).netloc != request.host:
+                raise web.HTTPForbidden()
+            resp = await handler(request)
+        except web.HTTPException as exc:
+            for hk, hv in SECURITY_HEADERS.items():
+                exc.headers.setdefault(hk, hv)
+            raise
+        if not resp.prepared:
+            for hk, hv in SECURITY_HEADERS.items():
+                resp.headers.setdefault(hk, hv)
+        return resp
+
+    app = web.Application(middlewares=[security_middleware])
+    app.cleanup_ctx.append(rt.lifespan)
+
     async def connect(request):
-        origin = request.headers.get("Origin")
-        if not allow_lan and request.url.host not in {"127.0.0.1", "localhost", "::1"}:
-            raise web.HTTPForbidden()
-        if origin and urlsplit(origin).netloc != request.host:
-            raise web.HTTPForbidden()
         if not _check_request_auth(request, expected_token):
             raise web.HTTPUnauthorized()
-        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=32768)
+        ws = web.WebSocketResponse(
+            heartbeat=20,
+            max_msg_size=32768,
+            headers=SECURITY_HEADERS,
+        )
         await ws.prepare(request)
         if rt.busy:
             await ws.close(code=1013, message="已有通话，请先在其他页面挂断".encode())
@@ -753,6 +1085,35 @@ def create_app(args: Any) -> web.Application:
         info = rt.engine_info()
         return web.json_response({"voice": info["voice"], "voices": info["voices"]})
 
+    async def mobile_bundle_file(request: web.Request):
+        if not _check_request_auth(request, expected_token):
+            raise web.HTTPUnauthorized()
+        rel_raw = request.match_info.get("rel_path", "")
+        if not rel_raw or "\x00" in rel_raw:
+            raise web.HTTPNotFound()
+        rel_parts = Path(rel_raw).parts
+        if not rel_parts or any(p in {"", "."} for p in rel_parts):
+            raise web.HTTPNotFound()
+        if any(p == ".." for p in rel_parts):
+            raise web.HTTPForbidden()
+        if not BUNDLE_DIR.is_dir():
+            raise web.HTTPNotFound()
+        bundle_root = BUNDLE_DIR.resolve()
+        cur = BUNDLE_DIR
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise web.HTTPForbidden()
+        candidate = BUNDLE_DIR / rel_raw
+        resolved_unchecked = candidate.resolve(strict=False)
+        try:
+            resolved_unchecked.relative_to(bundle_root)
+        except ValueError:
+            raise web.HTTPForbidden()
+        if resolved_unchecked == bundle_root or not resolved_unchecked.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(resolved_unchecked)
+
     async def index(request):
         return web.FileResponse(WEB_DIR / "index.html")
 
@@ -760,9 +1121,8 @@ def create_app(args: Any) -> web.Application:
     app.router.add_get("/ws", connect)
     app.router.add_get("/api/info", api_info)
     app.router.add_get("/api/voices", api_voices)
+    app.router.add_get("/mobile-bundle/{rel_path:.*}", mobile_bundle_file)
     app.router.add_static("/static/", WEB_DIR)
-    if BUNDLE_DIR.is_dir():
-        app.router.add_static("/mobile-bundle/", BUNDLE_DIR)
     return app
 
 
@@ -777,15 +1137,25 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 for LAN/mobile App)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--token", default="", help="Optional Bearer/query access token")
-    parser.add_argument("--gpu-id", type=int, default=0)
+    parser.add_argument("--gpu-id", type=int, default=0, help="Local GPU device index for TTS / local engine")
+    parser.add_argument("--remote-gpu-id", type=int, default=None, help="Optional remote HIP GPU index over SSH")
     parser.add_argument("--ssh-host", help="Optional remote HIP engine host, e.g. mi250-1")
+    parser.add_argument("--remote-dir", default="~/rwkv-duplex-v4", help="Remote engine root directory over SSH")
+    parser.add_argument("--models-dir", type=Path, default=DuplexConfig().models_dir, help="Local models directory")
     parser.add_argument("--cli-bin", help="Override duplex_v4_cli binary path")
     parser.add_argument("--search", action="store_true", help="Allow model web_search requests")
     parser.add_argument("--model", help="Override RWKV-7 model path (.pth or .rwkvq)")
+    parser.add_argument("--vocab", help="Override RWKV tokenizer vocab file")
+    parser.add_argument("--sensevoice", help="Override SenseVoice encoder .safetensors path")
     parser.add_argument("--ctrl-adapter", help="Override S_ctrl adapter .pth")
     parser.add_argument("--ctrl-miss", help="Override S_ctrl MiSS/NoRA .pth (pass 'none' to disable)")
     parser.add_argument("--content-proj", help="Override S_content projector .pth")
+    parser.add_argument("--content-miss", help="Optional S_content MiSS/NoRA .pth")
+    parser.add_argument("--sv-left-ctx", type=int, default=24)
+    parser.add_argument("--lookahead-lfr", type=int, default=0)
+    parser.add_argument("--cmix-sparse", default="off")
     parser.add_argument("--wkv16", action="store_true", help="Use FP16 WKV states")
+    parser.add_argument("--gpu-embedding", action="store_true", help="Keep emb+ln0 on GPU VRAM")
     parser.add_argument("--no-sv-tp", action="store_true", help="Skip SenseVoice 20-layer tp_encoders")
     parser.add_argument("--sys-prompt-file", help="Custom compact system prompt file")
     parser.add_argument("--voice", default="march7th", help="Initial built-in speaker id")
@@ -798,6 +1168,7 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
 
 def run_server(argv=None) -> int:
+    DshLiveToolExecutor._load_local_env()
     logging.basicConfig(level=logging.INFO)
     args = build_arg_parser().parse_args(argv)
     web.run_app(create_app(args), host=args.host, port=args.port)

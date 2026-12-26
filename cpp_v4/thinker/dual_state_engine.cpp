@@ -23,6 +23,55 @@
 #include <vector>
 
 namespace v4 {
+
+std::string sanitize_utf8(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 <= 0x7Fu) {
+      out.push_back(static_cast<char>(c0));
+      ++i;
+      continue;
+    }
+    if (c0 >= 0xC2u && c0 <= 0xDFu && i + 1 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      if ((c1 & 0xC0u) == 0x80u) {
+        out.append(s, i, 2);
+        i += 2;
+        continue;
+      }
+    } else if (c0 >= 0xE0u && c0 <= 0xEFu && i + 2 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const bool ok1 = (c0 == 0xE0u) ? (c1 >= 0xA0u && c1 <= 0xBFu)
+                     : (c0 == 0xEDu) ? (c1 >= 0x80u && c1 <= 0x9Fu)
+                                     : ((c1 & 0xC0u) == 0x80u);
+      if (ok1 && (c2 & 0xC0u) == 0x80u) {
+        out.append(s, i, 3);
+        i += 3;
+        continue;
+      }
+    } else if (c0 >= 0xF0u && c0 <= 0xF4u && i + 3 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+      const bool ok1 = (c0 == 0xF0u) ? (c1 >= 0x90u && c1 <= 0xBFu)
+                     : (c0 == 0xF4u) ? (c1 >= 0x80u && c1 <= 0x8Fu)
+                                     : ((c1 & 0xC0u) == 0x80u);
+      if (ok1 && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+        out.append(s, i, 4);
+        i += 4;
+        continue;
+      }
+    }
+    ++i;
+  }
+  return out;
+}
+
 namespace {
 
 using rwkv_bf16_training::DeviceBuffer;
@@ -225,11 +274,22 @@ struct HostStateSnapshot {
   }
 };
 
+struct ScopedEngineStream {
+  cudaStream_t s = nullptr;
+  ScopedEngineStream() = default;
+  ~ScopedEngineStream() {
+    if (s) (void)cudaStreamDestroy(s);
+  }
+  ScopedEngineStream(const ScopedEngineStream&) = delete;
+  ScopedEngineStream& operator=(const ScopedEngineStream&) = delete;
+  operator cudaStream_t() const noexcept { return s; }
+};
+
 }  // namespace
 
 struct DualStateDuplexEngine::Impl {
   DualStateConfig cfg;
-  cudaStream_t stream = nullptr;
+  ScopedEngineStream stream;
 
   std::unique_ptr<rwkv7_server::ModelBackend> backend;
   rwkv7_server::TrieTokenizer tokenizer;
@@ -297,7 +357,7 @@ struct DualStateDuplexEngine::Impl {
   std::vector<ConfirmedTurn> history;
 
   explicit Impl(const DualStateConfig& c) : cfg(c) {
-    gpu_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "v4 engine stream");
+    gpu_check(cudaStreamCreateWithFlags(&stream.s, cudaStreamNonBlocking), "v4 engine stream");
 
     if (cfg.system_prompt.empty()) {
       cfg.system_prompt = default_march7th_system_prompt();
@@ -340,8 +400,8 @@ struct DualStateDuplexEngine::Impl {
       setenv("RWKV_GPU_EMBEDDING", "1", 1);
       setenv("RWKV_HIP_GPU_EMB", "1", 1);
     } else {
-      setenv("RWKV_GPU_EMBEDDING", "0", 0);
-      setenv("RWKV_HIP_GPU_EMB", "0", 0);
+      setenv("RWKV_GPU_EMBEDDING", "0", 1);
+      setenv("RWKV_HIP_GPU_EMB", "0", 1);
     }
 #endif
     backend = std::make_unique<rwkv7_server::ModelBackend>(
@@ -351,11 +411,15 @@ struct DualStateDuplexEngine::Impl {
     CtrlHeadConfig hcfg{};
     if (!cfg.ctrl_adapter_pth.empty()) {
       hcfg = CtrlBranchModule::peek_pth_config(cfg.ctrl_adapter_pth);
+      hcfg.use_emo_branch = cfg.use_emo_branch && hcfg.use_emo_branch;
+      hcfg.use_prosody_branch = cfg.use_prosody_branch && hcfg.use_prosody_branch;
+      hcfg.num_agent_states = std::max(hcfg.num_agent_states, kNumAgentStates);
+    } else {
+      hcfg.use_emo_branch = cfg.use_emo_branch;
+      hcfg.use_prosody_branch = cfg.use_prosody_branch;
     }
     hcfg.model_dim = backend->hidden_size();
     if (cfg.ctrl_hidden_dim > 0) hcfg.hidden_dim = cfg.ctrl_hidden_dim;
-    hcfg.use_emo_branch = cfg.use_emo_branch;
-    hcfg.use_prosody_branch = cfg.use_prosody_branch && hcfg.use_prosody_branch;
     hcfg.training_mode = false;
     ctrl = std::make_unique<CtrlBranchModule>(hcfg, 12345);
     if (!cfg.ctrl_adapter_pth.empty()) {
@@ -414,7 +478,7 @@ struct DualStateDuplexEngine::Impl {
         backend->prepare_adapter(s_pre_turn);
       }
     }
-    const std::string sys_block = "System: " + clean_chat_text(cfg.system_prompt) + "\n\n";
+    const std::string sys_block = format_system_prompt_block(cfg.system_prompt);
     const auto sys_toks = encode_i64(tokenizer, sys_block);
     if (cfg.offload_snapshot_states) {
       backend->forward_prefill({sys_toks}, s_confirmed, logits_content);
@@ -453,13 +517,11 @@ struct DualStateDuplexEngine::Impl {
     }
   }
 
-  ~Impl() {
-    if (stream) (void)cudaStreamDestroy(stream);
-  }
+  ~Impl() = default;
 
   void prefill_system_state(const std::string& prompt) {
     cfg.system_prompt = prompt.empty() ? default_march7th_system_prompt() : prompt;
-    const std::string sys_block = "System: " + clean_chat_text(cfg.system_prompt) + "\n\n";
+    const std::string sys_block = format_system_prompt_block(cfg.system_prompt);
     const auto sys_toks = encode_i64(tokenizer, sys_block);
     if (cfg.offload_snapshot_states) {
       s_confirmed = backend->create_state(1);
@@ -510,8 +572,9 @@ struct DualStateDuplexEngine::Impl {
     prev_tc_prob = 0.0f;
     last_decision = CtrlDecision{};
 
-    turn_epoch = 0;
+    ++turn_epoch;
     active_turn_id = 0;
+    active_emotion = "自然";
     turn_active = false;
     active_is_audio_turn = false;
     active_user_text.clear();
@@ -546,9 +609,10 @@ struct DualStateDuplexEngine::Impl {
     const float chunk_sec = static_cast<float>(num_samples) / 16000.0f;
 
     pcm_step_buf.insert(pcm_step_buf.end(), pcm_16k, pcm_16k + num_samples);
-    if (pcm_step_buf.size() > 32000) {
+    constexpr size_t kMaxStepPcmRing = 96ULL * 960ULL;  // matches lfr_buffer max_ring = 96 LFR frames
+    if (pcm_step_buf.size() > kMaxStepPcmRing) {
       pcm_step_buf.erase(pcm_step_buf.begin(),
-                         pcm_step_buf.begin() + static_cast<ptrdiff_t>(pcm_step_buf.size() - 32000));
+                         pcm_step_buf.begin() + static_cast<ptrdiff_t>(pcm_step_buf.size() - kMaxStepPcmRing));
     }
 
     if (user_turn_listen) {
@@ -607,10 +671,21 @@ struct DualStateDuplexEngine::Impl {
     const int buf_len = static_cast<int>(lfr_buffer.size());
     const int win_lo = std::max(0, buf_len - max_keep);
     const int win_len = buf_len - win_lo;
-    const int pool_cnt = std::max(1, std::min(newly_matured - cfg.lookahead_lfr, win_len));
+    const int matured_lfr = newly_matured - cfg.lookahead_lfr;
+    const int pool_cnt = std::max(1, std::min(matured_lfr, win_len));
 
-    // Bit-exact causal 8-dim acoustic prosody on the matured step PCM (leaving lookahead tail intact!)
+    // Bit-exact causal 8-dim acoustic prosody on the matured step PCM (leaving lookahead tail intact!).
+    // If a large burst arrived (`matured_lfr > pool_cnt`), drop stale leading PCM samples so `pcm_step_buf`
+    // stays 100% aligned with the trailing `pool_cnt` LFR frames pooled by SenseVoice!
     const size_t la_samp = static_cast<size_t>(std::max(0, cfg.lookahead_lfr)) * 960;
+    if (matured_lfr > pool_cnt) {
+      const size_t stale_samp = static_cast<size_t>(matured_lfr - pool_cnt) * 960;
+      const size_t need_keep = static_cast<size_t>(pool_cnt) * 960 + la_samp;
+      if (pcm_step_buf.size() > need_keep) {
+        const size_t trim = std::min(stale_samp, pcm_step_buf.size() - need_keep);
+        pcm_step_buf.erase(pcm_step_buf.begin(), pcm_step_buf.begin() + static_cast<ptrdiff_t>(trim));
+      }
+    }
     const size_t avail_samp = (pcm_step_buf.size() > la_samp) ? (pcm_step_buf.size() - la_samp) : pcm_step_buf.size();
     const size_t step_samp = std::min(avail_samp, static_cast<size_t>(pool_cnt) * 960);
     const auto pros8 = compute_step_prosody_8d(
@@ -960,7 +1035,7 @@ struct DualStateDuplexEngine::Impl {
     }
     const size_t nl = text.find('\n');
     if (nl != std::string::npos) text = text.substr(0, nl);
-    return trim_str(text);
+    return sanitize_utf8(trim_str(text));
   }
 
   TurnOutput continue_after_tool(const std::string& tool_name,
@@ -1026,7 +1101,8 @@ struct DualStateDuplexEngine::Impl {
       out.replace(pos, sp.size(), " ");
       pos += 1;
     }
-    res.text = trim_str(out);
+    res.emotion = sanitize_utf8(res.emotion);
+    res.text = sanitize_utf8(trim_str(out));
     return res;
   }
 
@@ -1055,22 +1131,25 @@ struct DualStateDuplexEngine::Impl {
     // Real-time clause streaming state (active only when `on_segment` is set).
     // Strictly waits for `</think>`, guards against `<tool_call>` JSON, extracts `[tone]`,
     // then flushes spoken clauses immediately on sentence/clause boundaries.
+    // Persists `base_seg_idx` across `continue_after_tool` if a transitional pre-tool segment was emitted!
+    const int base_seg_idx = static_cast<int>(active_segments.size());
     bool after_think = false;
     bool tone_parsed = false;
     bool is_probably_tool = false;
     bool stream_aborted = false;
     size_t body_scan_pos = 0;
-    std::string stream_emotion = "自然";
+    std::string stream_emotion = active_emotion;
     std::vector<SpokenSegment> streamed_segs;
     double first_segment_ms = 0.0;
 
     auto emit_stream_piece = [&](const std::string& piece) -> bool {
-      if (piece.empty()) return true;
+      const std::string clean_piece = sanitize_utf8(piece);
+      if (clean_piece.empty()) return true;
       SpokenSegment seg;
       seg.turn_id = active_turn_id;
-      seg.seg_idx = static_cast<int>(streamed_segs.size());
+      seg.seg_idx = base_seg_idx + static_cast<int>(streamed_segs.size());
       seg.emotion = stream_emotion;
-      seg.text = piece;
+      seg.text = clean_piece;
       if (streamed_segs.empty()) {
         first_segment_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
@@ -1108,6 +1187,10 @@ struct DualStateDuplexEngine::Impl {
         if (ch == '[') {
           const size_t rb = raw_gen.find(']', body_scan_pos + 1);
           if (rb == std::string::npos) {
+            if (raw_gen.find('<', body_scan_pos) != std::string::npos) {
+              is_probably_tool = true;
+              return;
+            }
             if (utf8_char_count(raw_gen.substr(body_scan_pos)) <= 6) return;
             tone_parsed = true;
           } else {
@@ -1136,6 +1219,11 @@ struct DualStateDuplexEngine::Impl {
 
       size_t i = body_scan_pos;
       while (i < raw_gen.size()) {
+        // Stop streaming sentence splits immediately as soon as `<` appears in unscanned/candidate text!
+        if (raw_gen[i] == '<') {
+          is_probably_tool = true;
+          return;
+        }
         size_t dl = 0;
         bool is_strong = false;
         for (const char* d : kStrongDelims) {
@@ -1157,13 +1245,18 @@ struct DualStateDuplexEngine::Impl {
         }
         if (dl > 0) {
           const std::string cand = trim_str(raw_gen.substr(body_scan_pos, (i + dl) - body_scan_pos));
+          if (cand.find('<') != std::string::npos) {
+            is_probably_tool = true;
+            return;
+          }
           const size_t n_chars = utf8_char_count(cand);
           // Smooth natural prosody: allow an early comma break ONLY on seg 0 (>=10 chars) for low TTFA,
           // or as a long-runaway safety valve (>=36 chars); for seg 1+, prefer complete sentences (>=6 chars)
           // so TTS does not drop pitch & re-attack mid-sentence!
+          const bool is_very_first = (base_seg_idx == 0 && streamed_segs.empty());
           const size_t min_chars =
-              is_strong ? (streamed_segs.empty() ? 4u : 6u)
-                        : (streamed_segs.empty() ? 10u : 36u);
+              is_strong ? (is_very_first ? 4u : 6u)
+                        : (is_very_first ? 10u : 36u);
           if (n_chars >= min_chars) {
             if (!emit_stream_piece(cand)) return;
             body_scan_pos = i + dl;
@@ -1186,14 +1279,18 @@ struct DualStateDuplexEngine::Impl {
           logits_content, sampler_state, opts);
       ++gen_cnt;
       if (tok == 0 || tok == 261 || tok == 24281) break;
-      raw_gen += tokenizer.decode(tok);
+      const std::string piece = tokenizer.decode(tok);
+      const size_t prev_len = raw_gen.size();
+      raw_gen += piece;
 
       bool stopped = false;
+      bool stopped_on_tool_call = false;
       for (const char* st : kStops) {
         const size_t pos = raw_gen.find(st);
         if (pos != std::string::npos) {
           if (std::strcmp(st, "</tool_call>") == 0) {
             raw_gen = raw_gen.substr(0, pos + std::strlen(st));
+            stopped_on_tool_call = true;
           } else {
             raw_gen = raw_gen.substr(0, pos);
           }
@@ -1202,29 +1299,58 @@ struct DualStateDuplexEngine::Impl {
         }
       }
       try_emit_stream_segments();
-      if (stopped || stream_aborted) break;
+      if (stopped) {
+        if (stopped_on_tool_call && raw_gen.size() > prev_len) {
+          // Sync `s_content` through the closing `</tool_call>` bytes before breaking so
+          // `continue_after_tool` continues from complete `...</tool_call>` recurrent state!
+          if (raw_gen.size() == prev_len + piece.size()) {
+            backend->forward_decode({static_cast<int64_t>(tok)}, s_content, logits_content);
+          } else {
+            const std::string closing_piece = raw_gen.substr(prev_len);
+            const auto tail_ids = encode_i64(tokenizer, closing_piece);
+            if (tail_ids.size() == 1) {
+              backend->forward_decode(tail_ids, s_content, logits_content);
+            } else if (tail_ids.size() > 1) {
+              backend->forward_prefill({tail_ids}, s_content, logits_content);
+            }
+          }
+        }
+        break;
+      }
+      if (stream_aborted) break;
       backend->forward_decode({static_cast<int64_t>(tok)}, s_content, logits_content);
     }
     const auto t2 = std::chrono::steady_clock::now();
 
     TurnOutput out{};
     out.turn_id = active_turn_id;
-    out.raw_output = "<think" + raw_gen;
+    const std::string full_raw = "<think" + raw_gen;
+    out.raw_output = sanitize_utf8(full_raw);
     out.prefill_ms = prefill_ms;
     out.decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     out.generated_tokens = gen_cnt;
     out.audio_tokens = audio_tokens;
     out.zero_asr = zero_asr;
 
-    // Parse <think>...</think> and <tool_call>...</tool_call> or spoken body
-    std::string body = out.raw_output;
-    const size_t end_think = out.raw_output.find("</think>");
+    // Parse <think>...</think> and <tool_call>...</tool_call> or spoken body.
+    // Unclosed `<think>` protection: if `</think>` never closed, store partial reasoning in
+    // `out.think_text` and clear `body` so raw reasoning drafts NEVER leak to TTS or `S_confirmed`!
+    std::string body;
+    const size_t end_think = full_raw.find("</think>");
     if (end_think != std::string::npos) {
-      const size_t gt = out.raw_output.find('>');
+      const size_t gt = full_raw.find('>');
       if (gt != std::string::npos && gt < end_think) {
-        out.think_text = trim_str(out.raw_output.substr(gt + 1, end_think - gt - 1));
+        out.think_text = sanitize_utf8(trim_str(full_raw.substr(gt + 1, end_think - gt - 1)));
       }
-      body = trim_str(out.raw_output.substr(end_think + 8));
+      body = trim_str(full_raw.substr(end_think + 8));
+    } else {
+      const size_t gt = full_raw.find('>');
+      if (gt != std::string::npos) {
+        out.think_text = sanitize_utf8(trim_str(full_raw.substr(gt + 1)));
+      } else if (full_raw.size() > 6) {
+        out.think_text = sanitize_utf8(trim_str(full_raw.substr(6)));
+      }
+      body.clear();
     }
 
     const size_t tc_pos = body.rfind("<tool_call>");
@@ -1239,25 +1365,29 @@ struct DualStateDuplexEngine::Impl {
       std::istringstream iss(inner);
       if (Json::parseFromStream(rb, iss, &obj, &errs) && obj.isObject()) {
         out.is_tool_call = true;
-        out.tool_name = obj.get("name", "").asString();
+        out.tool_name = sanitize_utf8(obj.get("name", "").asString());
         Json::StreamWriterBuilder wb;
         wb["indentation"] = "";
-        out.tool_args_json = Json::writeString(wb, obj.get("arguments", Json::objectValue));
+        out.tool_args_json = sanitize_utf8(Json::writeString(wb, obj.get("arguments", Json::objectValue)));
       }
     }
 
     if (!out.is_tool_call) {
-      out.emotion_tag = extract_tone_tag(body, out.spoken_text);
+      // Defensive guard: if `<tool_call>` appeared malformed without valid JSON, strip from `<` onward
+      const size_t stray_lt = body.find('<');
+      if (stray_lt != std::string::npos) {
+        body = trim_str(body.substr(0, stray_lt));
+      }
+      std::string spoken_raw;
+      out.emotion_tag = extract_tone_tag(body, spoken_raw);
+      out.spoken_text = sanitize_utf8(spoken_raw);
       active_emotion = out.emotion_tag;
-      active_segments.clear();
-      acked_segments.clear();
-      contiguous_acked = 0;
       if (on_segment) {
         if (!stream_aborted) {
           if (after_think && tone_parsed && !is_probably_tool) {
             const size_t safe_pos = std::min(body_scan_pos, raw_gen.size());
             const std::string tail = clean_chat_text(raw_gen.substr(safe_pos));
-            if (!tail.empty()) {
+            if (!tail.empty() && tail.find('<') == std::string::npos) {
               (void)emit_stream_piece(tail);
             }
           }
@@ -1270,23 +1400,38 @@ struct DualStateDuplexEngine::Impl {
           }
         }
         out.segments = streamed_segs;
-        active_segments = streamed_segs;
+        active_segments.insert(active_segments.end(), streamed_segs.begin(), streamed_segs.end());
         out.first_segment_ms = (first_segment_ms > 0.0) ? first_segment_ms : out.decode_ms;
       } else {
         const auto sents = split_spoken_sentences(out.spoken_text);
         for (size_t i = 0; i < sents.size(); ++i) {
+          const std::string clean_s = sanitize_utf8(sents[i]);
+          if (clean_s.empty()) continue;
           SpokenSegment seg;
           seg.turn_id = active_turn_id;
-          seg.seg_idx = static_cast<int>(i);
+          seg.seg_idx = base_seg_idx + static_cast<int>(out.segments.size());
           seg.emotion = out.emotion_tag;
-          seg.text = sents[i];
+          seg.text = clean_s;
           out.segments.push_back(seg);
           active_segments.push_back(seg);
         }
         out.first_segment_ms = out.decode_ms;
       }
+      while (acked_segments.count(contiguous_acked) &&
+             contiguous_acked < static_cast<int>(active_segments.size())) {
+        ++contiguous_acked;
+      }
     } else {
-      out.first_segment_ms = out.decode_ms;
+      if (!streamed_segs.empty()) {
+        out.segments = streamed_segs;
+        if (active_segments.empty()) active_emotion = stream_emotion;
+        active_segments.insert(active_segments.end(), streamed_segs.begin(), streamed_segs.end());
+        while (acked_segments.count(contiguous_acked) &&
+               contiguous_acked < static_cast<int>(active_segments.size())) {
+          ++contiguous_acked;
+        }
+      }
+      out.first_segment_ms = (first_segment_ms > 0.0) ? first_segment_ms : out.decode_ms;
     }
     return out;
   }

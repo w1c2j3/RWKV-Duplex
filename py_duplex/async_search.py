@@ -101,7 +101,7 @@ def _http_get_json(url: str, timeout: float = 4.5) -> dict:
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        return json.loads(resp.read(512 * 1024).decode("utf-8", errors="replace"))
 
 
 def _fetch_weather(city: str) -> str:

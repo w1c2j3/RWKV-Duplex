@@ -2,15 +2,16 @@
 
 Supports:
   - Custom multi-speaker `Qwen3-TTS-12Hz-0.6B-Anime8` (O(1) speaker switching, 4-frame CUDA-Graph streaming,
-    4 ms cosine inter-chunk crossfade for click-free boundaries)
+    4 ms zero-loss C0/C1 cosine boundary smoothing for click-free, phase-intact streaming)
   - `Qwen3-TTS-12Hz-{0.6B,1.7B}-Base` zero-shot ICL cloning (cached studio anchor prompt)
   - `ZipVoice-Distill` INT8 ONNX on CPU (0 MiB GPU VRAM fallback)
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
-import wave
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,9 +19,11 @@ import numpy as np
 import torch
 
 from py_duplex.audio_utils import (
+    CROSSFADE_SAMPLES,
     SR_AUDIO,
-    crossfade_chunks,
+    load_wav_mono,
     resample_linear,
+    smooth_chunk_boundary,
     trim_silence,
 )
 from py_duplex.config import ROOT
@@ -35,7 +38,11 @@ VIVIAN_REF = (
     ROOT / "build/v4_inputs/vivian.wav",
     "今天的天气真好，我们一起去江边走走吧，顺便拍几张照片。",
 )
-CROSSFADE_SAMPLES = int(0.004 * SR_AUDIO)  # 4 ms @ 24 kHz = 96 samples
+_SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-9]")
+
+
+def _has_speakable_text(text: str) -> bool:
+    return bool(text and _SPEAKABLE_RE.search(text))
 
 
 def tts_path(models_dir: Path, variant: str, tts_size: str = "1.7B") -> str:
@@ -59,6 +66,7 @@ class AssistantSynth:
         tts_model: Optional[str] = None,
     ) -> None:
         self.bank = MARCH7TH_VOICE_BANK if voice == "march7th" else {"neutral": VIVIAN_REF}
+        self.device = device
         self.tts_backend = tts_backend
         self.tts_size = tts_size
         self.chunk_size = max(0, int(chunk_size))
@@ -78,6 +86,10 @@ class AssistantSynth:
             return
 
         self._init_qwen(models_dir, device, voice, tts_size, max_seq_len, tts_model)
+
+    def _sync_cuda(self) -> None:
+        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.device)
 
     def _init_zipvoice(self, models_dir: Path, voice: str) -> None:
         import sherpa_onnx
@@ -105,11 +117,7 @@ class AssistantSynth:
         if not ref_path.is_file():
             ref_path = zdir / "ref_nahida_24k.wav"
             self.anchor_txt = "在以前的研究里。"
-        with wave.open(str(ref_path), "rb") as wf:
-            ch, sr_a, nf = wf.getnchannels(), wf.getframerate(), wf.getnframes()
-            raw = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float32) / 32768.0
-            if ch > 1:
-                raw = raw[0::ch]
+        raw, sr_a = load_wav_mono(ref_path)
         self._zipvoice_ref_samples = resample_linear(raw, sr_a, SR_AUDIO).tolist()
         self._zipvoice_ref_sr = SR_AUDIO
         lbl, tag = voice_display_label(voice)
@@ -127,6 +135,9 @@ class AssistantSynth:
         tts_model: Optional[str],
     ) -> None:
         from faster_qwen3_tts import FasterQwen3TTS
+
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            torch.cuda.set_device(device)
 
         if tts_model:
             model_ref = tts_model
@@ -191,22 +202,21 @@ class AssistantSynth:
                 repetition_penalty=1.05,
             )
             if self.chunk_size > 0 and hasattr(self.model, "generate_custom_voice_streaming"):
-                for _ in self.model.generate_custom_voice_streaming(**warm_kw, chunk_size=self.chunk_size):
-                    pass
+                with contextlib.closing(
+                    self.model.generate_custom_voice_streaming(**warm_kw, chunk_size=self.chunk_size)
+                ) as warm_gen:
+                    for _ in warm_gen:
+                        pass
             else:
                 self.model.generate_custom_voice(**warm_kw)
-            torch.cuda.synchronize()
+            self._sync_cuda()
             print(
                 f"[tts] Ready CustomVoice ({len(self._voices)} speakers, active={self.active_speaker}, chunk_size={self.chunk_size})!",
                 flush=True,
             )
             return
 
-        with wave.open(self.anchor_wav, "rb") as wf:
-            ch, sr_a, nf = wf.getnchannels(), wf.getframerate(), wf.getnframes()
-            raw = np.frombuffer(wf.readframes(nf), dtype=np.int16).astype(np.float32) / 32768.0
-            if ch > 1:
-                raw = raw[0::ch]
+        raw, sr_a = load_wav_mono(self.anchor_wav)
         anc_24k = resample_linear(raw, sr_a, SR_AUDIO)
         self.anchor_spk_emb = self.model.model.model.extract_speaker_embedding(anc_24k, SR_AUDIO)
         try:
@@ -239,19 +249,26 @@ class AssistantSynth:
             warm_kw["ref_audio"] = self.anchor_wav
             warm_kw["ref_text"] = self.anchor_txt
         if self.chunk_size > 0 and hasattr(self.model, "generate_voice_clone_streaming"):
-            for _ in self.model.generate_voice_clone_streaming(**warm_kw, chunk_size=self.chunk_size):
-                pass
+            with contextlib.closing(
+                self.model.generate_voice_clone_streaming(**warm_kw, chunk_size=self.chunk_size)
+            ) as warm_gen:
+                for _ in warm_gen:
+                    pass
         else:
             self.model.generate_voice_clone(**warm_kw)
-        torch.cuda.synchronize()
+        self._sync_cuda()
         print(f"[tts] Ready (chunk_size={self.chunk_size})!", flush=True)
 
     def available_voices(self) -> List[Dict[str, str]]:
         return list(self._voices)
 
+    def has_voice(self, voice_id: str) -> bool:
+        vid = (voice_id or "").strip().lower()
+        return bool(vid) and any(v["id"] == vid for v in self._voices)
+
     def set_voice(self, voice_id: str) -> bool:
         vid = (voice_id or "").strip().lower()
-        if any(v["id"] == vid for v in self._voices):
+        if self.has_voice(vid):
             self.active_speaker = vid
             return True
         return False
@@ -311,16 +328,17 @@ class AssistantSynth:
         add_tail_pause_s: float = 0.115,
         cancel_ev: Any = None,
     ):
-        """True sub-segment streaming TTS generator with 4 ms cosine chunk-boundary crossfade.
+        """True sub-segment streaming TTS generator with zero-loss C0/C1 boundary smoothing.
 
         Yields `(chunk_f32_24k, is_last, full_raw_24k_or_none, clean_txt)`.
         """
         emo_key = EMOTION_MAP.get(seg.get("emotion", "自然"), "neutral")
-        _, clean_txt = parse_emotion_and_clean(seg["text"], default_emotion=emo_key)
-        if not clean_txt.strip():
-            clean_txt = seg["text"].strip()
-        if not clean_txt:
+        _, clean_txt = parse_emotion_and_clean(str(seg.get("text", "")), default_emotion=emo_key)
+        if not _has_speakable_text(clean_txt):
             return
+
+        if torch.cuda.is_available() and self.tts_backend != "zipvoice" and str(self.device).startswith("cuda"):
+            torch.cuda.set_device(self.device)
 
         if self.tts_backend == "zipvoice":
             aud = self._zipvoice_tts.generate(
@@ -372,12 +390,10 @@ class AssistantSynth:
             gen = self.model.generate_voice_clone_streaming(**gen_kw, chunk_size=self.chunk_size)
 
         raw_parts: List[np.ndarray] = []
-        first_emitted = False
-        pending_tail: Optional[np.ndarray] = None
-        xf = CROSSFADE_SAMPLES
+        prev_last: Optional[float] = None
 
-        try:
-            for audio_chunk, sr, _timing in gen:
+        with contextlib.closing(gen) as stream:
+            for audio_chunk, sr, _timing in stream:
                 if cancel_ev is not None and cancel_ev.is_set():
                     return
                 arr = np.asarray(audio_chunk, dtype=np.float32).reshape(-1)
@@ -386,63 +402,54 @@ class AssistantSynth:
                 c_24k = resample_linear(arr, int(sr), SR_AUDIO)
                 raw_parts.append(c_24k)
                 out = c_24k.copy()
-                if not first_emitted:
+                if prev_last is None:
                     idx = np.where(np.abs(out) >= 0.004)[0]
                     if len(idx) > 0:
                         lo = max(0, int(idx[0]) - int(0.025 * SR_AUDIO))
                         out = out[lo:]
+                    if len(out) == 0:
+                        continue
                     out = np.clip(out * 0.85, -0.94, 0.94).astype(np.float32)
                     fn = min(len(out) // 4, int(0.006 * SR_AUDIO))
                     if fn > 4:
                         ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
                         out[:fn] *= ramp
-                    first_emitted = True
                 else:
                     out = np.clip(out * 0.85, -0.94, 0.94).astype(np.float32)
-                    if pending_tail is not None and len(pending_tail) > 1:
-                        out = crossfade_chunks(pending_tail, out)
-                        pending_tail = None
+                    out = smooth_chunk_boundary(prev_last, out, CROSSFADE_SAMPLES)
 
-                if len(out) > xf * 2:
-                    emit_chunk = out[:-xf]
-                    pending_tail = out[-xf:].copy()
-                    yield emit_chunk, False, None, clean_txt
-                elif len(out) > 0:
-                    pending_tail = out.copy() if pending_tail is None else np.concatenate([pending_tail, out])
-        finally:
-            gen.close()
+                prev_last = float(out[-1])
+                yield out, False, None, clean_txt
 
         if cancel_ev is not None and cancel_ev.is_set():
             return
-        if not raw_parts:
+        if not raw_parts or prev_last is None:
             return
 
         full_raw = np.concatenate(raw_parts).astype(np.float32)
-        tail_parts: List[np.ndarray] = []
-        last_sample = 0.0
-        if pending_tail is not None and len(pending_tail) > 0:
-            tail_parts.append(pending_tail)
-            last_sample = float(pending_tail[-1])
         fade_n = int(0.010 * SR_AUDIO)
         tail_ramp = (
-            last_sample
+            prev_last
             * 0.5
             * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
         ).astype(np.float32)
         pause_n = max(int(0.004 * SR_AUDIO), int(round(add_tail_pause_s * SR_AUDIO)))
-        tail_parts.extend([tail_ramp, np.zeros(pause_n, dtype=np.float32)])
-        yield np.concatenate(tail_parts).astype(np.float32), True, full_raw, clean_txt
+        tail_chunk = np.concatenate([tail_ramp, np.zeros(pause_n, dtype=np.float32)]).astype(np.float32)
+        yield tail_chunk, True, full_raw, clean_txt
 
     def iter_turn_segments(self, segments: List[Dict[str, Any]]):
         """Yields each synthesized 24 kHz segment upon completion (blocking-per-segment fallback)."""
+        if torch.cuda.is_available() and self.tts_backend != "zipvoice" and str(self.device).startswith("cuda"):
+            torch.cuda.set_device(self.device)
         prev_raw: Optional[np.ndarray] = None
         prev_txt: str = ""
         n_segs = len(segments)
         for idx, seg in enumerate(segments):
             emo_key = EMOTION_MAP.get(seg.get("emotion", "自然"), "neutral")
-            _, clean_txt = parse_emotion_and_clean(seg["text"], default_emotion=emo_key)
-            if not clean_txt.strip():
-                clean_txt = seg["text"].strip()
+            _, clean_txt = parse_emotion_and_clean(str(seg.get("text", "")), default_emotion=emo_key)
+            if not _has_speakable_text(clean_txt):
+                yield np.zeros(0, dtype=np.float32)
+                continue
             if self.tts_backend == "zipvoice":
                 aud = self._zipvoice_tts.generate(
                     clean_txt,
