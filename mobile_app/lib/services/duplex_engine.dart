@@ -114,8 +114,9 @@ class FinishTurnEvent extends DuplexEvent {
 }
 
 class VoiceChangedEvent extends DuplexEvent {
-  const VoiceChangedEvent(this.voiceId);
+  const VoiceChangedEvent(this.voiceId, {this.contextReset = false});
   final String voiceId;
+  final bool contextReset;
 }
 
 class EngineNoticeEvent extends DuplexEvent {

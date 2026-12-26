@@ -1,38 +1,40 @@
 import 'dart:math';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models/duplex_models.dart';
 
-/// 60fps Full-Duplex Visual Stage:
+/// Isolated repaint controller for the 60/120fps visual stage so canvas animations
+/// never trigger whole-page `StatefulWidget.setState` rebuilds.
+class StageVisualController extends ChangeNotifier {
+  double timeSec = 0.0;
+  StageVisualMode mode = StageVisualMode.idle;
+  bool showWaveform = false;
+  double userLevel = 0.0;
+  double aiLevel = 0.0;
+  List<double> userWave = List<double>.filled(32, 0.0);
+  List<double> aiWave = List<double>.filled(32, 0.0);
+  Color voiceAccent = const Color(0xFFFF7EB6);
+  double bargeFlash = 0.0;
+
+  void notify() {
+    notifyListeners();
+  }
+}
+
+/// Full-Duplex Visual Stage driven by [StageVisualController]:
 /// - Mode A: Fluid Organic Reactive Orb (inspired by Moshi / GPT-4o Realtime / Gemini Live)
 /// - Mode B: Mirrored Dual-Track Live Oscilloscope (YOU 16 kHz cyan / AI 24 kHz character-tinted)
 class DuplexStagePainter extends CustomPainter {
   DuplexStagePainter({
-    required this.timeSec,
-    required this.mode,
-    required this.showWaveform,
-    required this.userLevel,
-    required this.aiLevel,
-    required this.userWave,
-    required this.aiWave,
-    required this.voiceAccent,
-    required this.bargeFlash,
-  });
+    required this.controller,
+  }) : super(repaint: controller);
 
-  final double timeSec;
-  final StageVisualMode mode;
-  final bool showWaveform;
-  final double userLevel;
-  final double aiLevel;
-  final List<double> userWave;
-  final List<double> aiWave;
-  final Color voiceAccent;
-  final double bargeFlash;
+  final StageVisualController controller;
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (showWaveform) {
+    if (controller.showWaveform) {
       _paintWaveform(canvas, size);
     } else {
       _paintOrb(canvas, size);
@@ -40,21 +42,22 @@ class DuplexStagePainter extends CustomPainter {
   }
 
   Color _primaryColor() {
-    if (bargeFlash > 0.1 || mode == StageVisualMode.barge) {
+    final mode = controller.mode;
+    if (controller.bargeFlash > 0.1 || mode == StageVisualMode.barge) {
       return const Color(0xFFFF5C77);
     }
     return switch (mode) {
       StageVisualMode.idle => const Color(0xFF4F8CFF),
       StageVisualMode.listening => const Color(0xFF38BDF8),
       StageVisualMode.thinking => const Color(0xFFA78BFA),
-      StageVisualMode.speaking => voiceAccent,
+      StageVisualMode.speaking => controller.voiceAccent,
       StageVisualMode.overlap => const Color(0xFFF59E0B),
       StageVisualMode.barge => const Color(0xFFFF5C77),
     };
   }
 
   Color _secondaryColor() {
-    return switch (mode) {
+    return switch (controller.mode) {
       StageVisualMode.idle => const Color(0xFF2DD4BF),
       StageVisualMode.listening => const Color(0xFF22D3EE),
       StageVisualMode.thinking => const Color(0xFF60A5FA),
@@ -65,8 +68,11 @@ class DuplexStagePainter extends CustomPainter {
   }
 
   void _paintOrb(Canvas canvas, Size size) {
+    final timeSec = controller.timeSec;
+    final mode = controller.mode;
+    final bargeFlash = controller.bargeFlash;
     final center = Offset(size.width / 2, size.height / 2);
-    final energy = max(userLevel, aiLevel).clamp(0.0, 1.0);
+    final energy = max(controller.userLevel, controller.aiLevel).clamp(0.0, 1.0);
     final baseR = min(size.width, size.height) * 0.255 + energy * 18.0;
     final c1 = _primaryColor();
     final c2 = _secondaryColor();
@@ -157,7 +163,7 @@ class DuplexStagePainter extends CustomPainter {
 
   void _paintWaveform(Canvas canvas, Size size) {
     final midY = size.height / 2;
-    final padX = 14.0;
+    const padX = 14.0;
     final usableW = max(1.0, size.width - padX * 2);
     final maxAmp = size.height * 0.38;
 
@@ -170,27 +176,27 @@ class DuplexStagePainter extends CustomPainter {
     // Upper track: YOU · 16 kHz (cyan)
     _drawTrackBars(
       canvas: canvas,
-      bins: userWave,
+      bins: controller.userWave,
       padX: padX,
       usableW: usableW,
       midY: midY,
       maxAmp: maxAmp,
       direction: -1,
       color: const Color(0xFF38BDF8),
-      fallbackLevel: userLevel,
+      fallbackLevel: controller.userLevel,
     );
 
     // Lower track: AI · 24 kHz (character accent)
     _drawTrackBars(
       canvas: canvas,
-      bins: aiWave,
+      bins: controller.aiWave,
       padX: padX,
       usableW: usableW,
       midY: midY,
       maxAmp: maxAmp,
       direction: 1,
-      color: bargeFlash > 0.1 ? const Color(0xFFFF5C77) : voiceAccent,
-      fallbackLevel: aiLevel,
+      color: controller.bargeFlash > 0.1 ? const Color(0xFFFF5C77) : controller.voiceAccent,
+      fallbackLevel: controller.aiLevel,
     );
   }
 
@@ -205,6 +211,7 @@ class DuplexStagePainter extends CustomPainter {
     required Color color,
     required double fallbackLevel,
   }) {
+    final timeSec = controller.timeSec;
     final count = bins.isNotEmpty ? bins.length : 32;
     final step = usableW / count;
     final barW = max(2.2, step * 0.56);
@@ -229,5 +236,6 @@ class DuplexStagePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant DuplexStagePainter oldDelegate) => true;
+  bool shouldRepaint(covariant DuplexStagePainter oldDelegate) =>
+      oldDelegate.controller != controller;
 }

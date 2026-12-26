@@ -14,6 +14,8 @@
 	<string>用于连接局域网内的 RWKV-7 语音服务或同步离线语音包</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>

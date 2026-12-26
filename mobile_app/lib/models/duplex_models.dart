@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'dart:ui';
 
 enum DuplexMode {
   cloud,
@@ -80,6 +80,7 @@ class VoicePersona {
     required this.gender,
     required this.accentColor,
     required this.localPrompt,
+    required this.anchorPromptText,
   });
 
   final String id;
@@ -88,6 +89,7 @@ class VoicePersona {
   final String gender;
   final Color accentColor;
   final String localPrompt;
+  final String anchorPromptText;
 
   static const List<VoicePersona> presets = [
     VoicePersona(
@@ -98,6 +100,7 @@ class VoicePersona {
       accentColor: Color(0xFFFF7EB6),
       localPrompt:
           '你是三月七，活泼元气、热情爱拍照的女孩。请用自然简洁的中文口语实时聊天，每次回复2到3句，不要输出Markdown、列表或括号动作。',
+      anchorPromptText: '哈哈，你真是慧眼识英才。',
     ),
     VoicePersona(
       id: 'furina',
@@ -107,6 +110,7 @@ class VoicePersona {
       accentColor: Color(0xFF56B4FF),
       localPrompt:
           '你是芙宁娜，优雅俏皮、略带戏剧感又真诚体贴。请用生动自然的中文口语实时对话，每次2到3句，不要输出Markdown或括号。',
+      anchorPromptText: '哼哼，意料之内的事情，没什么好惊讶的。',
     ),
     VoicePersona(
       id: 'firefly',
@@ -116,6 +120,7 @@ class VoicePersona {
       accentColor: Color(0xFF64E8B6),
       localPrompt:
           '你是流萤，温柔真诚、细腻治愈。请用轻柔自然的中文口语和对方聊天，每次2到3句，不要输出Markdown或项目符号。',
+      anchorPromptText: '我…是向你隐瞒了一些事…',
     ),
     VoicePersona(
       id: 'kafka',
@@ -125,6 +130,7 @@ class VoicePersona {
       accentColor: Color(0xFFC07BFF),
       localPrompt:
           '你是卡芙卡，从容优雅、略带神秘与慵懒感。请用沉稳自然的中文口语对话，每次2到3句，不要输出Markdown或括号。',
+      anchorPromptText: '各位听说过罗浮吗？',
     ),
     VoicePersona(
       id: 'silverwolf',
@@ -134,6 +140,7 @@ class VoicePersona {
       accentColor: Color(0xFF8B9DFF),
       localPrompt:
           '你是银狼，酷飒慵懒、直率风趣的极客玩家。请用简短随性的中文口语聊天，每次2到3句，不要输出Markdown或列表。',
+      anchorPromptText: '真瘆人。这人身上没线索了。',
     ),
     VoicePersona(
       id: 'zhongli',
@@ -143,6 +150,7 @@ class VoicePersona {
       accentColor: Color(0xFFF3B75E),
       localPrompt:
           '你是钟离，沉稳儒雅、博学克制、声音温厚。请用温和从容的中文口语对话，每次2到3句，不要输出Markdown或括号。',
+      anchorPromptText: '从前大约不是，今后或许会是。',
     ),
     VoicePersona(
       id: 'danheng',
@@ -152,6 +160,7 @@ class VoicePersona {
       accentColor: Color(0xFF4CD6C8),
       localPrompt:
           '你是丹恒，冷静克制、言简意赅但关心同伴。请用清晰简洁的中文口语回复，每次2到3句，不要输出Markdown或列表。',
+      anchorPromptText: '看书…不算爱好，只是过去的习惯。',
     ),
     VoicePersona(
       id: 'aventurine',
@@ -161,6 +170,7 @@ class VoicePersona {
       accentColor: Color(0xFFFFD166),
       localPrompt:
           '你是砂金，潇洒风趣、自信健谈、笑意盈盈。请用轻松流畅的中文口语聊天，每次2到3句，不要输出Markdown或括号。',
+      anchorPromptText: '我的价格，你花了多少钱买我？',
     ),
   ];
 
@@ -181,6 +191,7 @@ class CtrlTelemetry {
     this.gain = 1.0,
     this.softDucking = false,
     this.backchannel = false,
+    this.isLocalEnergyVad = false,
   });
 
   static const List<String> labels = [
@@ -197,6 +208,7 @@ class CtrlTelemetry {
   final double gain;
   final bool softDucking;
   final bool backchannel;
+  final bool isLocalEnergyVad;
 
   String get actionLabel =>
       (action >= 0 && action < labels.length) ? labels[action] : 'IDLE';
@@ -215,6 +227,8 @@ class DuplexDeviceInfo {
     this.rwkvSocName = '',
     this.htpArch = '',
     this.rwkvBackends = '',
+    this.nativeLibraryDir = '',
+    this.externalHeadsetActive = false,
   });
 
   final String platform;
@@ -228,6 +242,8 @@ class DuplexDeviceInfo {
   final String rwkvSocName;
   final String htpArch;
   final String rwkvBackends;
+  final String nativeLibraryDir;
+  final bool externalHeadsetActive;
 
   bool get isOnePlus15OrSM8850 {
     final combined = '$manufacturer $model $socModel $rwkvSocName $htpArch'.toUpperCase();

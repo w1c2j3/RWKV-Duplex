@@ -1,5 +1,7 @@
 package com.rwkv.duplex.rwkv_duplex_app
 
+import android.Manifest
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,13 +9,23 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 
 /**
  * Foreground microphone service keeping full-duplex voice sessions alive
  * while the screen is locked or backgrounded on Android 10–15 (OnePlus OxygenOS/ColorOS).
+ *
+ * Hardened against Android 14/15 `ForegroundServiceDidNotStartInTimeException` and
+ * `SecurityException` on background/unpermissioned microphone FGS starts, with bounded
+ * `PARTIAL_WAKE_LOCK` and low-latency `WifiLock` management.
  */
 class DuplexCallService : Service() {
     companion object {
@@ -21,44 +33,116 @@ class DuplexCallService : Service() {
         private const val NOTIFICATION_ID = 7015
         private const val ACTION_START = "com.rwkv.duplex.START_CALL"
         private const val ACTION_STOP = "com.rwkv.duplex.STOP_CALL"
+        private const val MAX_WAKE_LOCK_MS = 4L * 60L * 60L * 1000L // Bounded 4-hour safety cap
 
-        fun start(context: Context, subtitle: String = "全双工语音通话进行中") {
-            val intent = Intent(context, DuplexCallService::class.java).apply {
+        private val stateLock = Any()
+        private var startPending = false
+        private var stopRequested = false
+        private var activeInstance: DuplexCallService? = null
+
+        private fun isActivityForegroundStarted(activity: Activity): Boolean {
+            if (activity.isFinishing || activity.isDestroyed) return false
+            val owner = activity as? LifecycleOwner ?: return true
+            return owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        }
+
+        fun start(activity: Activity, subtitle: String = "全双工语音通话进行中"): Boolean {
+            val hasMicPerm = ContextCompat.checkSelfPermission(
+                activity,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasMicPerm || !isActivityForegroundStarted(activity)) {
+                return false
+            }
+
+            synchronized(stateLock) {
+                stopRequested = false
+                if (activeInstance != null || startPending) {
+                    return true
+                }
+                startPending = true
+            }
+
+            val appCtx = activity.applicationContext
+            val intent = Intent(appCtx, DuplexCallService::class.java).apply {
                 action = ACTION_START
                 putExtra("subtitle", subtitle)
             }
-            try {
+            return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
+                    appCtx.startForegroundService(intent)
                 } else {
-                    context.startService(intent)
+                    appCtx.startService(intent)
                 }
+                true
             } catch (_: Throwable) {
-                // Non-fatal if background launch restrictions apply
+                synchronized(stateLock) {
+                    startPending = false
+                }
+                false
             }
         }
 
         fun stop(context: Context) {
-            try {
-                val intent = Intent(context, DuplexCallService::class.java).apply {
-                    action = ACTION_STOP
+            var instanceToStop: DuplexCallService? = null
+            var shouldCallStopService = false
+            synchronized(stateLock) {
+                stopRequested = true
+                if (startPending && activeInstance == null) {
+                    // startForegroundService() is already in flight! Let onStartCommand call
+                    // startForeground() first and then immediately stopSelf() to avoid
+                    // ForegroundServiceDidNotStartInTimeException on Android 12–15.
+                    return
                 }
-                context.stopService(intent)
-            } catch (_: Throwable) {
+                instanceToStop = activeInstance
+                shouldCallStopService = instanceToStop != null
             }
+
+            if (instanceToStop != null) {
+                instanceToStop.shutdownGracefully()
+            } else if (shouldCallStopService) {
+                try {
+                    context.applicationContext.stopService(
+                        Intent(context.applicationContext, DuplexCallService::class.java),
+                    )
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        synchronized(stateLock) {
+            activeInstance = this
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        val subtitle = intent?.getStringExtra("subtitle") ?: "全双工语音通话进行中"
+        // Always promote to foreground first so Android's startForegroundService contract is met
+        val promoted = promoteToForeground(subtitle)
+
+        val immediateStop = synchronized(stateLock) {
+            startPending = false
+            activeInstance = this
+            !promoted || intent?.action == ACTION_STOP || stopRequested
+        }
+
+        if (immediateStop) {
+            shutdownGracefully()
             return START_NOT_STICKY
         }
 
-        val subtitle = intent?.getStringExtra("subtitle") ?: "全双工语音通话进行中"
+        acquireLocks()
+        return START_NOT_STICKY
+    }
+
+    private fun promoteToForeground(subtitle: String): Boolean {
         ensureChannel()
 
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
@@ -90,7 +174,7 @@ class DuplexCallService : Service() {
             }
             .build()
 
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 startForeground(
                     NOTIFICATION_ID,
@@ -100,10 +184,88 @@ class DuplexCallService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            true
         } catch (_: Throwable) {
-            // Permission may not yet be granted; audio capture still runs in foreground activity
+            false
         }
-        return START_NOT_STICKY
+    }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "rwkv_duplex:CallWakeLock",
+                ).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld != true) {
+                wakeLock?.acquire(MAX_WAKE_LOCK_MS)
+            }
+        } catch (_: Throwable) {}
+
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "rwkv_duplex:LowLatencyWifiLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld != true) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseLocks() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Throwable) {}
+        wakeLock = null
+
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (_: Throwable) {}
+        wifiLock = null
+    }
+
+    private fun shutdownGracefully() {
+        releaseLocks()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {}
+        synchronized(stateLock) {
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            startPending = false
+        }
+        try {
+            stopSelf()
+        } catch (_: Throwable) {}
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        synchronized(stateLock) {
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            startPending = false
+        }
+        super.onDestroy()
     }
 
     private fun ensureChannel() {

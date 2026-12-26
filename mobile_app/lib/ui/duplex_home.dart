@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/duplex_models.dart';
@@ -21,7 +22,8 @@ class DuplexHomePage extends StatefulWidget {
   State<DuplexHomePage> createState() => _DuplexHomePageState();
 }
 
-class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProviderStateMixin {
+class _DuplexHomePageState extends State<DuplexHomePage>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const _prefServerUrl = 'rwkv_duplex_server_url';
   static const _prefAuthToken = 'rwkv_duplex_auth_token';
   static const _prefVoiceId = 'rwkv_duplex_voice_id';
@@ -32,10 +34,12 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
   final LocalModelManager _modelManager = LocalModelManager();
   final TextEditingController _textCtrl = TextEditingController();
   final ScrollController _chatScroll = ScrollController();
+  final StageVisualController _stageNotifier = StageVisualController();
 
   late final Ticker _ticker;
-  double _animTimeSec = 0.0;
-  double _bargeFlash = 0.0;
+  Duration? _lastTickElapsed;
+  bool _appInForeground = true;
+  bool _bargeButtonHighlighted = false;
 
   DuplexMode _mode = DuplexMode.cloud;
   StageVisualMode _stageMode = StageVisualMode.idle;
@@ -59,14 +63,11 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
   double? _tokensPerSec;
   double? _parity;
   int _turnsCount = 0;
+  double _lastAppliedGain = 1.0;
+  int _callAttemptId = 0;
 
   DuplexDeviceInfo _deviceInfo = const DuplexDeviceInfo();
   CtrlTelemetry _ctrl = const CtrlTelemetry();
-
-  double _userLevel = 0.0;
-  double _aiLevel = 0.0;
-  List<double> _userWave = List<double>.filled(32, 0.0);
-  List<double> _aiWave = List<double>.filled(32, 0.0);
 
   final List<ChatMessage> _messages = <ChatMessage>[];
   ChatMessage? _activeTurnMsg;
@@ -88,21 +89,82 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
   @override
   void initState() {
     super.initState();
-    _ticker = createTicker((elapsed) {
-      final t = elapsed.inMicroseconds / 1e6;
-      final dt = max(0.0, t - _animTimeSec);
-      _animTimeSec = t;
-      if (_bargeFlash > 0) {
-        _bargeFlash = max(0.0, _bargeFlash - dt * 2.4);
-      }
-      if (!_connected) {
-        _userLevel *= 0.9;
-        _aiLevel *= 0.9;
-      }
-      if (mounted) setState(() {});
-    })..start();
+    WidgetsBinding.instance.addObserver(this);
+    _stageNotifier.voiceAccent = _currentVoice.accentColor;
 
+    _ticker = createTicker(_onTick);
     _bootstrap();
+  }
+
+  void _onTick(Duration elapsed) {
+    final prev = _lastTickElapsed;
+    _lastTickElapsed = elapsed;
+    final dt = prev == null
+        ? 0.016
+        : max(0.0, (elapsed - prev).inMicroseconds / 1e6).clamp(0.0, 0.1);
+    _stageNotifier.timeSec += dt;
+
+    if (_stageNotifier.bargeFlash > 0) {
+      _stageNotifier.bargeFlash = max(0.0, _stageNotifier.bargeFlash - dt * 2.4);
+      final nowHigh = _stageNotifier.bargeFlash > 0.1;
+      if (nowHigh != _bargeButtonHighlighted && mounted) {
+        setState(() => _bargeButtonHighlighted = nowHigh);
+      }
+    }
+
+    if (!_connected) {
+      _stageNotifier.userLevel *= 0.88;
+      _stageNotifier.aiLevel *= 0.88;
+    }
+
+    _stageNotifier.mode = _stageMode;
+    _stageNotifier.showWaveform = _showWaveform;
+    _stageNotifier.voiceAccent = _currentVoice.accentColor;
+    _stageNotifier.notify();
+
+    // Pause 120Hz ticker automatically when idle & fully decayed to save battery
+    final idleAndDecayed = !_connected &&
+        !_connecting &&
+        _stageMode == StageVisualMode.idle &&
+        _stageNotifier.bargeFlash <= 0.001 &&
+        _stageNotifier.userLevel < 0.002 &&
+        _stageNotifier.aiLevel < 0.002;
+    if (idleAndDecayed || !_appInForeground) {
+      _pauseTicker();
+    }
+  }
+
+  void _ensureTickerRunning() {
+    if (!_appInForeground || !mounted) return;
+    if (!_ticker.isActive) {
+      _lastTickElapsed = null;
+      _ticker.start();
+    }
+  }
+
+  void _pauseTicker() {
+    if (_ticker.isActive) {
+      _ticker.stop();
+    }
+    _lastTickElapsed = null;
+  }
+
+  void _syncStageNotifier() {
+    _stageNotifier.mode = _stageMode;
+    _stageNotifier.showWaveform = _showWaveform;
+    _stageNotifier.voiceAccent = _currentVoice.accentColor;
+    _stageNotifier.notify();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
+    _appInForeground = foreground;
+    if (!foreground) {
+      _pauseTicker();
+    } else if (_connected || _connecting || _stageNotifier.bargeFlash > 0.01) {
+      _ensureTickerRunning();
+    }
   }
 
   Future<void> _bootstrap() async {
@@ -122,6 +184,7 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
           if (savedMode == 'local') _mode = DuplexMode.local;
           _preferredLocalWeight = savedWeight;
         });
+        _syncStageNotifier();
       }
     } catch (_) {
       // SharedPreferences may be unavailable in pure widget tests
@@ -143,7 +206,12 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
         rwkvSocName: rwkvHw['soc'] ?? '',
         htpArch: rwkvHw['htp'] ?? '',
         rwkvBackends: rwkvHw['backends'] ?? '',
+        nativeLibraryDir: devMap['nativeLibraryDir'] as String? ?? '',
+        externalHeadsetActive: devMap['externalHeadsetActive'] == true,
       );
+      if (_deviceInfo.externalHeadsetActive) {
+        _speakerphone = false;
+      }
     });
 
     _micSub = _audio.micFrames.listen(_onMicFrame);
@@ -152,7 +220,10 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
 
   @override
   void dispose() {
+    _callAttemptId++;
+    WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
+    _stageNotifier.dispose();
     _micSub?.cancel();
     _playSub?.cancel();
     _engineSub?.cancel();
@@ -182,12 +253,15 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
     if (next == _mode) return;
     if (_connected || _connecting) {
       await _disconnectCall();
+      if (!mounted) return;
     }
     setState(() {
       _mode = next;
+      _ctrl = CtrlTelemetry(isLocalEnergyVad: next == DuplexMode.local);
       _modelBadge = next == DuplexMode.cloud ? 'RWKV-7 · 云端/局域网' : 'RWKV-7 · 端侧本地 NPU/CPU';
-      _streamBadge = next == DuplexMode.cloud ? '点击通话连接服务端' : '点击启动本机离线推理';
+      _streamBadge = next == DuplexMode.cloud ? '点击通话连接服务端' : 'SenseVoice + ZipVoice 离线级联';
     });
+    _syncStageNotifier();
     await _savePrefs();
   }
 
@@ -199,16 +273,31 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
     }
   }
 
+  void _applyGainDeduped(double gain) {
+    if ((gain - _lastAppliedGain).abs() <= 0.005) return;
+    _lastAppliedGain = gain;
+    _audio.setGain(gain);
+  }
+
   Future<void> _connectCall() async {
     if (_connecting || _connected) return;
+    final attemptId = ++_callAttemptId;
+    _lastAppliedGain = 1.0;
+
     setState(() {
       _connecting = true;
       _stageMode = StageVisualMode.thinking;
     });
+    _syncStageNotifier();
+    _ensureTickerRunning();
 
     final hasPerm = await _audio.hasMicPermission();
+    if (!mounted || attemptId != _callAttemptId) return;
+
     final granted = hasPerm ? true : await _audio.requestMicPermission();
-    if (!granted && mounted) {
+    if (!mounted || attemptId != _callAttemptId) return;
+
+    if (!granted) {
       _showSnack('未授予麦克风权限，当前仅可使用文字对话与语音播放');
     }
 
@@ -222,17 +311,46 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
             modelManager: _modelManager,
             preferredModelPath: _preferredLocalWeight,
             initialVoice: _activeVoiceId,
+            nativeLibraryDir: _deviceInfo.nativeLibraryDir,
           );
 
+    final sub = engine.events.listen(_onEngineEvent);
     _engine = engine;
-    _engineSub = engine.events.listen(_onEngineEvent);
+    _engineSub = sub;
 
     try {
       await engine.connect();
+      if (!mounted || attemptId != _callAttemptId) {
+        await sub.cancel();
+        await engine.dispose();
+        if (identical(_engine, engine)) {
+          _engine = null;
+          _engineSub = null;
+        }
+        return;
+      }
+
       final audioInfo = await _audio.startAudio(enableCapture: granted, foreground: granted);
+      if (!mounted || attemptId != _callAttemptId) {
+        await _audio.stopAudio();
+        await sub.cancel();
+        await engine.dispose();
+        return;
+      }
+
+      final externalHeadset = audioInfo['externalHeadsetActive'] == true;
+      if (externalHeadset) {
+        _speakerphone = false;
+      }
+
       await _audio.setMuted(_muted);
-      await _audio.setSpeakerphone(_speakerphone);
-      if (!mounted) return;
+      if (!mounted || attemptId != _callAttemptId) return;
+
+      if (!externalHeadset) {
+        await _audio.setSpeakerphone(_speakerphone);
+        if (!mounted || attemptId != _callAttemptId) return;
+      }
+
       setState(() {
         _connecting = false;
         _connected = true;
@@ -249,73 +367,106 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
           rwkvSocName: _deviceInfo.rwkvSocName,
           htpArch: _deviceInfo.htpArch,
           rwkvBackends: _deviceInfo.rwkvBackends,
+          nativeLibraryDir:
+              (audioInfo['nativeLibraryDir'] as String?) ?? _deviceInfo.nativeLibraryDir,
+          externalHeadsetActive: externalHeadset,
         );
       });
+      _syncStageNotifier();
+      _ensureTickerRunning();
     } catch (e) {
-      await _engineSub?.cancel();
-      _engineSub = null;
+      await sub.cancel();
+      if (identical(_engineSub, sub)) _engineSub = null;
       await engine.dispose();
-      _engine = null;
-      if (!mounted) return;
+      if (identical(_engine, engine)) _engine = null;
+      if (!mounted || attemptId != _callAttemptId) return;
       setState(() {
         _connecting = false;
         _connected = false;
         _stageMode = StageVisualMode.idle;
       });
+      _syncStageNotifier();
       _showSnack('启动失败：$e', isError: true);
     }
   }
 
   Future<void> _disconnectCall() async {
+    _callAttemptId++;
+    _lastAppliedGain = 1.0;
+
+    final prevSub = _engineSub;
+    final prevEngine = _engine;
+    _engineSub = null;
+    _engine = null;
+
     await _audio.flush();
     await _audio.stopAudio();
-    await _engineSub?.cancel();
-    _engineSub = null;
-    await _engine?.dispose();
-    _engine = null;
+    await prevSub?.cancel();
+    await prevEngine?.dispose();
+
     if (!mounted) return;
     setState(() {
       _connecting = false;
       _connected = false;
       _stageMode = StageVisualMode.idle;
       _activeTurnMsg = null;
-      _userLevel = 0;
-      _aiLevel = 0;
-      _userWave = List<double>.filled(32, 0.0);
-      _aiWave = List<double>.filled(32, 0.0);
+      _liveCaption = '';
     });
+    _stageNotifier
+      ..mode = StageVisualMode.idle
+      ..userLevel = 0.0
+      ..aiLevel = 0.0
+      ..userWave = List<double>.filled(32, 0.0)
+      ..aiWave = List<double>.filled(32, 0.0)
+      ..notify();
   }
 
   void _onMicFrame(MicFrameData frame) {
-    _userLevel = (frame.rms * 6.5).clamp(0.0, 1.0);
-    if (frame.wave.length == 32) {
-      _userWave = frame.wave;
+    final effectiveRms = _muted ? 0.0 : frame.rms;
+    _stageNotifier.userLevel = (effectiveRms * 6.5).clamp(0.0, 1.0);
+    if (_muted) {
+      _stageNotifier.userWave = List<double>.filled(32, 0.0);
+    } else if (frame.wave.length == 32) {
+      _stageNotifier.userWave = frame.wave;
     }
-    if (_connected && !_muted) {
-      _engine?.pushMicPcm(frame.pcm, frame.rms);
+    _stageNotifier.notify();
+    if (_connected) {
+      _ensureTickerRunning();
+      // Keep forwarding zeroed 2560-byte frames when muted so Cloud S_ctrl / Local VAD
+      // reliably detects end-of-speech right after the user taps Mute!
+      final pcmToSend = _muted
+          ? Uint8List(frame.pcm.isEmpty ? CloudDuplexEngine.pcmFrameBytes : frame.pcm.length)
+          : frame.pcm;
+      _engine?.pushMicPcm(pcmToSend, effectiveRms);
     }
   }
 
   void _onPlaybackEvent(PlaybackEventData ev) {
     if (ev.type == 'ai_level') {
-      _aiLevel = (ev.rms * 5.2).clamp(0.0, 1.0);
+      _stageNotifier.aiLevel = (ev.rms * 5.2).clamp(0.0, 1.0);
       if (ev.wave.length == 32) {
-        _aiWave = ev.wave;
+        _stageNotifier.aiWave = ev.wave;
+      }
+      _stageNotifier.notify();
+      if (ev.rms > 0.001) {
+        _ensureTickerRunning();
       }
       return;
     }
     if (ev.type == 'played') {
       _engine?.confirmPlayed(ev.turnId, ev.index);
       final cur = _activeTurnMsg;
-      if (cur != null && cur.id == ev.turnId) {
-        for (final c in cur.clauses) {
-          if (c.index <= ev.index && c.status != ClauseStatus.discard) {
-            c.status = ClauseStatus.played;
-          } else if (c.index == ev.index + 1 && c.status == ClauseStatus.pending) {
-            c.status = ClauseStatus.speaking;
+      if (cur != null && cur.id == ev.turnId && mounted) {
+        setState(() {
+          for (final c in cur.clauses) {
+            if (c.index <= ev.index && c.status != ClauseStatus.discard) {
+              c.status = ClauseStatus.played;
+            } else if (c.index == ev.index + 1 && c.status == ClauseStatus.pending) {
+              c.status = ClauseStatus.speaking;
+            }
           }
-        }
-        _refreshCaptionFromMessage(cur);
+          _refreshCaptionFromMessage(cur);
+        });
       }
     }
   }
@@ -335,9 +486,11 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
             if (filtered.isNotEmpty) _voices = filtered;
           }
         });
+        _syncStageNotifier();
         break;
 
       case EngineDisconnectedEvent disc:
+        _lastAppliedGain = 1.0;
         _audio.flush();
         _audio.stopAudio();
         setState(() {
@@ -345,14 +498,20 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
           _connecting = false;
           _stageMode = StageVisualMode.idle;
           _activeTurnMsg = null;
+          _liveCaption = '';
         });
-        if (disc.reason.isNotEmpty && disc.reason != '已挂断' && disc.reason != '本地引擎已释放') {
+        _syncStageNotifier();
+        if (disc.reason.isNotEmpty &&
+            disc.reason != '已挂断' &&
+            disc.reason != '本地引擎已释放') {
           _showSnack(disc.reason, isError: true);
         }
         break;
 
       case EngineStageEvent st:
         setState(() => _stageMode = st.mode);
+        _syncStageNotifier();
+        _ensureTickerRunning();
         break;
 
       case TurnBeginEvent begin:
@@ -375,8 +534,11 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
           _activeTurnStartedAt = DateTime.now();
           _firstAudioMeasured = false;
           _ttfaMs = null;
+          _liveCaption = '';
           _stageMode = StageVisualMode.thinking;
         });
+        _syncStageNotifier();
+        _ensureTickerRunning();
         _scrollToBottom();
         break;
 
@@ -440,32 +602,46 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
         setState(() {
           _stageMode = _ctrl.softDucking ? StageVisualMode.overlap : StageVisualMode.speaking;
         });
+        _syncStageNotifier();
+        _ensureTickerRunning();
         break;
 
       case CtrlTelemetryEvent ctrlEv:
-        _audio.setGain(ctrlEv.telemetry.gain);
-        setState(() {
-          _ctrl = ctrlEv.telemetry;
-          if (_activeTurnMsg != null && _firstAudioMeasured) {
-            _stageMode = (ctrlEv.telemetry.softDucking || ctrlEv.telemetry.gain < 0.98)
+        _applyGainDeduped(ctrlEv.telemetry.gain);
+        final nextStage = (_activeTurnMsg != null && _firstAudioMeasured)
+            ? ((ctrlEv.telemetry.softDucking || ctrlEv.telemetry.gain < 0.98)
                 ? StageVisualMode.overlap
-                : StageVisualMode.speaking;
-          }
-        });
+                : StageVisualMode.speaking)
+            : _stageMode;
+        if (_showTelemetry || nextStage != _stageMode) {
+          setState(() {
+            _ctrl = ctrlEv.telemetry;
+            _stageMode = nextStage;
+          });
+        } else {
+          _ctrl = ctrlEv.telemetry;
+        }
+        _syncStageNotifier();
         break;
 
       case StopTurnEvent stop:
         if (_activeTurnMsg?.id == stop.turnId) {
           _audio.flush();
         }
+        _lastAppliedGain = 1.0;
+        _stageNotifier.bargeFlash = 1.0;
         setState(() {
-          _bargeFlash = 1.0;
+          _bargeButtonHighlighted = true;
+          _liveCaption = '';
           _stageMode = StageVisualMode.barge;
         });
+        _syncStageNotifier();
+        _ensureTickerRunning();
         break;
 
       case FinishTurnEvent fin:
         final cur = _activeTurnMsg;
+        _lastAppliedGain = 1.0;
         setState(() {
           if (cur != null) {
             cur.aborted = fin.aborted;
@@ -479,14 +655,29 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
             }
           }
           _activeTurnMsg = null;
+          _liveCaption = '';
           _turnsCount = fin.historyTurns;
           _parity = fin.parity;
           _stageMode = StageVisualMode.idle;
         });
+        _syncStageNotifier();
         break;
 
       case VoiceChangedEvent vc:
-        setState(() => _activeVoiceId = vc.voiceId);
+        if (vc.contextReset) {
+          _audio.flush();
+        }
+        setState(() {
+          _activeVoiceId = vc.voiceId;
+          if (vc.contextReset) {
+            _turnsCount = 0;
+            _parity = null;
+            _activeTurnMsg = null;
+            _liveCaption = '';
+            _stageMode = StageVisualMode.idle;
+          }
+        });
+        _syncStageNotifier();
         _savePrefs();
         break;
 
@@ -495,6 +686,7 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
         break;
 
       case EngineResetEvent():
+        _lastAppliedGain = 1.0;
         setState(() {
           _messages.clear();
           _activeTurnMsg = null;
@@ -503,9 +695,10 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
           _tokensPerSec = null;
           _parity = null;
           _turnsCount = 0;
-          _ctrl = const CtrlTelemetry();
+          _ctrl = CtrlTelemetry(isLocalEnergyVad: _mode == DuplexMode.local);
           _stageMode = StageVisualMode.idle;
         });
+        _syncStageNotifier();
         break;
     }
   }
@@ -535,13 +728,14 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
     if (preset == null) _textCtrl.clear();
     if (!_connected) {
       await _connectCall();
-      if (!_connected) return;
+      if (!mounted || !_connected) return;
     }
     await _engine?.sendText(text);
   }
 
   Future<void> _selectVoice(VoicePersona v) async {
     setState(() => _activeVoiceId = v.id);
+    _syncStageNotifier();
     await _savePrefs();
     if (_connected) {
       await _engine?.selectVoice(v.id);
@@ -607,6 +801,10 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
   }
 
   Widget _buildTopBar() {
+    final subtitle = _mode == DuplexMode.cloud
+        ? '零转写端到端 S_ctrl · 随时打断'
+        : 'SenseVoice + RWKV-7 + ZipVoice 离线级联';
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 10, 12, 6),
       child: Row(
@@ -623,17 +821,19 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
             child: const Icon(Icons.graphic_eq_rounded, color: Colors.white, size: 18),
           ),
           const SizedBox(width: 10),
-          const Expanded(
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                const Text(
                   'RWKV-7 全双工',
                   style: TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w700),
                 ),
                 Text(
-                  '零转写端到端 · 随时打断',
-                  style: TextStyle(color: Colors.white54, fontSize: 11),
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white54, fontSize: 11),
                 ),
               ],
             ),
@@ -815,17 +1015,9 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
       child: Stack(
         children: [
           Positioned.fill(
-            child: CustomPaint(
-              painter: DuplexStagePainter(
-                timeSec: _animTimeSec,
-                mode: _stageMode,
-                showWaveform: _showWaveform,
-                userLevel: _userLevel,
-                aiLevel: _aiLevel,
-                userWave: _userWave,
-                aiWave: _aiWave,
-                voiceAccent: voice.accentColor,
-                bargeFlash: _bargeFlash,
+            child: RepaintBoundary(
+              child: CustomPaint(
+                painter: DuplexStagePainter(controller: _stageNotifier),
               ),
             ),
           ),
@@ -846,7 +1038,7 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
               ),
             ),
           ),
-          // Top-right visual mode & S_ctrl telemetry toggle
+          // Top-right visual mode & telemetry toggle
           Positioned(
             top: 8,
             right: 10,
@@ -857,12 +1049,15 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
                   icon: _showWaveform ? Icons.blur_circular_rounded : Icons.waves_rounded,
                   tooltip: _showWaveform ? '切换光球视图' : '切换双轨示波器',
                   active: _showWaveform,
-                  onTap: () => setState(() => _showWaveform = !_showWaveform),
+                  onTap: () {
+                    setState(() => _showWaveform = !_showWaveform);
+                    _syncStageNotifier();
+                  },
                 ),
                 const SizedBox(width: 6),
                 _stageIconBtn(
                   icon: Icons.insights_rounded,
-                  tooltip: '展开 S_ctrl 五分类实时遥测',
+                  tooltip: _mode == DuplexMode.cloud ? '展开 S_ctrl 五分类实时遥测' : '展开端侧 Energy-VAD 实时遥测',
                   active: _showTelemetry,
                   onTap: () => setState(() => _showTelemetry = !_showTelemetry),
                 ),
@@ -940,6 +1135,9 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
   }
 
   Widget _buildTelemetryDrawer() {
+    final isLocalVad = _mode == DuplexMode.local || _ctrl.isLocalEnergyVad;
+    final headerTitle = isLocalVad ? 'Energy-VAD 端侧遥测' : 'S_ctrl 决策头';
+
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 0, 16, 6),
       padding: const EdgeInsets.all(10),
@@ -952,14 +1150,17 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
         children: [
           Row(
             children: [
-              const Text('S_ctrl 决策头', style: TextStyle(color: Colors.white70, fontSize: 11.5, fontWeight: FontWeight.w600)),
+              Text(
+                headerTitle,
+                style: const TextStyle(color: Colors.white70, fontSize: 11.5, fontWeight: FontWeight.w600),
+              ),
               const SizedBox(width: 8),
               _miniStat(_ctrl.actionLabel, const Color(0xFF38BDF8)),
-              _miniStat('${_ctrl.ctrlMs.toStringAsFixed(1)} ms', const Color(0xFF34D399)),
+              _miniStat('${_ctrl.ctrlMs.toStringAsFixed(2)} ms', const Color(0xFF34D399)),
               _miniStat('增益 ${_ctrl.gain.toStringAsFixed(2)}×', const Color(0xFFF59E0B)),
               const Spacer(),
               Text(
-                '轮次 $_turnsCount${_parity != null ? " · 误差 ${_parity!.toStringAsFixed(6)}" : ""}',
+                '轮次 $_turnsCount${(!isLocalVad && _parity != null) ? " · 误差 ${_parity!.toStringAsFixed(6)}" : ""}',
                 style: const TextStyle(color: Colors.white54, fontSize: 10.5),
               ),
             ],
@@ -1014,8 +1215,8 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
             children: [
               Text(
                 _mode == DuplexMode.cloud
-                    ? '云端模式：连接 PC / 服务器 GPU 全双工语音引擎'
-                    : '本地模式：一加 15 / 骁龙端侧 RWKV-7 完全离线推理',
+                    ? '云端模式：连接 PC / 服务器 GPU 零转写 S_ctrl 全双工语音引擎'
+                    : '本地模式：一加 15 / 骁龙端侧 SenseVoice + RWKV-7 + ZipVoice 完全离线推理',
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70, fontSize: 13.5, fontWeight: FontWeight.w500),
               ),
@@ -1128,7 +1329,9 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
                   textInputAction: TextInputAction.send,
                   onSubmitted: (_) => _sendTextPrompt(),
                   decoration: InputDecoration(
-                    hintText: _mode == DuplexMode.cloud ? '输入文字或直接说话（支持随时打断）…' : '输入文字进行本地离线对话…',
+                    hintText: _mode == DuplexMode.cloud
+                        ? '输入文字或直接说话（支持随时打断）…'
+                        : '直接说话或输入文字进行本地离线对话…',
                     hintStyle: const TextStyle(color: Colors.white38, fontSize: 12.5),
                     filled: true,
                     fillColor: const Color(0xFF151C2F),
@@ -1166,7 +1369,7 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
               _circleControl(
                 icon: Icons.front_hand_rounded,
                 label: '打断',
-                active: _bargeFlash > 0.1,
+                active: _bargeButtonHighlighted,
                 activeColor: const Color(0xFFFF5C77),
                 onTap: () {
                   if (!_connected) return;
@@ -1190,7 +1393,8 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
                     ),
                     boxShadow: [
                       BoxShadow(
-                        color: (_connected ? const Color(0xFFFF4D6D) : voice.accentColor).withValues(alpha: 0.42),
+                        color: (_connected ? const Color(0xFFFF4D6D) : voice.accentColor)
+                            .withValues(alpha: 0.42),
                         blurRadius: 18,
                         spreadRadius: 2,
                       ),
@@ -1210,7 +1414,7 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
               ),
               _circleControl(
                 icon: _speakerphone ? Icons.volume_up_rounded : Icons.hearing_rounded,
-                label: _speakerphone ? '扬声器' : '听筒',
+                label: _speakerphone ? '扬声器' : '听筒/耳机',
                 active: _speakerphone,
                 activeColor: const Color(0xFF38BDF8),
                 onTap: () {
@@ -1231,6 +1435,7 @@ class _DuplexHomePageState extends State<DuplexHomePage> with SingleTickerProvid
                     setState(() {
                       _messages.clear();
                       _liveCaption = '';
+                      _turnsCount = 0;
                     });
                   }
                 },
