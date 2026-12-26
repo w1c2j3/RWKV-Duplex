@@ -1,5 +1,9 @@
 # RWKV-Duplex 纯零 ASR（Pure Zero-ASR）单权重双状态架构与 MI250 验收报告
 
+> [!NOTE]
+> **历史基线归档说明（Superseded Baseline Notice）**
+> 本文档完整保留了早期 **RWKV-7 2.9B FP16 主干 + Qwen3-TTS 1.7B** 基线栈的架构设计与 MI250 验收记录。在公开发布仓库 [`RWKV-Agent-Lab/RWKV-Duplex-OpenSource`](https://huggingface.co/RWKV-Agent-Lab/RWKV-Duplex-OpenSource) 主线中，上述旧版 2.9B FP16 / 1.7B TTS 权重已被更轻量、8 GB 显卡即可完整部署的生产推荐栈 **`1.5B Puff v2 (W8A16) + Qwen3-TTS-12Hz-0.6B-Anime8`（总计仅 `4.42 GiB`，内置 8 角色声线）** 正式取代。生产部署与最新训练复现请直接参阅 **[v4_1p5b_puff_v2_training_report.md](v4_1p5b_puff_v2_training_report.md)**。
+
 - **日期**：2026-12-17
 - **版本范围**：本文记录 **RWKV-7 2.9B FP16 基线栈** 的全量验收；当前推荐的 **1.5B Puff v2（W8A16）** 分阶段训练说明、控制/内容分支参数清单与复现配置请见 [v4_1p5b_puff_v2_training_report.md](v4_1p5b_puff_v2_training_report.md)。
 - **架构定位**：纯 C++/HIP（**0% PyTorch 训练与核心推理、0% CTC ASR**）单权重五状态（`S_ctrl` / `S_sys` / `S_confirmed` / `S_pre_turn` / `S_content`）全双工语音直输系统

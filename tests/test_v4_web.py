@@ -373,3 +373,228 @@ class BrowserSessionTests(IsolatedAsyncioTestCase):
         await self.session.frame(f4)
         self.assertFalse(self.session.active)
         self.assertEqual(self.session.frames, [f1, f2, f3, f4])
+
+    async def test_played_ack_queued_nonblocking_during_native_busy(self):
+        self.session.active = True
+        self.session.turn_id = 42
+        self.session.sent = 2
+        self.session.total = 3
+        self.session.native_busy = True
+
+        await self.session.command(dict(type="played", id=self.session.serial, index=0))
+        # Must NOT block on self.rt.call("confirm_played") while native stream is busy!
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.session.played, 1)
+        self.assertEqual(self.session._pending_confirms, [(42, 0)])
+
+        self.session.native_busy = False
+        await self.session._flush_pending_confirms()
+        self.assertEqual(self.calls, [("confirm_played", dict(turn_id=42, seg_idx=0))])
+        self.assertEqual(self.session._pending_confirms, [])
+
+    async def test_empty_audio_segment_auto_advances_played_counter(self):
+        # Segment 1 has empty audio (e.g. pure emotion tag stripped); turn must still finish cleanly
+        self.runtime.audio.return_value = ["AAAA", "", "CCCC"]
+
+        async def three_seg_native(cmd, **args):
+            self.calls.append((cmd, args))
+            if cmd.startswith("begin_turn"):
+                return dict(
+                    turn_id=15,
+                    segments=[
+                        dict(text="第一句。", seg_idx=0),
+                        dict(text="[轻松]", seg_idx=1),
+                        dict(text="第三句。", seg_idx=2),
+                    ],
+                    is_tool_call=False,
+                    prefill_ms=4,
+                    decode_ms=40,
+                    generated_tokens=10,
+                    emotion_tag="轻松",
+                )
+            if cmd == "finalize":
+                return dict(parity_diff=0, confirmed_turns=1)
+            return {}
+
+        self.runtime.call.side_effect = three_seg_native
+        await self.session.begin("测试空段")
+        await self.session.job
+        await self.session.command(dict(type="played", id=1, index=0))
+        # Index 1 was empty, so it should have auto-confirmed right after index 0!
+        self.assertEqual(self.session.played, 2)
+        await self.session.command(dict(type="played", id=1, index=2))
+        self.assertFalse(self.session.active)
+        self.assertEqual(self.calls[-1], ("finalize", dict(aborted=False)))
+
+    async def test_finish_reentrancy_does_not_clobber_new_turn(self):
+        finalize_entered = asyncio.Event()
+        release_finalize = asyncio.Event()
+
+        async def gated_native(cmd, **args):
+            self.calls.append((cmd, args))
+            if cmd == "begin_turn":
+                tid = 101 if args.get("user_text") == "第一轮" else 102
+                return dict(
+                    turn_id=tid,
+                    segments=[dict(text=args.get("user_text", ""), seg_idx=0)],
+                    is_tool_call=False,
+                    prefill_ms=3,
+                    decode_ms=20,
+                    generated_tokens=5,
+                    emotion_tag="自然",
+                )
+            if cmd == "finalize" and not finalize_entered.is_set():
+                finalize_entered.set()
+                await release_finalize.wait()
+                return dict(parity_diff=0, confirmed_turns=1)
+            if cmd == "finalize":
+                return dict(parity_diff=0, confirmed_turns=2)
+            return {}
+
+        self.runtime.audio.return_value = ["AAAA"]
+        self.runtime.call.side_effect = gated_native
+
+        await self.session.begin("第一轮")
+        await self.session.job
+        ack_task = asyncio.create_task(self.session.command(dict(type="played", id=1, index=0)))
+        await asyncio.wait_for(finalize_entered.wait(), 1.0)
+
+        # Start Turn 2 while Turn 1 is still inside finalize RPC
+        begin2_task = asyncio.create_task(self.session.begin("第二轮"))
+        await asyncio.sleep(0.02)
+        release_finalize.set()
+        await ack_task
+        await begin2_task
+        await self.session.job
+
+        finish_ids = [
+            c.args[0]["id"]
+            for c in self.ws.send_json.call_args_list
+            if c.args[0]["type"] == "finish"
+        ]
+        # Turn 1's finish must carry id=1 and must NOT prematurely emit finish for Turn 2 (id=2)
+        self.assertEqual(finish_ids, [1])
+        self.assertTrue(self.session.active)
+        self.assertEqual(self.session.serial, 2)
+
+    async def test_http_routes_auth_csp_mobile_bundle_and_ws_busy_lock(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from aiohttp.test_utils import TestClient, TestServer
+        import py_duplex.server as srv
+
+        with TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp) / "mobile_bundle"
+            bundle_dir.mkdir()
+            (bundle_dir / "manifest.json").write_text('{"version": 1}', encoding="utf-8")
+            secret_outside = Path(tmp) / "outside.txt"
+            secret_outside.write_text("top_secret", encoding="utf-8")
+            (bundle_dir / "escape_link.txt").symlink_to(secret_outside)
+
+            args = srv.build_arg_parser().parse_args(["--host", "127.0.0.1", "--token", "密钥_secret_42"])
+            app = srv.create_app(args)
+            # Bypass real GPU engine startup in lifespan
+            app.cleanup_ctx.clear()
+            orig_bundle = srv.BUNDLE_DIR
+            srv.BUNDLE_DIR = bundle_dir
+            # Patch Runtime methods on the closure's runtime via mock checks
+            try:
+                async with TestClient(TestServer(app)) as client:
+                    # Non-ASCII token check never raises HTTP 500
+                    r_unauth = await client.get("/api/info")
+                    self.assertEqual(r_unauth.status, 401)
+                    self.assertEqual(r_unauth.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertIn("default-src 'self'", r_unauth.headers.get("Content-Security-Policy", ""))
+
+                    r_bad_utf8 = await client.get("/api/info", headers={"Authorization": "Bearer 错误中文令牌"})
+                    self.assertEqual(r_bad_utf8.status, 401)
+
+                    r_ok = await client.get("/api/info", headers={"Authorization": "Bearer 密钥_secret_42"})
+                    self.assertEqual(r_ok.status, 200)
+                    info_json = await r_ok.json()
+                    self.assertTrue(info_json["ok"])
+                    self.assertTrue(info_json["auth_required"])
+
+                    # /mobile-bundle/ requires --token auth and blocks symlinks / traversal
+                    r_mb_401 = await client.get("/mobile-bundle/manifest.json")
+                    self.assertEqual(r_mb_401.status, 401)
+
+                    r_mb_ok = await client.get(
+                        "/mobile-bundle/manifest.json",
+                        headers={"Authorization": "Bearer 密钥_secret_42"},
+                    )
+                    self.assertEqual(r_mb_ok.status, 200)
+                    self.assertEqual(await r_mb_ok.text(), '{"version": 1}')
+
+                    r_mb_sym = await client.get(
+                        "/mobile-bundle/escape_link.txt",
+                        headers={"Authorization": "Bearer 密钥_secret_42"},
+                    )
+                    self.assertEqual(r_mb_sym.status, 403)
+            finally:
+                srv.BUNDLE_DIR = orig_bundle
+
+    async def test_v4_client_stdio_protocol_and_crash_error(self):
+        import sys
+        from py_duplex.engine_client import EngineProcessError, V4Client
+
+        fake_engine_code = (
+            "import json, sys\n"
+            "print('[boot] non-json banner line', flush=True)\n"
+            "print(json.dumps({'ready': True, 'zero_asr_content': True, 'model': 'mock'}), flush=True)\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    cmd = req.get('cmd')\n"
+            "    if cmd == 'ping':\n"
+            "        print(json.dumps({'ok': True, 'pong': 1}), flush=True)\n"
+            "    elif cmd == 'stream_test':\n"
+            "        print(json.dumps({'event': 'segment', 'turn_id': 1, 'seg_idx': 0, 'text': '你好'}), flush=True)\n"
+            "        print(json.dumps({'event': 'turn_done', 'ok': True, 'turn_id': 1, 'segments': []}), flush=True)\n"
+            "    elif cmd == 'crash':\n"
+            "        sys.exit(13)\n"
+            "    elif cmd == 'quit':\n"
+            "        print(json.dumps({'ok': True}), flush=True)\n"
+            "        break\n"
+        )
+        client = V4Client([sys.executable, "-u", "-c", fake_engine_code], gpu_id=0)
+        try:
+            self.assertEqual(client.call({"cmd": "ping"})["pong"], 1)
+            events = list(client.call_stream({"cmd": "stream_test"}))
+            self.assertEqual([e[0] for e in events], ["segment", "done"])
+            with self.assertRaises(EngineProcessError):
+                client.call({"cmd": "crash"})
+        finally:
+            client.close()
+
+    async def test_ssrf_guard_c0_smoothing_and_text_cleaning(self):
+        import numpy as np
+        from py_duplex.audio_utils import smooth_chunk_boundary
+        from py_duplex.dsh_live_tools import _validate_public_http_url
+        from py_duplex.tts_expressive import parse_emotion_and_clean
+
+        for blocked in (
+            "file:///etc/passwd",
+            "http://127.0.0.1:8765/api/info",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/admin",
+            "http://100.64.0.1:8080/",
+            "http://[::1]:8000/",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should block SSRF target: {blocked}"):
+                _validate_public_http_url(blocked)
+
+        # Zero-loss C0 smoothing preserves 100% of samples and eliminates boundary step jump
+        nxt = np.linspace(-0.4, 0.2, 240, dtype=np.float32)
+        smoothed = smooth_chunk_boundary(0.35, nxt, ramp_samples=96)
+        self.assertEqual(len(smoothed), len(nxt))
+        self.assertAlmostEqual(float(smoothed[0]), 0.35, places=4)
+        self.assertAlmostEqual(float(smoothed[-1]), float(nxt[-1]), places=6)
+
+        # '+' replacement must only affect CJK pairs, never C++ or math
+        _, clean_cpp = parse_emotion_and_clean("【认真】C++和1+1=2还有葱+姜都很重要！")
+        self.assertIn("C++", clean_cpp)
+        self.assertIn("1+1=2", clean_cpp)
+        self.assertIn("葱配姜", clean_cpp)
+        _, clean_pure_tag = parse_emotion_and_clean("[轻松]")
+        self.assertEqual(clean_pure_tag.strip(), "")
+

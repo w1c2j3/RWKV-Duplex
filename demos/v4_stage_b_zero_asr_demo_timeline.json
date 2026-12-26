@@ -2,10 +2,10 @@
   "total_duration_sec": 74.55,
   "sample_rate": 24000,
   "zero_asr_mode": true,
-  "content_proj": "$HOME/rwkv-duplex-v4/runs/exp_stageb_b2_clean_v2_512/content_proj_best.pth",
+  "content_proj": "models/v4_stage_b_content_frozen/content_proj_best.pth",
   "content_miss": "",
-  "ctrl_adapter": "$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_adapter_best.pth",
-  "ctrl_miss": "$HOME/rwkv-duplex-v4/runs/exp_v42_la0_clean_miss8/ctrl_miss_best.pth",
+  "ctrl_adapter": "models/v42_ctrl_360ms_miss8/ctrl_adapter_best.pth",
+  "ctrl_miss": "models/v42_ctrl_360ms_miss8/ctrl_miss_best.pth",
   "lookahead_lfr": 0,
   "soft_duck_spans": [
     [
@@ -24,8 +24,8 @@
       0.35
     ]
   ],
-  "mix_wav": "/home/chase/GitHub/RWKV-SpeechChat/demos/v4_stage_b_zero_asr_demo_mix.wav",
-  "stereo_wav": "/home/chase/GitHub/RWKV-SpeechChat/demos/v4_stage_b_zero_asr_demo_stereo.wav",
+  "mix_wav": "demos/v4_stage_b_zero_asr_demo_mix.wav",
+  "stereo_wav": "demos/v4_stage_b_zero_asr_demo_stereo.wav",
   "timeline": [
     {
       "t_sec": 0.4,

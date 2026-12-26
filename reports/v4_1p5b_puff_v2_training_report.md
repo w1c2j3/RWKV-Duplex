@@ -97,15 +97,17 @@
 ## 4. 关键复现命令（CUDA / HIP 同源编译）
 
 ```bash
-# 0. 编译纯 C++/CUDA（AMD MI250 将 CUDA 改为 HIP）全部训练与推理目标
+# 0. 编译纯 C++/CUDA（AMD MI250 将 CUDA 改为 HIP）全部训练、推理、PEFT 合模与 W8A16 量化目标
 cmake -S . -B build -DRWKV_GPU_BACKEND=CUDA -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 12 --target duplex_extract_ctrl duplex_train_ctrl duplex_extract_content duplex_train_content duplex_v4_cli
+cmake --build build -j 12 --target \
+  duplex_extract_ctrl duplex_train_ctrl duplex_extract_content duplex_train_content \
+  duplex_v4_cli rwkv_peft_weight_merge rwkv_quantize
 
 # 1. Stage 1（在 rwkv-lightning-v1.8.20 对应构建中运行原生分布式 Ortho-LoRA r=64 + Tier-2 SFT）
 #    方法: method=nora, lora_init=ortho, rank=64, alpha=64, targets=all,
 #          native_vecs=all, native_gates=av, ctx=16384, chunk=2048,
 #          batch=32 (8x micro_bsz=4), epochs=3, lr=1.6e-4 -> 1.5e-5, lr_a_mult=1.5, adam_eps=1e-10
-#    完成后用 rwkv_peft_weight_merge 合并 adapter-final.pth + .patch.pth -> rwkv7-g1n-1.5b-puff-v1-merged.pth
+#    完成后用 ./build/rwkv-lightning-v1.8.20/rwkv_peft_weight_merge 合并 adapter-final.pth + .patch.pth -> rwkv7-g1n-1.5b-puff-v1-merged.pth
 
 # 2. Stage 2-B1（冻结 puff-v1 底座，训练 9.45M ContentAudioProjector）
 ./build/duplex_train_content \
@@ -117,7 +119,9 @@ cmake --build build -j 12 --target duplex_extract_ctrl duplex_train_ctrl duplex_
   --hidden-dim 3072 --stack-k 2 --batch-size 16 --accum-steps 2 \
   --epochs 2 --lr 6e-4 --miss-rank 0
 
-# 3. Stage 2-B2（热启 B1 投影器 + 联合训练 Ortho-LoRA r=16 targets=all，纯监督 SFT）
+# 3. Stage 2-B2（导出单一事实来源的三月七系统人设 march7th_sys.txt，热启 B1 投影器 + 联合训练 Ortho-LoRA r=16 targets=all）
+python -c "from pathlib import Path; from py_duplex.voices import build_persona_system_prompt; Path('march7th_sys.txt').write_text(build_persona_system_prompt('march7th'), encoding='utf-8')"
+
 ./build/duplex_train_content \
   --model rwkv7-g1n-1.5b-puff-v1-merged.pth \
   --vocab src/rwkv/rwkv_vocab_v20230424.txt \
@@ -130,12 +134,15 @@ cmake --build build -j 12 --target duplex_extract_ctrl duplex_train_ctrl duplex_
   --epochs 3 --lr 2e-4 --nora-rank 16 --adapter-targets all \
   --lora-init ortho --lr-a-mult 2.0 --adam-eps 1e-10 --nora-fast-bf16
 
-# 4. 合并 Stage 2-B2 NoRA 适配器并量化为 W8A16 (.rwkvq)
-rwkv_peft_weight_merge --method nora \
+# 4. 合并 Stage 2-B2 NoRA 适配器并通过 rwkv_quantize 量化目标导出 W8A16 (.rwkvq)
+./build/rwkv-lightning-v1.8.20/rwkv_peft_weight_merge --method nora \
   --model rwkv7-g1n-1.5b-puff-v1-merged.pth \
   --adapter runs/puff_1p5b/stage2_b2_h3072_ortho16/content_nora_best.pth \
   --output rwkv7-g1n-1.5b-puff-v2-audio-merged.pth
-# 随后使用 rwkv_lightning_cuda W8A16 量化工具导出 rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq
+
+./build/rwkv-lightning-v1.8.20/rwkv_quantize --format w8a16 \
+  rwkv7-g1n-1.5b-puff-v2-audio-merged.pth \
+  rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq
 
 # 5. Stage 3（冻结底座 + 训练 7.39M CtrlBranchModule，纯监督 5 类加权 CE，兼容 W8A16）
 ./build/duplex_train_ctrl \

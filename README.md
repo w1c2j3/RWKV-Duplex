@@ -64,13 +64,29 @@ RWKV-SpeechChat/
 
 ## 二、快速部署与一键启动
 
-### 1. 克隆仓库与编译原生引擎
+### 0. 环境依赖（Ubuntu / Linux）
+
+- **C++ / GPU 编译依赖**：`cmake >= 3.24`、`build-essential`（支持 C++17 的 GCC/Clang）、`libjsoncpp-dev`、`libssl-dev`、`libsqlite3-dev`、`zlib1g-dev`，以及 **NVIDIA CUDA 12+** 或 **AMD ROCm 6+（HIP）**。
+  ```bash
+  sudo apt-get update && sudo apt-get install -y \
+    cmake build-essential pkg-config libjsoncpp-dev libssl-dev libsqlite3-dev zlib1g-dev
+  ```
+- **Python 运行环境**：Python `>= 3.10`（推荐使用虚拟环境并通过 [`requirements.txt`](requirements.txt) 或 [`pyproject.toml`](pyproject.toml) 安装）。
+
+### 1. 克隆仓库、配置 Python 环境与编译原生引擎
 
 ```bash
 git clone --recurse-submodules https://github.com/w1c2j3/RWKV-Duplex.git
 cd RWKV-Duplex
 
-# NVIDIA CUDA（AMD MI250 将 CUDA 改为 HIP）
+# 创建 Python 虚拟环境并安装运行时依赖
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -r requirements.txt
+# （可选）也可按需使用 PEP 621 可编辑安装：pip install -e ".[tts,search,export]"
+
+# 编译纯 C++/CUDA 原生推理引擎（AMD MI250 / ROCm 将 CUDA 改为 HIP）
 cmake -S . -B build -DRWKV_GPU_BACKEND=CUDA -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 12 --target duplex_v4_cli
 ```
@@ -115,9 +131,9 @@ python -m py_duplex export-mobile
 
 ## 三、手机 App（云端 + 本地双模）
 
-详见 [mobile_app/README.md](mobile_app/README.md)：
-- **云端 / 局域网模式**：原生硬件 AEC 回声消除 + 30 ms 余弦淡出无爆音打断，直连上述服务的 `/ws` 与 `/api/info`。
-- **本地完全离线模式**：集成 `rwkv_mobile_flutter`（高通 QNN HTP v81 NPU / `llama.cpp` GGUF），并支持在 App 内一键从局域网 `/mobile-bundle/manifest.json` 同步并校验 SHA-256 离线包。
+详见 [mobile_app/README.md](mobile_app/README.md)，移动端明确区分以下两种运行架构：
+- **云端 / 局域网全双工模式（Zero-ASR `S_ctrl` + 硬件 AEC）**：手机端启用原生硬件 AEC 回声消除 + 30 ms 余弦淡出无爆音打断，通过 80 ms PCM16 音频流直连服务端 `/ws` 与 `/api/info`，由 GPU 端原生运行 **0% CTC ASR 的 `S_ctrl` 五态控制（礼貌压音、即时打断与 `S_confirmed` 状态精确回滚）+ `S_content` 音频直输理解 + 8 角色流式 TTS**。
+- **本地完全离线模式（端侧级联模式）**：在手机本地离线运行 **`SenseVoice INT8`（`sherpa-onnx` 端侧 ASR）+ `RWKV-7`（`rwkv_mobile_flutter` 高通 QNN HTP v81 NPU / `llama.cpp` GGUF）+ `ZipVoice INT8`（含 `espeak-ng-data` 的 8 角色双语端侧 TTS）** 级联管线；支持在 App 内一键从局域网 `/mobile-bundle/manifest.json` 同步精简离线包并逐文件校验 SHA-256（不会下发冗余 `.pth` 训练权重）。
 
 ---
 
@@ -136,13 +152,17 @@ python -m py_duplex export-mobile
 
 ```bash
 # 服务端协议、配置 Profile、音频边界平滑与权限测试
-.venv-export/bin/python -m unittest tests.test_v4_web -v
+python -m unittest tests.test_v4_web -v
 
 # 纯零 ASR 基线、语法与文档链接自检
-.venv-export/bin/python tests/test_v4_baseline.py
+python tests/test_v4_baseline.py
 
-# Flutter 移动端单元与组件测试
-cd mobile_app && flutter test
+# CLI 角色目录与移动端离线包导出参数自检
+python -m py_duplex voices
+python -m py_duplex export-mobile --help
+
+# Flutter 移动端单元与组件测试（首次运行需先克隆本地依赖包 rwkv_mobile_flutter）
+git clone https://github.com/MollySophia/rwkv_mobile_flutter.git mobile_app/packages/rwkv_mobile_flutter && cd mobile_app && flutter pub get && flutter test
 ```
 
 ---
@@ -155,3 +175,9 @@ cd mobile_app && flutter test
 - **研究目标**：用 $O(1)$ 状态 `RWKV-7 0.4B` 替代自回归 KV-Cache 架构的 `Qwen3-TTS-12Hz-0.6B`，在保持 24 kHz 棚录级音质的前提下将 TTS 显存压至 **W8A16 `0.77 GiB`**、RTX 5070 Ti CUDA-Graph 单帧推至 **`12.60 ms/f`（`RTF = 0.1575`，4 帧 TTFA `72.5 ms`）**。
 - **当前 V3 实测进展（1,368h Emilia-ZH + Lightning Muon/WSD `1-sqrt` + 棚录 Anime8 SFT）**：OOD 8 角色评测 `CER 4.05%–4.95%`、`ECAPA 0.9925–0.9931`（Top-1 `100%`），已彻底消除 V1 PoC 的力竭感；但与原版 `Qwen3-TTS-12Hz-0.6B-Anime8`（`CER 0.90%`）同屏盲听相比，在高频通透度与语义韵律上仍有差距。
 - **下一步 V4 攻关方向**：冻结原版纯净 5 层 `CodePredictor`（隔离 MP3 污染）+ 激活 RWKV-7 24 层中文语义与拼音双轨融合 + 并行教师 Hidden-State & Soft-Logit KL 联合蒸馏。
+
+---
+
+## 七、开源协议（License）
+
+本项目源代码采用 **[Apache License 2.0](LICENSE)** 开源协议发布。

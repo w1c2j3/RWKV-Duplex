@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python-checks:
+    name: Python Syntax, Unit Tests & CLI Smoke Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install lightweight test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install aiohttp numpy requests beautifulsoup4 pypinyin scipy soundfile
+
+      - name: Compile-check all Python files
+        run: |
+          find py_duplex scripts tests -name '*.py' -print0 | xargs -0 python -B -m py_compile
+
+      - name: Run Web & Duplex Session unit tests
+        run: |
+          python -B -m unittest tests.test_v4_web -v
+
+      - name: Run V4 Zero-ASR baseline & documentation link tests
+        run: |
+          python -B tests/test_v4_baseline.py
+
+      - name: Run CLI smoke checks
+        run: |
+          python -B -m py_duplex voices
+          python -B -m py_duplex export-mobile --help
