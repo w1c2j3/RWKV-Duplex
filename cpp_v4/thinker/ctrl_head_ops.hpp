@@ -24,7 +24,7 @@ UnfoldedLn0Params load_unfolded_ln0_from_pth(const std::string& pth_path);
 
 struct CtrlHeadConfig {
   int acoustic_dim = kSvAcousticDim;   // 512
-  int hidden_dim = 2048;               // 2048 for 2.9B, 1024 recommended for 1.5B
+  int hidden_dim = 2048;               // 2048 for 2.9B & 1.5B
   int prefix_dim = kSvPrefixDim;       // 1024 (2 * 512)
   int prosody_dim = kCtrlProsodyDim;   // 8 (causal acoustic prosody + VAD + F0 slope)
   int model_dim = 2560;                // RWKV-7 hidden dim (2560 for 2.9B, 2048 for 1.5B)
@@ -131,6 +131,12 @@ class CtrlBranchModule {
 
   void zero_grad(cudaStream_t stream);
 
+  // Checks FP32 gradient L2 norm and finiteness on device without mutating parameters or moments.
+  std::pair<float, bool> compute_grad_norm(cudaStream_t stream);
+
+  // Scales accumulated FP32 gradients in-place (used for partial gradient-accumulation tail batches).
+  void scale_grad(cudaStream_t stream, float scale);
+
   // Computes global FP32 L2 grad norm, checks finite, clips to `max_norm`, and runs AdamW step.
   // Returns {grad_norm, finite_ok}.
   std::pair<float, bool> clip_and_adamw_step(cudaStream_t stream,
@@ -154,8 +160,9 @@ class CtrlBranchModule {
   std::unique_ptr<Impl> impl_;
 };
 
-// Helper casts between BF16 / FP32 / FP16 on GPU
+// Helper casts & buffer scaling between BF16 / FP32 / FP16 on GPU
 void cast_bf16_to_f16_gpu(cudaStream_t stream, const bf16* src, half* dst, size_t n);
 void cast_f16_to_bf16_gpu(cudaStream_t stream, const half* src, bf16* dst, size_t n);
+void scale_f32_buffer_gpu(cudaStream_t stream, float* d_ptr, size_t n, float scale);
 
 }  // namespace v4

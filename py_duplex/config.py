@@ -1,6 +1,7 @@
 """Unified configuration and profile resolver for RWKV-Duplex v4.2 (1.5B W8A16 & 2.9B FP16)."""
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = ROOT / "web"
 BUNDLE_DIR = ROOT / "models/mobile_bundle"
 DEFAULT_MODELS_DIR = ROOT / "models"
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
 
 
 def _is_disabled_flag(val: Optional[str]) -> bool:
@@ -22,7 +24,9 @@ class DuplexConfig:
 
     profile: str = "auto"  # "auto" | "1.5b-w8a16" | "2.9b-fp16"
     gpu_id: int = 0
+    remote_gpu_id: Optional[int] = None
     ssh_host: Optional[str] = None
+    remote_dir: str = "~/rwkv-duplex-v4"
     models_dir: Path = field(default_factory=lambda: DEFAULT_MODELS_DIR)
 
     # Native C++/HIP/CUDA engine overrides (None -> resolved automatically by profile)
@@ -64,20 +68,25 @@ class DuplexConfig:
             return "1.5b-w8a16"
         if p in {"2.9b", "2.9b-fp16", "baseline"}:
             return "2.9b-fp16"
-        # Auto-detect: prefer 1.5B W8A16 when explicitly targeted, on mi250-1, or when local puff_1p5b exists
-        if self.model and ("1.5b" in self.model.lower() or self.model.lower().endswith(".rwkvq")):
-            return "1.5b-w8a16"
-        if (self.models_dir / "puff_1p5b/rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq").is_file():
-            return "1.5b-w8a16"
-        if self.ssh_host and not self.model:
-            return "1.5b-w8a16"
-        return "2.9b-fp16"
+        if self.model:
+            m_low = self.model.lower()
+            if "2.9b" in m_low or "2p9b" in m_low or m_low.endswith(".pth"):
+                return "2.9b-fp16"
+            if "1.5b" in m_low or "1p5b" in m_low or m_low.endswith(".rwkvq"):
+                return "1.5b-w8a16"
+        if not self.ssh_host:
+            m_dir = Path(self.models_dir)
+            if (m_dir / "puff_1p5b/rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq").is_file():
+                return "1.5b-w8a16"
+            if (m_dir / "rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth").is_file():
+                return "2.9b-fp16"
+        return "1.5b-w8a16"
 
 
 def _profile_defaults(cfg: DuplexConfig) -> Dict[str, str]:
     prof = cfg.resolved_profile()
     if cfg.ssh_host:
-        root = "~/rwkv-duplex-v4"
+        root = (cfg.remote_dir or "~/rwkv-duplex-v4").strip().rstrip("/") or "~/rwkv-duplex-v4"
         if prof == "1.5b-w8a16":
             repo = f"{root}/repo_v2"
             return {
@@ -181,16 +190,36 @@ def resolve_engine_command(cfg: DuplexConfig) -> List[str]:
         cmd.extend(["--sys-prompt-file", cfg.sys_prompt_file])
 
     if cfg.ssh_host:
+        host = cfg.ssh_host.strip()
+        if not host or host.startswith("-") or not _SSH_HOST_RE.fullmatch(host):
+            raise ValueError(f"Invalid ssh_host: {cfg.ssh_host!r}")
+
         def _quote_remote(value: str) -> str:
             for prefix in ("~/", "$HOME/"):
                 if value.startswith(prefix):
                     return '"$HOME"/' + shlex.quote(value[len(prefix):])
             return shlex.quote(value)
 
+        hip_dev = (
+            f"HIP_VISIBLE_DEVICES={int(cfg.remote_gpu_id)} "
+            if cfg.remote_gpu_id is not None
+            else 'HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}" '
+        )
         remote = (
             'LD_LIBRARY_PATH="/opt/rocm/lib:${LD_LIBRARY_PATH:-}" '
-            f"HIP_VISIBLE_DEVICES={cfg.gpu_id} HSA_XNACK=0 RWKV_HIP_ADAPTER_OPT=1 "
+            + hip_dev
+            + "HSA_XNACK=0 RWKV_HIP_ADAPTER_OPT=1 "
             + " ".join(map(_quote_remote, cmd))
         )
-        return ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", cfg.ssh_host, remote]
+        return [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "--",
+            host,
+            remote,
+        ]
     return cmd

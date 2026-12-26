@@ -26,8 +26,8 @@ struct DualStateConfig {
   std::string content_proj_pth;       // content_proj_best.pth
   std::string content_miss_pth;       // optional S_content MiSS/NoRA adapter (.pth)
   int content_stack_k = 0;            // 0 = auto-detect from content_proj_pth (default 2 -> 120ms/tok)
-  int content_hidden_dim = 0;         // 0 = auto-detect from content_proj_pth (4096 for 2.9B, 2048 for 1.5B)
-  int ctrl_hidden_dim = 0;            // 0 = auto-detect from ctrl_adapter_pth (2048 for 2.9B, 1024 for 1.5B)
+  int content_hidden_dim = 0;         // 0 = auto-detect from content_proj_pth (4096 for 2.9B, 3072 for 1.5B)
+  int ctrl_hidden_dim = 0;            // 0 = auto-detect from ctrl_adapter_pth (2048 for 2.9B & 1.5B)
   bool use_emo_branch = true;
   bool use_prosody_branch = true;     // V4.2: explicit 8-dim causal prosody (auto zero-safe for v1 .pth)
   bool use_wkv32 = true;              // false = FP16 WKV state (halves state VRAM)
@@ -210,5 +210,8 @@ class DualStateDuplexEngine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Strips truncated/ill-formed UTF-8 byte sequences so JSON stdout & TTS never receive invalid UTF-8.
+std::string sanitize_utf8(const std::string& s);
 
 }  // namespace v4

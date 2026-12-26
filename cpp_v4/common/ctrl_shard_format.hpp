@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -96,6 +97,11 @@ inline void write_ctrl_shard(const std::string& path,
                              uint32_t lookahead_lfr,
                              const std::vector<uint32_t>& seq_lengths,
                              const std::vector<CtrlStepRecord>& steps) {
+  uint64_t seq_sum = 0;
+  for (uint32_t len : seq_lengths) seq_sum += static_cast<uint64_t>(len);
+  if (seq_sum != static_cast<uint64_t>(steps.size())) {
+    throw std::invalid_argument("write_ctrl_shard: sum(seq_lengths) != steps.size()");
+  }
   std::ofstream f(path, std::ios::binary | std::ios::trunc);
   if (!f) {
     throw std::runtime_error("Cannot open output shard for writing: " + path);
@@ -146,6 +152,18 @@ inline CtrlShardData read_ctrl_shard(const std::string& path) {
   if (!out.seq_lengths.empty()) {
     f.read(reinterpret_cast<char*>(out.seq_lengths.data()),
            static_cast<std::streamsize>(out.seq_lengths.size() * sizeof(uint32_t)));
+    if (!f) {
+      throw std::runtime_error("Truncated V4CT shard seq_lengths: " + path);
+    }
+  }
+  uint64_t seq_sum = 0;
+  for (uint32_t len : out.seq_lengths) {
+    seq_sum += static_cast<uint64_t>(len);
+  }
+  if (seq_sum != out.header.total_steps ||
+      out.header.total_steps > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    throw std::runtime_error("Corrupt V4CT shard (sum(seq_lengths)=" + std::to_string(seq_sum) +
+                             " != total_steps=" + std::to_string(out.header.total_steps) + "): " + path);
   }
   out.steps.resize(static_cast<size_t>(out.header.total_steps));
   if (!out.steps.empty()) {
@@ -168,7 +186,7 @@ inline CtrlShardData read_ctrl_shard(const std::string& path) {
       }
     }
   }
-  if (!f.good()) {
+  if (!f.good() || seq_sum != static_cast<uint64_t>(out.steps.size())) {
     throw std::runtime_error("Truncated V4CT shard: " + path);
   }
   return out;

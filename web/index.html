@@ -9,7 +9,7 @@
   <script defer src="/static/app.js"></script>
 </head>
 <body>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<svg class="svg-defs" width="0" height="0" aria-hidden="true">
   <defs>
     <symbol id="wave" viewBox="0 0 24 24"><path d="M2 10v4m5-9v14m5-17v20m5-16v12m5-8v4"/></symbol>
     <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-3 0h6"/></symbol>
@@ -40,7 +40,7 @@
       </label>
       <button id="viewToggle" title="切换舞台高度" aria-label="切换舞台高度"><svg><use href="#layout"/></svg><span>紧凑舞台</span></button>
       <button id="resetBtn" aria-label="重置会话" disabled><svg><use href="#reset"/></svg><span>重置</span></button>
-      <button class="primary" id="call"><svg><use href="#phone"/></svg><span>开始通话</span></button>
+      <button class="primary" id="call" title="开始通话" aria-label="开始通话"><svg><use href="#phone"/></svg><span>开始通话</span></button>
       <button id="hang" hidden>挂断</button>
     </div>
   </header>
@@ -135,12 +135,12 @@
 
         <!-- Mic Level & Noise Gate -->
         <div class="meter">
-          <div class="row"><label for="threshold">麦克风电平</label><span id="level">未开启</span></div>
+          <div class="row"><span class="meter-label">麦克风电平</span><span id="level">未开启</span></div>
           <div class="track"><div id="fill"></div></div>
           <div class="row threshold">
             <label for="threshold">噪声门限</label>
-            <input id="threshold" type="range" min="0" max="0.06" step="0.001" value="0.008">
-            <output id="limit">0.008</output>
+            <input id="threshold" type="range" min="0.003" max="0.08" step="0.001" value="0.012">
+            <output id="limit" for="threshold">0.012</output>
           </div>
         </div>
 

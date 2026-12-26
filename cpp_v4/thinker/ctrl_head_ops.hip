@@ -39,12 +39,15 @@ inline cublasStatus_t v4_sgemm(v4BlasHandle h, cublasOperation_t ta, cublasOpera
 }
 #endif
 
+#include <json/json.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -65,6 +68,20 @@ inline void blas_check(decltype(kV4BlasOk) st, const char* what) {
                              std::to_string(static_cast<int>(st)));
   }
 }
+
+struct ScopedBlasHandle {
+  v4BlasHandle h = nullptr;
+  ScopedBlasHandle() = default;
+  ~ScopedBlasHandle() {
+    if (h) v4_blas_destroy(h);
+  }
+  ScopedBlasHandle(const ScopedBlasHandle&) = delete;
+  ScopedBlasHandle& operator=(const ScopedBlasHandle&) = delete;
+  void init() {
+    if (!h) blas_check(v4_blas_create(&h), "blas_create");
+  }
+  operator v4BlasHandle() const noexcept { return h; }
+};
 
 // ---------------------------------------------------------------------------
 // GPU Kernels (FP32 / BF16 / FP16)
@@ -201,16 +218,18 @@ __global__ void ctrl_finalize_inputs_f16_kernel(
   dst_f16[i] = __float2half_rn(v);
 }
 
-// Grid: (num_classes, rows), Block: 256 threads
+// Grid: (rows, num_classes), Block: 256 threads (avoids 65535 maxGridDimY limit on large rows!)
 __global__ void ctrl_head_dot_f16_kernel(
     const half* __restrict__ h_norm_f16,  // [rows, C]
     const float* __restrict__ hw_f32,     // [num_classes, C]
     const float* __restrict__ hb_f32,     // [num_classes]
     float* __restrict__ logits_f32,       // [rows, num_classes]
+    int rows,
     int C,
     int num_classes) {
-  const int cls = blockIdx.x;
-  const int row = blockIdx.y;
+  const int row = static_cast<int>(blockIdx.x);
+  const int cls = static_cast<int>(blockIdx.y);
+  if (row >= rows || cls >= num_classes) return;
   const int tid = threadIdx.x;
   const half* hr = h_norm_f16 + static_cast<size_t>(row) * C;
   const float* wr = hw_f32 + static_cast<size_t>(cls) * C;
@@ -442,11 +461,19 @@ inline int grid_for(size_t n, int blk = 256) {
 void cast_bf16_to_f16_gpu(cudaStream_t stream, const bf16* src, half* dst, size_t n) {
   if (n == 0) return;
   cast_bf16_to_f16_k<<<grid_for(n), 256, 0, stream>>>(src, dst, n);
+  gpu_check(cudaGetLastError(), "cast_bf16_to_f16_gpu");
 }
 
 void cast_f16_to_bf16_gpu(cudaStream_t stream, const half* src, bf16* dst, size_t n) {
   if (n == 0) return;
   cast_f16_to_bf16_k<<<grid_for(n), 256, 0, stream>>>(src, dst, n);
+  gpu_check(cudaGetLastError(), "cast_f16_to_bf16_gpu");
+}
+
+void scale_f32_buffer_gpu(cudaStream_t stream, float* d_ptr, size_t n, float scale) {
+  if (!d_ptr || n == 0 || std::abs(scale - 1.0f) <= 1.0e-7f) return;
+  scale_f32_k<<<grid_for(n), 256, 0, stream>>>(d_ptr, scale, n);
+  gpu_check(cudaGetLastError(), "scale_f32_buffer_gpu");
 }
 
 // ---------------------------------------------------------------------------
@@ -521,8 +548,9 @@ UnfoldedLn0Params load_unfolded_ln0_from_pth(const std::string& pth_path) {
 
 struct CtrlBranchModule::Impl {
   CtrlHeadConfig cfg;
-  v4BlasHandle blas = nullptr;
+  ScopedBlasHandle blas;
   cudaStream_t blas_stream = nullptr;
+  bool last_active_prosody = false;
 
   // Flat contiguous FP32 master parameter buffer + gradient + AdamW moments
   size_t off_w1 = 0, len_w1 = 0;
@@ -552,6 +580,25 @@ struct CtrlBranchModule::Impl {
   DeviceBuffer<float> d_z_f32, d_h1_post, d_h1_pre, d_h_norm_f32;
 
   explicit Impl(const CtrlHeadConfig& c, uint64_t seed) : cfg(c) {
+    if (cfg.acoustic_dim != 512) {
+      throw std::invalid_argument("CtrlBranchModule: acoustic_dim must be 512");
+    }
+    if (cfg.prefix_dim != 1024) {
+      throw std::invalid_argument("CtrlBranchModule: prefix_dim must be 1024");
+    }
+    if (cfg.hidden_dim <= 0 || cfg.model_dim <= 0) {
+      throw std::invalid_argument("CtrlBranchModule: hidden_dim and model_dim must be > 0");
+    }
+    if (cfg.num_agent_states < 1 || cfg.num_agent_states > 8) {
+      throw std::invalid_argument("CtrlBranchModule: num_agent_states must be in 1..8");
+    }
+    if (cfg.num_classes < 1 || cfg.num_classes > 8) {
+      throw std::invalid_argument("CtrlBranchModule: num_classes must be in 1..8");
+    }
+    if (cfg.use_prosody_branch && cfg.prosody_dim <= 0) {
+      throw std::invalid_argument("CtrlBranchModule: prosody_dim must be > 0 when use_prosody_branch is true");
+    }
+
     auto alloc_slice = [&](size_t& off, size_t& len, size_t n) {
       off = total_params;
       len = n;
@@ -601,7 +648,7 @@ struct CtrlBranchModule::Impl {
       return;
     }
 
-    blas_check(v4_blas_create(&blas), "blas_create");
+    blas.init();
     params.resize(total_params, "ctrl params");
     grads.resize(total_params, "ctrl grads");
     m1.resize(total_params, "ctrl adam m1");
@@ -625,8 +672,10 @@ struct CtrlBranchModule::Impl {
     // w2: scaled so output lands near emb_raw RMS (~0.007)
     const float target_rms = 0.007f;
     fill_normal(off_w2, len_w2, target_rms / std::sqrt(static_cast<float>(cfg.hidden_dim) * 0.5f));
-    // we: scaled smaller initially (~0.3x of acoustic branch)
-    fill_normal(off_we, len_we, (0.3f * target_rms) / std::sqrt(static_cast<float>(cfg.prefix_dim)));
+    // we: scaled smaller initially (~0.3x of acoustic branch); leave zeroed if !use_emo_branch!
+    if (cfg.use_emo_branch) {
+      fill_normal(off_we, len_we, (0.3f * target_rms) / std::sqrt(static_cast<float>(cfg.prefix_dim)));
+    }
     // agent_emb: distinct small signal (~0.3x of target_rms)
     fill_normal(off_ag, len_ag, 0.3f * target_rms);
     // head_w: small scaled init (`0.1 / sqrt(C)`) so initial logits stay near 0 (CE ~ ln(5) = 1.61)
@@ -640,13 +689,11 @@ struct CtrlBranchModule::Impl {
               "ctrl upload init");
   }
 
-  ~Impl() {
-    if (blas) v4_blas_destroy(blas);
-  }
+  ~Impl() = default;
 
   void set_stream(cudaStream_t s) {
-    if (blas && blas_stream != s) {
-      blas_check(v4_blas_set_stream(blas, s), "blas_set_stream");
+    if (blas.h && blas_stream != s) {
+      blas_check(v4_blas_set_stream(blas.h, s), "blas_set_stream");
       blas_stream = s;
     }
   }
@@ -684,13 +731,16 @@ struct CtrlBranchModule::Impl {
                               bool zero_acoustic,
                               bool zero_prefix,
                               const float* d_prosody_f32) {
+    if (rows <= 0) return;
     set_stream(stream);
     ensure_acts(rows);
 
     // 1. Parameter-free LN512 on acoustic [rows, 512] and prefix [rows*2, 512]
     ln512_from_bf16_kernel<<<rows, 256, 0, stream>>>(d_acoustic_bf16, a_ln.p, zero_acoustic);
+    gpu_check(cudaGetLastError(), "ctrl ln512 acoustic");
     if (cfg.use_emo_branch) {
       ln512_from_bf16_kernel<<<rows * 2, 256, 0, stream>>>(d_prefix_bf16, p_ln.p, zero_prefix);
+      gpu_check(cudaGetLastError(), "ctrl ln512 prefix");
     }
 
     const float alpha = 1.0f;
@@ -710,6 +760,7 @@ struct CtrlBranchModule::Impl {
     const size_t n_h = static_cast<size_t>(rows) * cfg.hidden_dim;
     add_bias_silu_f32_kernel<<<grid_for(n_h), 256, 0, stream>>>(
         h1_pre.p, params.p + off_b1, h1_post.p, n_h, cfg.hidden_dim);
+    gpu_check(cudaGetLastError(), "ctrl add_bias_silu");
 
     // 3. z_f32[rows, C] = h1_post[rows, H] @ w2[C, H]^T
     blas_check(v4_sgemm(blas, kV4OpT, kV4OpN,
@@ -735,6 +786,7 @@ struct CtrlBranchModule::Impl {
 
     // 4b. z_f32 += prosody[rows, 8] @ wp[C, 8]^T (when enabled and not zero-audio ablated)
     const bool active_prosody = (cfg.use_prosody_branch && len_wp > 0 && d_prosody_f32 != nullptr && !zero_acoustic);
+    last_active_prosody = active_prosody;
     if (active_prosody) {
       blas_check(v4_sgemm(blas, kV4OpT, kV4OpN,
                           cfg.model_dim, rows, cfg.prosody_dim,
@@ -746,18 +798,19 @@ struct CtrlBranchModule::Impl {
                  "fwd wp");
     }
 
-    // 5. z_f32 += b2 (+ be) (+ bp) + agent_emb[agent_state]
+    // 5. z_f32 += b2 (+ be) (+ bp when active_prosody) + agent_emb[agent_state]
     const size_t n_c = static_cast<size_t>(rows) * cfg.model_dim;
     add_biases_and_agent_emb_kernel<<<grid_for(n_c), 256, 0, stream>>>(
         z_f32.p,
         params.p + off_b2,
         cfg.use_emo_branch ? (params.p + off_be) : nullptr,
-        (cfg.use_prosody_branch && len_bp > 0) ? (params.p + off_bp) : nullptr,
+        (active_prosody && len_bp > 0) ? (params.p + off_bp) : nullptr,
         params.p + off_ag,
         d_agent_states,
         rows,
         cfg.model_dim,
         cfg.num_agent_states);
+    gpu_check(cudaGetLastError(), "ctrl add_biases_and_agent_emb");
   }
 };
 
@@ -777,6 +830,9 @@ float CtrlBranchModule::calibrate_output_rms(cudaStream_t stream,
                                              int rows,
                                              float target_rms,
                                              const float* d_prosody_f32) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::calibrate_output_rms requires training_mode == true");
+  }
   if (rows <= 0 || target_rms <= 0.0f) return 1.0f;
   impl_->run_forward_inputs_f32(stream, d_acoustic_bf16, d_prefix_bf16, d_agent_states,
                                 rows, false, false, d_prosody_f32);
@@ -785,20 +841,34 @@ float CtrlBranchModule::calibrate_output_rms(cudaStream_t stream,
   gpu_check(cudaMemcpyAsync(hz.data(), impl_->z_f32.p, n * sizeof(float), cudaMemcpyDeviceToHost, stream),
             "calib copy z");
   gpu_check(cudaStreamSynchronize(stream), "calib sync");
+
+  // Compute channel-centered RMS consistent with `emb_raw_centered_rms`!
   double sum_sq = 0.0;
-  for (float v : hz) sum_sq += static_cast<double>(v) * v;
+  for (int r = 0; r < rows; ++r) {
+    const float* row = hz.data() + static_cast<size_t>(r) * cfg_.model_dim;
+    double mean = 0.0;
+    for (int c = 0; c < cfg_.model_dim; ++c) mean += static_cast<double>(row[c]);
+    mean /= static_cast<double>(cfg_.model_dim);
+    for (int c = 0; c < cfg_.model_dim; ++c) {
+      const double d = static_cast<double>(row[c]) - mean;
+      sum_sq += d * d;
+    }
+  }
   const float cur_rms = static_cast<float>(std::sqrt(std::max(sum_sq / static_cast<double>(n), 1e-12)));
   const float scale = target_rms / cur_rms;
 
-  // Scale w2, b2, we, be, wp, bp, agent_emb uniformly so z scales cleanly by `scale`
+  // Scale w2, b2, we, be, wp, bp, agent_emb uniformly so channel-centered z scales cleanly by `scale`
   auto do_scale = [&](size_t off, size_t len) {
     if (len == 0) return;
     scale_f32_k<<<grid_for(len), 256, 0, stream>>>(impl_->params.p + off, scale, len);
+    gpu_check(cudaGetLastError(), "ctrl calib scale");
   };
   do_scale(impl_->off_w2, impl_->len_w2);
   do_scale(impl_->off_b2, impl_->len_b2);
-  do_scale(impl_->off_we, impl_->len_we);
-  do_scale(impl_->off_be, impl_->len_be);
+  if (cfg_.use_emo_branch) {
+    do_scale(impl_->off_we, impl_->len_we);
+    do_scale(impl_->off_be, impl_->len_be);
+  }
   do_scale(impl_->off_wp, impl_->len_wp);
   do_scale(impl_->off_bp, impl_->len_bp);
   do_scale(impl_->off_ag, impl_->len_ag);
@@ -815,10 +885,15 @@ void CtrlBranchModule::forward_inputs_bf16(cudaStream_t stream,
                                            bool zero_acoustic,
                                            bool zero_prefix,
                                            const float* d_prosody_f32) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::forward_inputs_bf16 requires training_mode == true");
+  }
+  if (rows <= 0) return;
   impl_->run_forward_inputs_f32(stream, d_acoustic_bf16, d_prefix_bf16, d_agent_states,
                                 rows, zero_acoustic, zero_prefix, d_prosody_f32);
   const size_t n = static_cast<size_t>(rows) * cfg_.model_dim;
   cast_f32_to_bf16_k<<<grid_for(n), 256, 0, stream>>>(impl_->z_f32.p, d_z_bf16, n);
+  gpu_check(cudaGetLastError(), "ctrl cast_f32_to_bf16");
 }
 
 void CtrlBranchModule::forward_inputs_f16(cudaStream_t stream,
@@ -830,29 +905,37 @@ void CtrlBranchModule::forward_inputs_f16(cudaStream_t stream,
                                           bool zero_acoustic,
                                           bool zero_prefix,
                                           const float* d_prosody_f32) {
+  if (rows <= 0) return;
   if (!cfg_.training_mode) {
     impl_->ensure_acts(rows);
     ln512_bf16_to_bf16_kernel<<<rows, 256, 0, stream>>>(d_acoustic_bf16, impl_->a_ln_bf16.p, zero_acoustic);
+    gpu_check(cudaGetLastError(), "ctrl inf ln512 acoustic");
     rwkv7_v3a_linear_bf16_orig_launch(
         stream, rows, cfg_.acoustic_dim, cfg_.hidden_dim,
         impl_->a_ln_bf16.p, impl_->w1_bf16.p, impl_->h1_bf16.p);
+    gpu_check(cudaGetLastError(), "ctrl inf w1");
     const size_t n_h = static_cast<size_t>(rows) * cfg_.hidden_dim;
     ctrl_add_bias_silu_bf16_inplace_kernel<<<grid_for(n_h), 256, 0, stream>>>(
         impl_->h1_bf16.p, impl_->b1_f32.p, n_h, cfg_.hidden_dim);
+    gpu_check(cudaGetLastError(), "ctrl inf silu");
     rwkv7_v3a_linear_bf16_orig_launch(
         stream, rows, cfg_.hidden_dim, cfg_.model_dim,
         impl_->h1_bf16.p, impl_->w2_bf16.p, impl_->z_ac_bf16.p);
+    gpu_check(cudaGetLastError(), "ctrl inf w2");
 
     const bf16* z_em_ptr = nullptr;
     if (cfg_.use_emo_branch) {
       ln512_bf16_to_bf16_kernel<<<rows * 2, 256, 0, stream>>>(d_prefix_bf16, impl_->p_ln_bf16.p, zero_prefix);
+      gpu_check(cudaGetLastError(), "ctrl inf ln512 prefix");
       rwkv7_v3a_linear_bf16_orig_launch(
           stream, rows, cfg_.prefix_dim, cfg_.model_dim,
           impl_->p_ln_bf16.p, impl_->we_bf16.p, impl_->z_em_bf16.p);
+      gpu_check(cudaGetLastError(), "ctrl inf we");
       z_em_ptr = impl_->z_em_bf16.p;
     }
     const bool active_prosody =
         (cfg_.use_prosody_branch && impl_->len_wp > 0 && d_prosody_f32 != nullptr && !zero_acoustic);
+    impl_->last_active_prosody = active_prosody;
     const size_t n_c = static_cast<size_t>(rows) * cfg_.model_dim;
     ctrl_finalize_inputs_f16_kernel<<<grid_for(n_c), 256, 0, stream>>>(
         impl_->z_ac_bf16.p,
@@ -861,7 +944,7 @@ void CtrlBranchModule::forward_inputs_f16(cudaStream_t stream,
         active_prosody ? d_prosody_f32 : nullptr,
         impl_->b2_f32.p,
         cfg_.use_emo_branch ? impl_->be_f32.p : nullptr,
-        (cfg_.use_prosody_branch && impl_->len_bp > 0) ? impl_->bp_f32.p : nullptr,
+        (active_prosody && impl_->len_bp > 0) ? impl_->bp_f32.p : nullptr,
         impl_->ag_f32.p,
         d_agent_states,
         d_z_f16,
@@ -869,22 +952,29 @@ void CtrlBranchModule::forward_inputs_f16(cudaStream_t stream,
         cfg_.model_dim,
         cfg_.prosody_dim,
         cfg_.num_agent_states);
+    gpu_check(cudaGetLastError(), "ctrl finalize_inputs_f16");
     return;
   }
   impl_->run_forward_inputs_f32(stream, d_acoustic_bf16, d_prefix_bf16, d_agent_states,
                                 rows, zero_acoustic, zero_prefix, d_prosody_f32);
   const size_t n = static_cast<size_t>(rows) * cfg_.model_dim;
   cast_f32_to_f16_k<<<grid_for(n), 256, 0, stream>>>(impl_->z_f32.p, d_z_f16, n);
+  gpu_check(cudaGetLastError(), "ctrl cast_f32_to_f16");
 }
 
 void CtrlBranchModule::forward_head_from_bf16(cudaStream_t stream,
                                               const bf16* d_h_norm_bf16,
                                               int rows,
                                               float* d_logits_f32) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::forward_head_from_bf16 requires training_mode == true");
+  }
+  if (rows <= 0) return;
   impl_->set_stream(stream);
   impl_->ensure_acts(rows);
   const size_t n_c = static_cast<size_t>(rows) * cfg_.model_dim;
   cast_bf16_to_f32_k<<<grid_for(n_c), 256, 0, stream>>>(d_h_norm_bf16, impl_->h_norm_f32.p, n_c);
+  gpu_check(cudaGetLastError(), "ctrl cast_bf16_to_f32");
   const float alpha = 1.0f, beta0 = 0.0f;
   blas_check(v4_sgemm(impl_->blas, kV4OpT, kV4OpN,
                       cfg_.num_classes, rows, cfg_.model_dim,
@@ -897,23 +987,27 @@ void CtrlBranchModule::forward_head_from_bf16(cudaStream_t stream,
   const size_t n_l = static_cast<size_t>(rows) * cfg_.num_classes;
   add_bias_rows_f32_kernel<<<grid_for(n_l), 256, 0, stream>>>(
       d_logits_f32, impl_->params.p + impl_->off_hb, rows, cfg_.num_classes);
+  gpu_check(cudaGetLastError(), "ctrl add_bias_rows");
 }
 
 void CtrlBranchModule::forward_head_from_f16(cudaStream_t stream,
                                              const half* d_h_norm_f16,
                                              int rows,
                                              float* d_logits_f32) {
+  if (rows <= 0) return;
   if (!cfg_.training_mode) {
-    const dim3 grid(static_cast<unsigned int>(cfg_.num_classes), static_cast<unsigned int>(rows));
+    const dim3 grid(static_cast<unsigned int>(rows), static_cast<unsigned int>(cfg_.num_classes));
     ctrl_head_dot_f16_kernel<<<grid, 256, 0, stream>>>(
         d_h_norm_f16, impl_->hw_f32.p, impl_->hb_f32.p, d_logits_f32,
-        cfg_.model_dim, cfg_.num_classes);
+        rows, cfg_.model_dim, cfg_.num_classes);
+    gpu_check(cudaGetLastError(), "ctrl_head_dot_f16");
     return;
   }
   impl_->set_stream(stream);
   impl_->ensure_acts(rows);
   const size_t n_c = static_cast<size_t>(rows) * cfg_.model_dim;
   cast_f16_to_f32_k<<<grid_for(n_c), 256, 0, stream>>>(d_h_norm_f16, impl_->h_norm_f32.p, n_c);
+  gpu_check(cudaGetLastError(), "ctrl cast_f16_to_f32");
   const float alpha = 1.0f, beta0 = 0.0f;
   blas_check(v4_sgemm(impl_->blas, kV4OpT, kV4OpN,
                       cfg_.num_classes, rows, cfg_.model_dim,
@@ -926,6 +1020,7 @@ void CtrlBranchModule::forward_head_from_f16(cudaStream_t stream,
   const size_t n_l = static_cast<size_t>(rows) * cfg_.num_classes;
   add_bias_rows_f32_kernel<<<grid_for(n_l), 256, 0, stream>>>(
       d_logits_f32, impl_->params.p + impl_->off_hb, rows, cfg_.num_classes);
+  gpu_check(cudaGetLastError(), "ctrl add_bias_rows f16");
 }
 
 void CtrlBranchModule::weighted_ce5_forward_backward(cudaStream_t stream,
@@ -938,14 +1033,21 @@ void CtrlBranchModule::weighted_ce5_forward_backward(cudaStream_t stream,
                                                      float* d_dlogits_f32,
                                                      const uint8_t* d_flags,
                                                      const CtrlLossConfig& loss_cfg) {
-  gpu_check(cudaMemsetAsync(d_loss_sum_out, 0, sizeof(float), stream), "zero ce5 loss");
-  weighted_ce5_f32_kernel<<<grid_for(rows), 256, 0, stream>>>(
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::weighted_ce5_forward_backward requires training_mode == true");
+  }
+  if (d_loss_sum_out) {
+    gpu_check(cudaMemsetAsync(d_loss_sum_out, 0, sizeof(float), stream), "zero ce5 loss");
+  }
+  if (rows <= 0) return;
+  weighted_ce5_f32_kernel<<<grid_for(static_cast<size_t>(rows)), 256, 0, stream>>>(
       d_logits_f32, d_labels, d_weights, d_flags, rows, cfg_.num_classes,
       inv_weight_normalizer,
       loss_cfg.logit_adj[0], loss_cfg.logit_adj[1], loss_cfg.logit_adj[2],
       loss_cfg.logit_adj[3], loss_cfg.logit_adj[4],
       loss_cfg.asym_tc_penalty, loss_cfg.hard_pause_boost,
       d_loss_sum_out, d_dlogits_f32);
+  gpu_check(cudaGetLastError(), "weighted_ce5_f32");
 }
 
 void CtrlBranchModule::backward_head_to_bf16(cudaStream_t stream,
@@ -953,10 +1055,15 @@ void CtrlBranchModule::backward_head_to_bf16(cudaStream_t stream,
                                              const bf16* d_h_norm_bf16,
                                              int rows,
                                              bf16* d_dh_norm_bf16) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::backward_head_to_bf16 requires training_mode == true");
+  }
+  if (rows <= 0) return;
   impl_->set_stream(stream);
   impl_->ensure_acts(rows);
   const size_t n_c = static_cast<size_t>(rows) * cfg_.model_dim;
   cast_bf16_to_f32_k<<<grid_for(n_c), 256, 0, stream>>>(d_h_norm_bf16, impl_->h_norm_f32.p, n_c);
+  gpu_check(cudaGetLastError(), "ctrl bwd cast h_norm");
 
   const float alpha = 1.0f, beta0 = 0.0f, beta1 = 1.0f;
   // g_head_w[5, C] += d_logits[rows, 5]^T @ h_norm[rows, C]
@@ -968,8 +1075,9 @@ void CtrlBranchModule::backward_head_to_bf16(cudaStream_t stream,
                       &beta1,
                       impl_->grads.p + impl_->off_hw, cfg_.model_dim),
              "bwd head_w");
-  reduce_cols_sum_f32_kernel<<<grid_for(cfg_.num_classes), 256, 0, stream>>>(
+  reduce_cols_sum_f32_kernel<<<grid_for(static_cast<size_t>(cfg_.num_classes)), 256, 0, stream>>>(
       d_dlogits_f32, impl_->grads.p + impl_->off_hb, rows, cfg_.num_classes);
+  gpu_check(cudaGetLastError(), "ctrl bwd head_b");
 
   // d_h_norm_f32[rows, C] = d_logits[rows, 5] @ head_w[5, C]
   blas_check(v4_sgemm(impl_->blas, kV4OpN, kV4OpN,
@@ -982,6 +1090,7 @@ void CtrlBranchModule::backward_head_to_bf16(cudaStream_t stream,
              "bwd d_h_norm");
 
   cast_f32_to_bf16_k<<<grid_for(n_c), 256, 0, stream>>>(impl_->d_h_norm_f32.p, d_dh_norm_bf16, n_c);
+  gpu_check(cudaGetLastError(), "ctrl bwd cast dh_norm");
 }
 
 void CtrlBranchModule::backward_inputs_from_bf16(cudaStream_t stream,
@@ -989,19 +1098,27 @@ void CtrlBranchModule::backward_inputs_from_bf16(cudaStream_t stream,
                                                  const uint8_t* d_agent_states,
                                                  int rows,
                                                  const float* d_prosody_f32) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::backward_inputs_from_bf16 requires training_mode == true");
+  }
+  if (rows <= 0) return;
   impl_->set_stream(stream);
+  impl_->ensure_acts(rows);
   const size_t n_c = static_cast<size_t>(rows) * cfg_.model_dim;
   const size_t n_h = static_cast<size_t>(rows) * cfg_.hidden_dim;
   cast_bf16_to_f32_k<<<grid_for(n_c), 256, 0, stream>>>(d_dz_bf16, impl_->d_z_f32.p, n_c);
+  gpu_check(cudaGetLastError(), "ctrl bwd cast dz");
 
   const float alpha = 1.0f, beta0 = 0.0f, beta1 = 1.0f;
 
   // 1. b2, be, bp, agent_emb gradients
-  reduce_cols_sum_f32_kernel<<<grid_for(cfg_.model_dim), 256, 0, stream>>>(
+  reduce_cols_sum_f32_kernel<<<grid_for(static_cast<size_t>(cfg_.model_dim)), 256, 0, stream>>>(
       impl_->d_z_f32.p, impl_->grads.p + impl_->off_b2, rows, cfg_.model_dim);
+  gpu_check(cudaGetLastError(), "ctrl bwd b2");
   if (cfg_.use_emo_branch) {
-    reduce_cols_sum_f32_kernel<<<grid_for(cfg_.model_dim), 256, 0, stream>>>(
+    reduce_cols_sum_f32_kernel<<<grid_for(static_cast<size_t>(cfg_.model_dim)), 256, 0, stream>>>(
         impl_->d_z_f32.p, impl_->grads.p + impl_->off_be, rows, cfg_.model_dim);
+    gpu_check(cudaGetLastError(), "ctrl bwd be");
     // g_we[C, 1024] += d_z[rows, C]^T @ p_ln[rows, 1024]
     blas_check(v4_sgemm(impl_->blas, kV4OpN, kV4OpT,
                         cfg_.prefix_dim, cfg_.model_dim, rows,
@@ -1012,9 +1129,10 @@ void CtrlBranchModule::backward_inputs_from_bf16(cudaStream_t stream,
                         impl_->grads.p + impl_->off_we, cfg_.prefix_dim),
                "bwd we");
   }
-  if (cfg_.use_prosody_branch && impl_->len_wp > 0 && d_prosody_f32 != nullptr) {
-    reduce_cols_sum_f32_kernel<<<grid_for(cfg_.model_dim), 256, 0, stream>>>(
+  if (impl_->last_active_prosody && cfg_.use_prosody_branch && impl_->len_wp > 0 && d_prosody_f32 != nullptr) {
+    reduce_cols_sum_f32_kernel<<<grid_for(static_cast<size_t>(cfg_.model_dim)), 256, 0, stream>>>(
         impl_->d_z_f32.p, impl_->grads.p + impl_->off_bp, rows, cfg_.model_dim);
+    gpu_check(cudaGetLastError(), "ctrl bwd bp");
     // g_wp[C, 8] += d_z[rows, C]^T @ prosody[rows, 8]
     blas_check(v4_sgemm(impl_->blas, kV4OpN, kV4OpT,
                         cfg_.prosody_dim, cfg_.model_dim, rows,
@@ -1025,9 +1143,10 @@ void CtrlBranchModule::backward_inputs_from_bf16(cudaStream_t stream,
                         impl_->grads.p + impl_->off_wp, cfg_.prosody_dim),
                "bwd wp");
   }
-  scatter_add_agent_grad_f32_kernel<<<grid_for(cfg_.model_dim), 256, 0, stream>>>(
+  scatter_add_agent_grad_f32_kernel<<<grid_for(static_cast<size_t>(cfg_.model_dim)), 256, 0, stream>>>(
       impl_->d_z_f32.p, d_agent_states, impl_->grads.p + impl_->off_ag,
       rows, cfg_.model_dim, cfg_.num_agent_states);
+  gpu_check(cudaGetLastError(), "ctrl bwd agent_emb");
 
   // 2. g_w2[C, H] += d_z[rows, C]^T @ h1_post[rows, H]
   blas_check(v4_sgemm(impl_->blas, kV4OpN, kV4OpT,
@@ -1052,10 +1171,12 @@ void CtrlBranchModule::backward_inputs_from_bf16(cudaStream_t stream,
   // 4. d_h1_pre = d_h1_post * dSiLU(h1_pre)
   silu_backward_f32_kernel<<<grid_for(n_h), 256, 0, stream>>>(
       impl_->h1_pre.p, impl_->d_h1_post.p, impl_->d_h1_pre.p, n_h);
+  gpu_check(cudaGetLastError(), "ctrl bwd silu");
 
   // 5. g_b1 & g_w1[H, 512] += d_h1_pre[rows, H]^T @ a_ln[rows, 512]
-  reduce_cols_sum_f32_kernel<<<grid_for(cfg_.hidden_dim), 256, 0, stream>>>(
+  reduce_cols_sum_f32_kernel<<<grid_for(static_cast<size_t>(cfg_.hidden_dim)), 256, 0, stream>>>(
       impl_->d_h1_pre.p, impl_->grads.p + impl_->off_b1, rows, cfg_.hidden_dim);
+  gpu_check(cudaGetLastError(), "ctrl bwd b1");
   blas_check(v4_sgemm(impl_->blas, kV4OpN, kV4OpT,
                       cfg_.acoustic_dim, cfg_.hidden_dim, rows,
                       &alpha,
@@ -1067,15 +1188,17 @@ void CtrlBranchModule::backward_inputs_from_bf16(cudaStream_t stream,
 }
 
 void CtrlBranchModule::zero_grad(cudaStream_t stream) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::zero_grad requires training_mode == true");
+  }
   gpu_check(cudaMemsetAsync(impl_->grads.p, 0, impl_->total_params * sizeof(float), stream),
             "ctrl zero_grad");
 }
 
-std::pair<float, bool> CtrlBranchModule::clip_and_adamw_step(cudaStream_t stream,
-                                                             uint64_t step,
-                                                             float lr,
-                                                             float weight_decay,
-                                                             float max_grad_norm) {
+std::pair<float, bool> CtrlBranchModule::compute_grad_norm(cudaStream_t stream) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::compute_grad_norm requires training_mode == true");
+  }
   gradient_norm_and_check_f32(stream, impl_->grads.p, impl_->total_params,
                               impl_->d_norm_sq.p, impl_->d_bad_flag.p);
   double h_norm_sq = 0.0;
@@ -1087,7 +1210,27 @@ std::pair<float, bool> CtrlBranchModule::clip_and_adamw_step(cudaStream_t stream
   gpu_check(cudaStreamSynchronize(stream), "ctrl sync grad check");
 
   const float norm = static_cast<float>(std::sqrt(std::max(0.0, h_norm_sq)));
-  if (h_bad != 0 || !std::isfinite(norm)) {
+  const bool finite_ok = (h_bad == 0) && std::isfinite(h_norm_sq) && std::isfinite(norm);
+  return {norm, finite_ok};
+}
+
+void CtrlBranchModule::scale_grad(cudaStream_t stream, float scale) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::scale_grad requires training_mode == true");
+  }
+  scale_f32_buffer_gpu(stream, impl_->grads.p, impl_->total_params, scale);
+}
+
+std::pair<float, bool> CtrlBranchModule::clip_and_adamw_step(cudaStream_t stream,
+                                                             uint64_t step,
+                                                             float lr,
+                                                             float weight_decay,
+                                                             float max_grad_norm) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::clip_and_adamw_step requires training_mode == true");
+  }
+  const auto [norm, finite_ok] = compute_grad_norm(stream);
+  if (!finite_ok) {
     zero_grad(stream);
     return {norm, false};
   }
@@ -1104,10 +1247,15 @@ std::pair<float, bool> CtrlBranchModule::clip_and_adamw_step(cudaStream_t stream
   cfg.grad_scale = gscale;
   adam_update_state_f32(stream, impl_->params.p, impl_->grads.p, impl_->m1.p, impl_->m2.p,
                         impl_->total_params, step, cfg, /*zero_gradient=*/true);
+  gpu_check(cudaGetLastError(), "ctrl adam_update_state_f32");
   return {norm, true};
 }
 
 void CtrlBranchModule::save_pth(const std::string& path, const std::string& base_fingerprint) const {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("CtrlBranchModule::save_pth requires training_mode == true");
+  }
+  gpu_check(cudaDeviceSynchronize(), "save_pth sync");
   std::vector<float> h_params(impl_->total_params);
   gpu_check(cudaMemcpy(h_params.data(), impl_->params.p, impl_->total_params * sizeof(float),
                        cudaMemcpyDeviceToHost),
@@ -1129,23 +1277,33 @@ void CtrlBranchModule::save_pth(const std::string& path, const std::string& base
   tensors.push_back(make_f32("ctrl.audio_adapter.b1", {cfg_.hidden_dim}, impl_->off_b1, impl_->len_b1));
   tensors.push_back(make_f32("ctrl.audio_adapter.w2", {cfg_.model_dim, cfg_.hidden_dim}, impl_->off_w2, impl_->len_w2));
   tensors.push_back(make_f32("ctrl.audio_adapter.b2", {cfg_.model_dim}, impl_->off_b2, impl_->len_b2));
-  tensors.push_back(make_f32("ctrl.emo_evt_proj.weight", {cfg_.model_dim, cfg_.prefix_dim}, impl_->off_we, impl_->len_we));
-  tensors.push_back(make_f32("ctrl.emo_evt_proj.bias", {cfg_.model_dim}, impl_->off_be, impl_->len_be));
+  if (cfg_.use_emo_branch) {
+    tensors.push_back(make_f32("ctrl.emo_evt_proj.weight", {cfg_.model_dim, cfg_.prefix_dim}, impl_->off_we, impl_->len_we));
+    tensors.push_back(make_f32("ctrl.emo_evt_proj.bias", {cfg_.model_dim}, impl_->off_be, impl_->len_be));
+  }
   tensors.push_back(make_f32("ctrl.agent_state_emb", {cfg_.num_agent_states, cfg_.model_dim}, impl_->off_ag, impl_->len_ag));
   tensors.push_back(make_f32("ctrl.turn_head.weight", {cfg_.num_classes, cfg_.model_dim}, impl_->off_hw, impl_->len_hw));
   tensors.push_back(make_f32("ctrl.turn_head.bias", {cfg_.num_classes}, impl_->off_hb, impl_->len_hb));
-  if (cfg_.use_prosody_branch && impl_->len_wp > 0) {
+  const bool has_prosody = (cfg_.use_prosody_branch && impl_->len_wp > 0);
+  if (has_prosody) {
     tensors.push_back(make_f32("ctrl.prosody_proj.weight", {cfg_.model_dim, cfg_.prosody_dim}, impl_->off_wp, impl_->len_wp));
     tensors.push_back(make_f32("ctrl.prosody_proj.bias", {cfg_.model_dim}, impl_->off_bp, impl_->len_bp));
   }
 
-  std::string manifest;
+  Json::Value meta(Json::objectValue);
+  meta["format"] = "rwkv_duplex_v4_ctrl";
   if (!base_fingerprint.empty()) {
-    manifest = "{\"format\":\"rwkv_duplex_v4_ctrl\",\"base_sha256\":\"" + base_fingerprint +
-               "\",\"use_emo_branch\":" + std::string(cfg_.use_emo_branch ? "true" : "false") +
-               ",\"use_prosody_branch\":" + std::string(cfg_.use_prosody_branch ? "true" : "false") +
-               ",\"num_agent_states\":" + std::to_string(cfg_.num_agent_states) + "}";
+    meta["base_sha256"] = base_fingerprint;
   }
+  meta["use_emo_branch"] = cfg_.use_emo_branch;
+  meta["use_prosody_branch"] = has_prosody;
+  meta["num_agent_states"] = cfg_.num_agent_states;
+  meta["hidden_dim"] = cfg_.hidden_dim;
+  meta["model_dim"] = cfg_.model_dim;
+  meta["num_classes"] = cfg_.num_classes;
+  Json::StreamWriterBuilder wb;
+  wb["indentation"] = "";
+  const std::string manifest = Json::writeString(wb, meta);
   llm_infer::write_pth(path, tensors, manifest, "archive/v4_ctrl.json");
 }
 
@@ -1159,7 +1317,9 @@ CtrlHeadConfig CtrlBranchModule::peek_pth_config(const std::string& path) {
     throw std::runtime_error("CtrlBranchModule::peek_pth_config parse failed: " + recs_res.status().message());
   }
   CtrlHeadConfig cfg{};
-  cfg.use_prosody_branch = false;
+  bool has_emo_tensor = false;
+  bool has_prosody_tensor = false;
+  int ag_rows_from_tensor = 0;
   for (const auto& r : recs_res.value()) {
     if (r.name == "ctrl.audio_adapter.w1" && r.shape.size() == 2) {
       cfg.hidden_dim = static_cast<int>(r.shape[0]);
@@ -1168,12 +1328,43 @@ CtrlHeadConfig CtrlBranchModule::peek_pth_config(const std::string& path) {
       cfg.model_dim = static_cast<int>(r.shape[0]);
       cfg.hidden_dim = static_cast<int>(r.shape[1]);
     } else if (r.name == "ctrl.emo_evt_proj.weight" && r.shape.size() == 2) {
+      has_emo_tensor = true;
       cfg.prefix_dim = static_cast<int>(r.shape[1]);
     } else if (r.name == "ctrl.prosody_proj.weight" && r.shape.size() == 2) {
-      cfg.use_prosody_branch = true;
+      has_prosody_tensor = true;
       cfg.prosody_dim = static_cast<int>(r.shape[1]);
+    } else if (r.name == "ctrl.agent_state_emb" && r.shape.size() == 2 && r.shape[0] > 0) {
+      ag_rows_from_tensor = static_cast<int>(r.shape[0]);
     } else if (r.name == "ctrl.turn_head.weight" && r.shape.size() == 2) {
       cfg.num_classes = static_cast<int>(r.shape[0]);
+    }
+  }
+  cfg.use_emo_branch = has_emo_tensor;
+  cfg.use_prosody_branch = has_prosody_tensor;
+  if (ag_rows_from_tensor > 0) {
+    cfg.num_agent_states = ag_rows_from_tensor;
+  }
+
+  if (const auto* ent = arch_res.value().find_entry("archive/v4_ctrl.json")) {
+    auto bytes_res = arch_res.value().read_stored_entry(*ent);
+    if (bytes_res.ok() && !bytes_res.value().empty()) {
+      Json::CharReaderBuilder rb;
+      Json::Value meta;
+      std::string errs;
+      std::istringstream iss(std::string(
+          reinterpret_cast<const char*>(bytes_res.value().data()), bytes_res.value().size()));
+      if (Json::parseFromStream(rb, iss, &meta, &errs) && meta.isObject()) {
+        if (meta.isMember("use_emo_branch") && meta["use_emo_branch"].isBool()) {
+          cfg.use_emo_branch = meta["use_emo_branch"].asBool() && has_emo_tensor;
+        }
+        if (meta.isMember("use_prosody_branch") && meta["use_prosody_branch"].isBool()) {
+          cfg.use_prosody_branch = meta["use_prosody_branch"].asBool() && has_prosody_tensor;
+        }
+        if (meta.isMember("num_agent_states") && meta["num_agent_states"].isInt()) {
+          const int nag = meta["num_agent_states"].asInt();
+          if (nag >= 1 && nag <= 8) cfg.num_agent_states = nag;
+        }
+      }
     }
   }
   return cfg;
@@ -1186,6 +1377,31 @@ void CtrlBranchModule::load_pth(const std::string& path) {
   if (!recs_res.ok()) throw std::runtime_error("CtrlBranchModule::load_pth parse failed: " + recs_res.status().message());
   std::map<std::string, llm_infer::TensorRecord> rec_map;
   for (const auto& r : recs_res.value()) rec_map[r.name] = r;
+
+  bool file_use_emo = (rec_map.count("ctrl.emo_evt_proj.weight") > 0 &&
+                       rec_map.count("ctrl.emo_evt_proj.bias") > 0);
+  bool file_use_prosody = (rec_map.count("ctrl.prosody_proj.weight") > 0 &&
+                           rec_map.count("ctrl.prosody_proj.bias") > 0);
+  if (const auto* ent = arch_res.value().find_entry("archive/v4_ctrl.json")) {
+    auto bytes_res = arch_res.value().read_stored_entry(*ent);
+    if (bytes_res.ok() && !bytes_res.value().empty()) {
+      Json::CharReaderBuilder rb;
+      Json::Value meta;
+      std::string errs;
+      std::istringstream iss(std::string(
+          reinterpret_cast<const char*>(bytes_res.value().data()), bytes_res.value().size()));
+      if (Json::parseFromStream(rb, iss, &meta, &errs) && meta.isObject()) {
+        if (meta.isMember("use_emo_branch") && meta["use_emo_branch"].isBool() &&
+            !meta["use_emo_branch"].asBool()) {
+          file_use_emo = false;
+        }
+        if (meta.isMember("use_prosody_branch") && meta["use_prosody_branch"].isBool() &&
+            !meta["use_prosody_branch"].asBool()) {
+          file_use_prosody = false;
+        }
+      }
+    }
+  }
 
   std::vector<float> h_params(impl_->total_params, 0.0f);
   auto load_slice = [&](const std::string& name, size_t off, size_t len, bool allow_prefix = false) {
@@ -1202,8 +1418,11 @@ void CtrlBranchModule::load_pth(const std::string& path) {
   load_slice("ctrl.audio_adapter.b1", impl_->off_b1, impl_->len_b1);
   load_slice("ctrl.audio_adapter.w2", impl_->off_w2, impl_->len_w2);
   load_slice("ctrl.audio_adapter.b2", impl_->off_b2, impl_->len_b2);
-  load_slice("ctrl.emo_evt_proj.weight", impl_->off_we, impl_->len_we);
-  load_slice("ctrl.emo_evt_proj.bias", impl_->off_be, impl_->len_be);
+  // Never load random untrained `emo_evt_proj` weights when `use_emo_branch` was disabled!
+  if (cfg_.use_emo_branch && file_use_emo) {
+    load_slice("ctrl.emo_evt_proj.weight", impl_->off_we, impl_->len_we);
+    load_slice("ctrl.emo_evt_proj.bias", impl_->off_be, impl_->len_be);
+  }
   load_slice("ctrl.agent_state_emb", impl_->off_ag, impl_->len_ag, /*allow_prefix=*/true);
   {
     auto it = rec_map.find("ctrl.agent_state_emb");
@@ -1221,13 +1440,12 @@ void CtrlBranchModule::load_pth(const std::string& path) {
   }
   load_slice("ctrl.turn_head.weight", impl_->off_hw, impl_->len_hw);
   load_slice("ctrl.turn_head.bias", impl_->off_hb, impl_->len_hb);
-  if (cfg_.use_prosody_branch && impl_->len_wp > 0) {
-    if (rec_map.count("ctrl.prosody_proj.weight")) {
-      load_slice("ctrl.prosody_proj.weight", impl_->off_wp, impl_->len_wp);
-      load_slice("ctrl.prosody_proj.bias", impl_->off_bp, impl_->len_bp);
-    }
+  if (cfg_.use_prosody_branch && impl_->len_wp > 0 && file_use_prosody) {
+    load_slice("ctrl.prosody_proj.weight", impl_->off_wp, impl_->len_wp);
+    load_slice("ctrl.prosody_proj.bias", impl_->off_bp, impl_->len_bp);
   }
 
+  gpu_check(cudaDeviceSynchronize(), "ctrl load_pth pre-sync");
   if (!cfg_.training_mode) {
     auto upload_bf16 = [&](DeviceBuffer<bf16>& dst, size_t off, size_t len, const char* nm) {
       std::vector<bf16> b(len);
@@ -1252,12 +1470,14 @@ void CtrlBranchModule::load_pth(const std::string& path) {
       upload_f32(impl_->wp_f32, impl_->off_wp, impl_->len_wp, "ctrl load wp_f32");
       upload_f32(impl_->bp_f32, impl_->off_bp, impl_->len_bp, "ctrl load bp_f32");
     }
+    gpu_check(cudaDeviceSynchronize(), "ctrl load_pth post-sync");
     return;
   }
 
   gpu_check(cudaMemcpy(impl_->params.p, h_params.data(), impl_->total_params * sizeof(float),
                        cudaMemcpyHostToDevice),
             "ctrl load upload");
+  gpu_check(cudaDeviceSynchronize(), "ctrl load_pth post-sync");
 }
 
 }  // namespace v4

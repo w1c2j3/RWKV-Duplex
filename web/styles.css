@@ -70,6 +70,12 @@ svg {
   fill: none;
   flex-shrink: 0;
 }
+.svg-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
 [hidden] { display: none !important; }
 
 .shell {
@@ -296,6 +302,8 @@ time, output, #level, .mono-dim {
   pointer-events: auto;
 }
 .conversation.has-chat .stage-cta { display: none; }
+.conversation.compact-stage .stage-cta { margin-top: 18px; }
+.conversation.compact-stage .stage-cta p { margin: 4px 0 10px; }
 .stage-cta h1 { font-size: clamp(19px, 1.8vw, 25px); font-weight: 600; letter-spacing: .6px; }
 .stage-cta p { color: var(--dim); font-size: 13px; margin: 7px 0 18px; }
 
@@ -359,6 +367,21 @@ time, output, #level, .mono-dim {
   background: linear-gradient(135deg, #1f4894, #2856a8);
   border-color: rgba(94, 150, 255, .42);
   border-radius: 14px 4px 14px 14px;
+}
+.session-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 16px;
+  color: var(--dim);
+  font-size: 11.5px;
+}
+.session-divider::before,
+.session-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: rgba(56, 86, 134, .45);
 }
 
 /* Streaming Segment Playback States */

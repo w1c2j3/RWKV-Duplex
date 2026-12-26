@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
+from py_duplex.dsh_voice_protocol import current_date_line
+
 
 @dataclass(frozen=True)
 class VoiceSpec:
@@ -214,5 +216,5 @@ def build_persona_system_prompt(voice_id: str) -> str:
         "For greetings, casual banter, photography tips, subjective travel/lifestyle recommendations, or requests requiring unavailable local sensors/private access, answer directly WITHOUT calling any tool. "
         "Every spoken reply MUST start with one tone tag ([自然], [轻松], [关切], or [认真]) followed by 2-3 natural, lively, varied spoken Chinese sentences. "
         "Never repeat canned openings like '稍等' or '刚帮你查了一下' every turn, and never output Markdown, URLs, citations [S1], bullet lists, parentheses, or em-dashes.\n"
-        "Current date: 2026-12-22 (Asia/Shanghai, UTC+08:00)."
+        f"{current_date_line()}"
     )

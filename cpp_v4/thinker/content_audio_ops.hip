@@ -67,6 +67,20 @@ inline void cblas_check(decltype(kV4CBlasOk) st, const char* what) {
   }
 }
 
+struct ScopedCBlasHandle {
+  v4CBlasHandle h = nullptr;
+  ScopedCBlasHandle() = default;
+  ~ScopedCBlasHandle() {
+    if (h) v4c_blas_destroy(h);
+  }
+  ScopedCBlasHandle(const ScopedCBlasHandle&) = delete;
+  ScopedCBlasHandle& operator=(const ScopedCBlasHandle&) = delete;
+  void init() {
+    if (!h) cblas_check(v4c_blas_create(&h), "create");
+  }
+  operator v4CBlasHandle() const noexcept { return h; }
+};
+
 inline int cgrid_for(size_t n, int block = 256) {
   return static_cast<int>((n + static_cast<size_t>(block) - 1) / static_cast<size_t>(block));
 }
@@ -249,6 +263,7 @@ __global__ void cproj_pack_audio_slots_bf16_kernel(
     const int32_t* __restrict__ aud_src_idx,
     bf16* __restrict__ z_compact,
     int num_aud_slots,
+    int num_stacks,
     int C) {
   const size_t total = static_cast<size_t>(num_aud_slots) * C;
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -260,8 +275,10 @@ __global__ void cproj_pack_audio_slots_bf16_kernel(
     z_compact[i] = to_bf16(aud_bos[col]);
   } else if (src == -3) {
     z_compact[i] = to_bf16(aud_eos[col]);
-  } else {
+  } else if (src >= 0 && src < num_stacks && z_body != nullptr) {
     z_compact[i] = z_body[static_cast<size_t>(src) * C + col];
+  } else {
+    z_compact[i] = to_bf16(0.0f);
   }
 }
 
@@ -295,7 +312,7 @@ __global__ void cproj_gather_dx0_bf16_kernel(
   dx0_compact[i] = dx0_full[static_cast<size_t>(row) * C + col];
 }
 
-// Unpacks `dz_compact [num_aud_slots, C]` BF16 -> accumulates `g_aud_bos`, `g_aud_eos`, and writes `dz_body [num_stacks, C]` FP32.
+// Unpacks `dz_compact [num_aud_slots, C]` BF16 -> accumulates `g_aud_bos`, `g_aud_eos`, and `dz_body [num_stacks, C]` FP32.
 __global__ void cproj_unpack_grad_kernel(
     const bf16* __restrict__ dz_compact,
     const int32_t* __restrict__ aud_src_idx,
@@ -303,6 +320,7 @@ __global__ void cproj_unpack_grad_kernel(
     float* __restrict__ g_aud_eos,
     float* __restrict__ dz_body_f32,
     int num_aud_slots,
+    int num_stacks,
     int C) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col >= C) return;
@@ -315,8 +333,8 @@ __global__ void cproj_unpack_grad_kernel(
       sum_bos += v;
     } else if (src == -3) {
       sum_eos += v;
-    } else if (src >= 0) {
-      dz_body_f32[static_cast<size_t>(src) * C + col] = v;
+    } else if (src >= 0 && src < num_stacks) {
+      dz_body_f32[static_cast<size_t>(src) * C + col] += v;
     }
   }
   g_aud_bos[col] += sum_bos;
@@ -378,7 +396,8 @@ __global__ void broadcast_sys_shifts_bf16_kernel(
 
 struct ContentAudioProjector::Impl {
   ContentProjectorConfig cfg;
-  v4CBlasHandle blas = nullptr;
+  ScopedCBlasHandle blas;
+  cudaStream_t blas_stream = nullptr;
   int in_dim = 0;
 
   // Contiguous FP32 parameter slab: [w1, b1, w2, b2, aud_bos, aud_eos]
@@ -400,6 +419,7 @@ struct ContentAudioProjector::Impl {
 
   // Forward/backward workspace (resized lazily)
   int cap_stacks = 0;
+  int last_num_stacks = 0;
   DeviceBuffer<float> x_ln, h1_pre, h1_post, z_f32;
   DeviceBuffer<float> dz_f32, d_h1_post, d_h1_pre;
   DeviceBuffer<bf16> x_ln_bf16, h1_bf16, z_bf16;
@@ -407,6 +427,9 @@ struct ContentAudioProjector::Impl {
   Impl(const ContentProjectorConfig& c, uint64_t seed) : cfg(c) {
     if (cfg.frame_dim != 512) {
       throw std::invalid_argument("ContentAudioProjector requires frame_dim == 512");
+    }
+    if (cfg.stack_k <= 0 || cfg.hidden_dim <= 0 || cfg.model_dim <= 0) {
+      throw std::invalid_argument("ContentAudioProjector requires stack_k, hidden_dim, model_dim > 0");
     }
     in_dim = cfg.stack_k * cfg.frame_dim;
 
@@ -440,7 +463,7 @@ struct ContentAudioProjector::Impl {
       return;
     }
 
-    cblas_check(v4c_blas_create(&blas), "create");
+    blas.init();
     params.resize(total_params, "cproj params");
     grads.resize(total_params, "cproj grads");
     m1.resize(total_params, "cproj m1");
@@ -468,9 +491,7 @@ struct ContentAudioProjector::Impl {
               "cproj init upload");
   }
 
-  ~Impl() {
-    if (blas) v4c_blas_destroy(blas);
-  }
+  ~Impl() = default;
 
   void ensure_ws(int num_stacks) {
     if (num_stacks <= cap_stacks) return;
@@ -491,7 +512,10 @@ struct ContentAudioProjector::Impl {
   }
 
   void set_stream(cudaStream_t stream) {
-    if (blas) cblas_check(v4c_blas_set_stream(blas, stream), "set_stream");
+    if (blas.h && blas_stream != stream) {
+      cblas_check(v4c_blas_set_stream(blas.h, stream), "set_stream");
+      blas_stream = stream;
+    }
   }
 };
 
@@ -540,13 +564,21 @@ void ContentAudioProjector::forward_stacks_bf16(cudaStream_t stream,
                                                 const bf16* d_stacked_bf16,
                                                 int num_stacks,
                                                 bf16* d_z_body_bf16) {
-  if (num_stacks <= 0) return;
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::forward_stacks_bf16 requires training_mode == true");
+  }
+  if (num_stacks <= 0) {
+    impl_->last_num_stacks = 0;
+    return;
+  }
   impl_->ensure_ws(num_stacks);
+  impl_->last_num_stacks = num_stacks;
   impl_->set_stream(stream);
 
   // 1. Independent LN512 on every 512-dim frame inside [num_stacks, stack_k, 512]
   cproj_ln512_from_bf16_kernel<<<num_stacks * cfg_.stack_k, 256, 0, stream>>>(
       d_stacked_bf16, impl_->x_ln.p);
+  gpu_check(cudaGetLastError(), "cproj ln512");
 
   const float alpha = 1.0f, beta0 = 0.0f;
   // 2. h1_pre[M, H] = x_ln[M, D_in] @ w1[H, D_in]^T
@@ -562,6 +594,7 @@ void ContentAudioProjector::forward_stacks_bf16(cudaStream_t stream,
   const size_t n_h = static_cast<size_t>(num_stacks) * cfg_.hidden_dim;
   cproj_add_bias_silu_f32_kernel<<<cgrid_for(n_h), 256, 0, stream>>>(
       impl_->h1_pre.p, impl_->params.p + impl_->off_b1, impl_->h1_post.p, n_h, cfg_.hidden_dim);
+  gpu_check(cudaGetLastError(), "cproj add_bias_silu");
 
   // 3. z_f32[M, C] = h1_post[M, H] @ w2[C, H]^T
   cblas_check(v4c_sgemm(impl_->blas, kV4COpT, kV4COpN,
@@ -576,14 +609,23 @@ void ContentAudioProjector::forward_stacks_bf16(cudaStream_t stream,
   const size_t n_c = static_cast<size_t>(num_stacks) * cfg_.model_dim;
   cproj_add_bias_to_bf16_kernel<<<cgrid_for(n_c), 256, 0, stream>>>(
       impl_->z_f32.p, impl_->params.p + impl_->off_b2, d_z_body_bf16, n_c, cfg_.model_dim);
+  gpu_check(cudaGetLastError(), "cproj add_bias_to_bf16");
 }
 
 void ContentAudioProjector::pack_audio_slots_bf16(cudaStream_t stream,
                                                   const bf16* d_z_body_bf16,
                                                   const int32_t* d_aud_src_idx,
                                                   int num_aud_slots,
-                                                  bf16* d_z_compact_bf16) const {
+                                                  bf16* d_z_compact_bf16,
+                                                  int num_stacks) const {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::pack_audio_slots_bf16 requires training_mode == true");
+  }
   if (num_aud_slots <= 0) return;
+  const int eff_stacks = (num_stacks >= 0) ? num_stacks : impl_->last_num_stacks;
+  if (eff_stacks < 0 || (eff_stacks > 0 && eff_stacks > impl_->cap_stacks)) {
+    throw std::out_of_range("ContentAudioProjector::pack_audio_slots_bf16: num_stacks exceeds cap_stacks");
+  }
   const size_t total = static_cast<size_t>(num_aud_slots) * cfg_.model_dim;
   cproj_pack_audio_slots_bf16_kernel<<<cgrid_for(total), 256, 0, stream>>>(
       d_z_body_bf16,
@@ -592,7 +634,9 @@ void ContentAudioProjector::pack_audio_slots_bf16(cudaStream_t stream,
       d_aud_src_idx,
       d_z_compact_bf16,
       num_aud_slots,
+      eff_stacks,
       cfg_.model_dim);
+  gpu_check(cudaGetLastError(), "cproj pack_audio_slots_bf16");
 }
 
 void ContentAudioProjector::scatter_audio_x0_bf16(cudaStream_t stream,
@@ -601,10 +645,11 @@ void ContentAudioProjector::scatter_audio_x0_bf16(cudaStream_t stream,
                                                   int num_aud_slots,
                                                   int model_dim,
                                                   bf16* d_x0_full) {
-  if (num_aud_slots <= 0) return;
+  if (num_aud_slots <= 0 || model_dim <= 0) return;
   const size_t total = static_cast<size_t>(num_aud_slots) * model_dim;
   cproj_scatter_x0_bf16_kernel<<<cgrid_for(total), 256, 0, stream>>>(
       d_x0_aud_compact, d_aud_row_idx, d_x0_full, num_aud_slots, model_dim);
+  gpu_check(cudaGetLastError(), "cproj scatter_x0_bf16");
 }
 
 void ContentAudioProjector::gather_audio_dx0_bf16(cudaStream_t stream,
@@ -613,10 +658,11 @@ void ContentAudioProjector::gather_audio_dx0_bf16(cudaStream_t stream,
                                                   int num_aud_slots,
                                                   int model_dim,
                                                   bf16* d_dx0_aud_compact) {
-  if (num_aud_slots <= 0) return;
+  if (num_aud_slots <= 0 || model_dim <= 0) return;
   const size_t total = static_cast<size_t>(num_aud_slots) * model_dim;
   cproj_gather_dx0_bf16_kernel<<<cgrid_for(total), 256, 0, stream>>>(
       d_x0_grad_full, d_aud_row_idx, d_dx0_aud_compact, num_aud_slots, model_dim);
+  gpu_check(cudaGetLastError(), "cproj gather_dx0_bf16");
 }
 
 void ContentAudioProjector::backward_from_compact_bf16(cudaStream_t stream,
@@ -624,7 +670,13 @@ void ContentAudioProjector::backward_from_compact_bf16(cudaStream_t stream,
                                                        const int32_t* d_aud_src_idx,
                                                        int num_aud_slots,
                                                        int num_stacks) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::backward_from_compact_bf16 requires training_mode == true");
+  }
   if (num_aud_slots <= 0) return;
+  if (num_stacks < 0 || (num_stacks > 0 && num_stacks > impl_->cap_stacks)) {
+    throw std::out_of_range("ContentAudioProjector::backward_from_compact_bf16: num_stacks exceeds cap_stacks");
+  }
   impl_->set_stream(stream);
   if (num_stacks > 0) {
     gpu_check(cudaMemsetAsync(impl_->dz_f32.p, 0,
@@ -633,21 +685,24 @@ void ContentAudioProjector::backward_from_compact_bf16(cudaStream_t stream,
               "cproj zero dz");
   }
 
-  cproj_unpack_grad_kernel<<<cgrid_for(cfg_.model_dim), 256, 0, stream>>>(
+  cproj_unpack_grad_kernel<<<cgrid_for(static_cast<size_t>(cfg_.model_dim)), 256, 0, stream>>>(
       d_dz_compact_bf16,
       d_aud_src_idx,
       impl_->grads.p + impl_->off_bos,
       impl_->grads.p + impl_->off_eos,
       impl_->dz_f32.p,
       num_aud_slots,
+      num_stacks,
       cfg_.model_dim);
+  gpu_check(cudaGetLastError(), "cproj unpack_grad");
 
   if (num_stacks <= 0) return;
   const float alpha = 1.0f, beta0 = 0.0f, beta1 = 1.0f;
 
   // g_b2 += sum_rows(dz_f32)
-  cproj_reduce_cols_sum_f32_kernel<<<cgrid_for(cfg_.model_dim), 256, 0, stream>>>(
+  cproj_reduce_cols_sum_f32_kernel<<<cgrid_for(static_cast<size_t>(cfg_.model_dim)), 256, 0, stream>>>(
       impl_->dz_f32.p, impl_->grads.p + impl_->off_b2, num_stacks, cfg_.model_dim);
+  gpu_check(cudaGetLastError(), "cproj bwd b2");
 
   // g_w2[C, H] += dz_f32[M, C]^T @ h1_post[M, H]
   cblas_check(v4c_sgemm(impl_->blas, kV4COpN, kV4COpT,
@@ -672,10 +727,12 @@ void ContentAudioProjector::backward_from_compact_bf16(cudaStream_t stream,
   const size_t n_h = static_cast<size_t>(num_stacks) * cfg_.hidden_dim;
   cproj_silu_backward_f32_kernel<<<cgrid_for(n_h), 256, 0, stream>>>(
       impl_->h1_pre.p, impl_->d_h1_post.p, impl_->d_h1_pre.p, n_h);
+  gpu_check(cudaGetLastError(), "cproj bwd silu");
 
   // g_b1 & g_w1[H, D_in] += d_h1_pre[M, H]^T @ x_ln[M, D_in]
-  cproj_reduce_cols_sum_f32_kernel<<<cgrid_for(cfg_.hidden_dim), 256, 0, stream>>>(
+  cproj_reduce_cols_sum_f32_kernel<<<cgrid_for(static_cast<size_t>(cfg_.hidden_dim)), 256, 0, stream>>>(
       impl_->d_h1_pre.p, impl_->grads.p + impl_->off_b1, num_stacks, cfg_.hidden_dim);
+  gpu_check(cudaGetLastError(), "cproj bwd b1");
 
   cblas_check(v4c_sgemm(impl_->blas, kV4COpN, kV4COpT,
                         impl_->in_dim, cfg_.hidden_dim, num_stacks,
@@ -696,25 +753,31 @@ void ContentAudioProjector::forward_utterance_f16(cudaStream_t stream,
   if (!cfg_.training_mode) {
     cproj_ln512_to_bf16_kernel<<<num_stacks * cfg_.stack_k, 256, 0, stream>>>(
         d_stacked_bf16, impl_->x_ln_bf16.p);
+    gpu_check(cudaGetLastError(), "cproj inf ln512");
     rwkv7_v3a_linear_bf16_orig_launch(
         stream, num_stacks, impl_->in_dim, cfg_.hidden_dim,
         impl_->x_ln_bf16.p, impl_->w1_bf16.p, impl_->h1_bf16.p);
+    gpu_check(cudaGetLastError(), "cproj inf w1");
     const size_t n_h = static_cast<size_t>(num_stacks) * cfg_.hidden_dim;
     cproj_add_bias_silu_bf16_inplace_kernel<<<cgrid_for(n_h), 256, 0, stream>>>(
         impl_->h1_bf16.p, impl_->b1_f32.p, n_h, cfg_.hidden_dim);
+    gpu_check(cudaGetLastError(), "cproj inf silu");
     rwkv7_v3a_linear_bf16_orig_launch(
         stream, num_stacks, cfg_.hidden_dim, cfg_.model_dim,
         impl_->h1_bf16.p, impl_->w2_bf16.p, impl_->z_bf16.p);
+    gpu_check(cudaGetLastError(), "cproj inf w2");
     const size_t total = static_cast<size_t>(num_stacks + 2) * cfg_.model_dim;
     cproj_assemble_utterance_from_bf16_to_f16_kernel<<<cgrid_for(total), 256, 0, stream>>>(
         impl_->bos_f32.p, impl_->eos_f32.p, impl_->z_bf16.p, impl_->b2_f32.p,
         d_out_embeds_f16, num_stacks, cfg_.model_dim);
+    gpu_check(cudaGetLastError(), "cproj inf assemble_f16");
     return;
   }
   impl_->set_stream(stream);
 
   cproj_ln512_from_bf16_kernel<<<num_stacks * cfg_.stack_k, 256, 0, stream>>>(
       d_stacked_bf16, impl_->x_ln.p);
+  gpu_check(cudaGetLastError(), "cproj infer f32 ln512");
 
   const float alpha = 1.0f, beta0 = 0.0f;
   cblas_check(v4c_sgemm(impl_->blas, kV4COpT, kV4COpN,
@@ -729,6 +792,7 @@ void ContentAudioProjector::forward_utterance_f16(cudaStream_t stream,
   const size_t n_h = static_cast<size_t>(num_stacks) * cfg_.hidden_dim;
   cproj_add_bias_silu_f32_kernel<<<cgrid_for(n_h), 256, 0, stream>>>(
       impl_->h1_pre.p, impl_->params.p + impl_->off_b1, impl_->h1_post.p, n_h, cfg_.hidden_dim);
+  gpu_check(cudaGetLastError(), "cproj infer f32 silu");
 
   cblas_check(v4c_sgemm(impl_->blas, kV4COpT, kV4COpN,
                         cfg_.model_dim, num_stacks, cfg_.hidden_dim,
@@ -748,20 +812,32 @@ void ContentAudioProjector::forward_utterance_f16(cudaStream_t stream,
       d_out_embeds_f16,
       num_stacks,
       cfg_.model_dim);
+  gpu_check(cudaGetLastError(), "cproj infer f32 assemble_f16");
 }
 
 float ContentAudioProjector::calibrate_output_rms(cudaStream_t stream,
                                                   const bf16* d_stacked_bf16,
                                                   int num_stacks,
                                                   float target_rms) {
-  if (num_stacks <= 0) return target_rms;
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::calibrate_output_rms requires training_mode == true");
+  }
+  if (num_stacks <= 0 || target_rms <= 0.0f) return target_rms;
   DeviceBuffer<bf16> d_tmp;
   d_tmp.resize(static_cast<size_t>(num_stacks) * cfg_.model_dim, "cproj cal tmp");
   forward_stacks_bf16(stream, d_stacked_bf16, num_stacks, d_tmp.p);
   std::vector<bf16> h_z(static_cast<size_t>(num_stacks) * cfg_.model_dim);
+  std::vector<float> h_bos(impl_->len_bos);
+  std::vector<float> h_eos(impl_->len_eos);
   gpu_check(cudaMemcpyAsync(h_z.data(), d_tmp.p, h_z.size() * sizeof(bf16),
                             cudaMemcpyDeviceToHost, stream),
             "cproj cal copy");
+  gpu_check(cudaMemcpyAsync(h_bos.data(), impl_->params.p + impl_->off_bos,
+                            h_bos.size() * sizeof(float), cudaMemcpyDeviceToHost, stream),
+            "cproj cal copy bos");
+  gpu_check(cudaMemcpyAsync(h_eos.data(), impl_->params.p + impl_->off_eos,
+                            h_eos.size() * sizeof(float), cudaMemcpyDeviceToHost, stream),
+            "cproj cal copy eos");
   gpu_check(cudaStreamSynchronize(stream), "cproj cal sync");
 
   double sum_sq = 0.0;
@@ -780,23 +856,52 @@ float ContentAudioProjector::calibrate_output_rms(cudaStream_t stream,
     const float sc = target_rms / cur_rms;
     cproj_scale_slice_f32_kernel<<<cgrid_for(impl_->len_w2), 256, 0, stream>>>(
         impl_->params.p + impl_->off_w2, impl_->len_w2, sc);
+    gpu_check(cudaGetLastError(), "cproj cal scale w2");
     cproj_scale_slice_f32_kernel<<<cgrid_for(impl_->len_b2), 256, 0, stream>>>(
         impl_->params.p + impl_->off_b2, impl_->len_b2, sc);
-    gpu_check(cudaStreamSynchronize(stream), "cproj cal scale sync");
+    gpu_check(cudaGetLastError(), "cproj cal scale b2");
   }
+
+  auto centered_rms_vec = [](const std::vector<float>& v) -> float {
+    if (v.empty()) return 0.0f;
+    double mean = 0.0;
+    for (float x : v) mean += static_cast<double>(x);
+    mean /= static_cast<double>(v.size());
+    double sq = 0.0;
+    for (float x : v) {
+      const double d = static_cast<double>(x) - mean;
+      sq += d * d;
+    }
+    return static_cast<float>(std::sqrt(sq / static_cast<double>(v.size())));
+  };
+  const float bos_rms = centered_rms_vec(h_bos);
+  if (bos_rms > 1.0e-7f) {
+    cproj_scale_slice_f32_kernel<<<cgrid_for(impl_->len_bos), 256, 0, stream>>>(
+        impl_->params.p + impl_->off_bos, impl_->len_bos, target_rms / bos_rms);
+    gpu_check(cudaGetLastError(), "cproj cal scale bos");
+  }
+  const float eos_rms = centered_rms_vec(h_eos);
+  if (eos_rms > 1.0e-7f) {
+    cproj_scale_slice_f32_kernel<<<cgrid_for(impl_->len_eos), 256, 0, stream>>>(
+        impl_->params.p + impl_->off_eos, impl_->len_eos, target_rms / eos_rms);
+    gpu_check(cudaGetLastError(), "cproj cal scale eos");
+  }
+  gpu_check(cudaStreamSynchronize(stream), "cproj cal scale sync");
   return cur_rms;
 }
 
 void ContentAudioProjector::zero_grad(cudaStream_t stream) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::zero_grad requires training_mode == true");
+  }
   gpu_check(cudaMemsetAsync(impl_->grads.p, 0, impl_->total_params * sizeof(float), stream),
             "cproj zero_grad");
 }
 
-std::pair<float, bool> ContentAudioProjector::clip_and_adamw_step(cudaStream_t stream,
-                                                                  uint64_t step,
-                                                                  float lr,
-                                                                  float weight_decay,
-                                                                  float max_grad_norm) {
+std::pair<float, bool> ContentAudioProjector::compute_grad_norm(cudaStream_t stream) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::compute_grad_norm requires training_mode == true");
+  }
   gradient_norm_and_check_f32(stream, impl_->grads.p, impl_->total_params,
                               impl_->d_norm_sq.p, impl_->d_bad_flag.p);
   double h_norm_sq = 0.0;
@@ -808,7 +913,30 @@ std::pair<float, bool> ContentAudioProjector::clip_and_adamw_step(cudaStream_t s
   gpu_check(cudaStreamSynchronize(stream), "cproj sync grad check");
 
   const float norm = static_cast<float>(std::sqrt(std::max(0.0, h_norm_sq)));
-  if (h_bad != 0 || !std::isfinite(norm)) {
+  const bool finite_ok = (h_bad == 0) && std::isfinite(h_norm_sq) && std::isfinite(norm);
+  return {norm, finite_ok};
+}
+
+void ContentAudioProjector::scale_grad(cudaStream_t stream, float scale) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::scale_grad requires training_mode == true");
+  }
+  if (impl_->total_params == 0 || std::abs(scale - 1.0f) <= 1.0e-7f) return;
+  cproj_scale_slice_f32_kernel<<<cgrid_for(impl_->total_params), 256, 0, stream>>>(
+      impl_->grads.p, impl_->total_params, scale);
+  gpu_check(cudaGetLastError(), "cproj scale_grad");
+}
+
+std::pair<float, bool> ContentAudioProjector::clip_and_adamw_step(cudaStream_t stream,
+                                                                  uint64_t step,
+                                                                  float lr,
+                                                                  float weight_decay,
+                                                                  float max_grad_norm) {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::clip_and_adamw_step requires training_mode == true");
+  }
+  const auto [norm, finite_ok] = compute_grad_norm(stream);
+  if (!finite_ok) {
     zero_grad(stream);
     return {norm, false};
   }
@@ -825,10 +953,15 @@ std::pair<float, bool> ContentAudioProjector::clip_and_adamw_step(cudaStream_t s
   cfg.grad_scale = gscale;
   adam_update_state_f32(stream, impl_->params.p, impl_->grads.p, impl_->m1.p, impl_->m2.p,
                         impl_->total_params, step, cfg, /*zero_gradient=*/true);
+  gpu_check(cudaGetLastError(), "cproj adam_update_state_f32");
   return {norm, true};
 }
 
 void ContentAudioProjector::save_pth(const std::string& path, const std::string& base_fingerprint) const {
+  if (!cfg_.training_mode) {
+    throw std::logic_error("ContentAudioProjector::save_pth requires training_mode == true");
+  }
+  gpu_check(cudaDeviceSynchronize(), "save_pth sync");
   std::vector<float> h_params(impl_->total_params);
   gpu_check(cudaMemcpy(h_params.data(), impl_->params.p, impl_->total_params * sizeof(float),
                        cudaMemcpyDeviceToHost),
@@ -908,6 +1041,7 @@ void ContentAudioProjector::load_pth(const std::string& path) {
     return td.value().values;
   };
 
+  gpu_check(cudaDeviceSynchronize(), "cproj load_pth pre-sync");
   if (!cfg_.training_mode) {
     auto upload_bf16 = [&](const std::string& name, DeviceBuffer<bf16>& dst, size_t len) {
       const auto vals = read_f32(name, len);
@@ -925,6 +1059,7 @@ void ContentAudioProjector::load_pth(const std::string& path) {
     upload_f32("content.audio_proj.b2", impl_->b2_f32, impl_->len_b2);
     upload_f32("content.audio_proj.aud_bos", impl_->bos_f32, impl_->len_bos);
     upload_f32("content.audio_proj.aud_eos", impl_->eos_f32, impl_->len_eos);
+    gpu_check(cudaDeviceSynchronize(), "cproj load_pth post-sync");
     return;
   }
 
@@ -943,6 +1078,7 @@ void ContentAudioProjector::load_pth(const std::string& path) {
   gpu_check(cudaMemcpy(impl_->params.p, h_params.data(), impl_->total_params * sizeof(float),
                        cudaMemcpyHostToDevice),
             "cproj load upload");
+  gpu_check(cudaDeviceSynchronize(), "cproj load_pth post-sync");
 }
 
 void broadcast_sys_state_f32(cudaStream_t stream,
@@ -951,9 +1087,11 @@ void broadcast_sys_state_f32(cudaStream_t stream,
                              size_t state_lane,
                              const float* d_sys_state,
                              float* d_carried_states) {
-  const size_t total = static_cast<size_t>(layers) * batch * state_lane;
+  if (layers <= 0 || batch <= 0 || state_lane == 0) return;
+  const size_t total = static_cast<size_t>(layers) * static_cast<size_t>(batch) * state_lane;
   broadcast_sys_state_f32_kernel<<<cgrid_for(total), 256, 0, stream>>>(
       layers, batch, state_lane, d_sys_state, d_carried_states);
+  gpu_check(cudaGetLastError(), "broadcast_sys_state_f32");
 }
 
 void broadcast_sys_shifts_bf16(cudaStream_t stream,
@@ -962,9 +1100,11 @@ void broadcast_sys_shifts_bf16(cudaStream_t stream,
                                int channels,
                                const bf16* d_sys_shifts,
                                bf16* d_shifts) {
-  const size_t total = static_cast<size_t>(layers) * 2 * batch * channels;
+  if (layers <= 0 || batch <= 0 || channels <= 0) return;
+  const size_t total = static_cast<size_t>(layers) * 2 * static_cast<size_t>(batch) * static_cast<size_t>(channels);
   broadcast_sys_shifts_bf16_kernel<<<cgrid_for(total), 256, 0, stream>>>(
       layers, batch, channels, d_sys_shifts, d_shifts);
+  gpu_check(cudaGetLastError(), "broadcast_sys_shifts_bf16");
 }
 
 }  // namespace v4

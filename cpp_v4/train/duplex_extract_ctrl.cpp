@@ -29,8 +29,12 @@ struct StereoWav {
 
 // Reads 16-bit PCM WAV (mono or stereo) and downsamples cleanly to 16 kHz float [-1, 1].
 bool load_wav_16k(const std::string& path, StereoWav& out) {
-  std::ifstream f(path, std::ios::binary);
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) return false;
+  const auto end_pos = f.tellg();
+  if (end_pos < 12) return false;
+  const uint64_t file_size = static_cast<uint64_t>(end_pos);
+  f.seekg(0, std::ios::beg);
 
   char riff[12];
   f.read(riff, 12);
@@ -40,7 +44,7 @@ bool load_wav_16k(const std::string& path, StereoWav& out) {
 
   uint16_t audio_fmt = 0, num_ch = 0, bits_per_sample = 0;
   uint32_t sample_rate = 0;
-  std::vector<int16_t> pcm;
+  std::vector<uint8_t> raw_data;
 
   while (f) {
     char cid[4];
@@ -48,25 +52,46 @@ bool load_wav_16k(const std::string& path, StereoWav& out) {
     f.read(cid, 4);
     f.read(reinterpret_cast<char*>(&csize), 4);
     if (!f) break;
+    const auto cur_pos = f.tellg();
+    const uint64_t rem_bytes =
+        (cur_pos >= 0 && static_cast<uint64_t>(cur_pos) <= file_size)
+            ? (file_size - static_cast<uint64_t>(cur_pos))
+            : 0ULL;
     if (std::memcmp(cid, "fmt ", 4) == 0 && csize >= 16) {
+      if (csize > rem_bytes) return false;
       std::vector<uint8_t> buf(csize);
       f.read(reinterpret_cast<char*>(buf.data()), csize);
+      if (!f) return false;
       std::memcpy(&audio_fmt, buf.data() + 0, 2);
       std::memcpy(&num_ch, buf.data() + 2, 2);
       std::memcpy(&sample_rate, buf.data() + 4, 4);
       std::memcpy(&bits_per_sample, buf.data() + 14, 2);
     } else if (std::memcmp(cid, "data", 4) == 0) {
-      pcm.resize(csize / 2);
-      f.read(reinterpret_cast<char*>(pcm.data()), csize);
+      const size_t to_read = static_cast<size_t>(std::min<uint64_t>(csize, rem_bytes));
+      raw_data.resize(to_read);
+      if (to_read > 0) {
+        f.read(reinterpret_cast<char*>(raw_data.data()), static_cast<std::streamsize>(to_read));
+        raw_data.resize(static_cast<size_t>(std::max<std::streamsize>(0, f.gcount())));
+      }
       break;
     } else {
+      if (csize > rem_bytes) break;
       f.seekg(static_cast<std::streamoff>(csize), std::ios::cur);
     }
     if (csize & 1u) f.seekg(1, std::ios::cur);
   }
 
   if (audio_fmt != 1 || bits_per_sample != 16 || (num_ch != 1 && num_ch != 2) ||
-      sample_rate == 0 || pcm.empty()) {
+      sample_rate == 0 || raw_data.size() < 2) {
+    return false;
+  }
+  std::vector<int16_t> pcm(raw_data.size() / 2);
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    const uint16_t u = static_cast<uint16_t>(raw_data[i * 2]) |
+                       (static_cast<uint16_t>(raw_data[i * 2 + 1]) << 8);
+    pcm[i] = static_cast<int16_t>(u);
+  }
+  if (pcm.size() < static_cast<size_t>(num_ch)) {
     return false;
   }
 
