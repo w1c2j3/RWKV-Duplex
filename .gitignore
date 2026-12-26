@@ -7,19 +7,26 @@ cmake-build-*/
 *.ptx
 *.cubin
 
-# Python caches
+# Python caches & packaging artifacts
 __pycache__/
 *.pyc
 *.pyo
+*.egg-info/
 
-# Model weights & compiled inference engines
+# Model weights, quantized archives & compiled inference engines
 /models
 /models/
 *.pth
+*.pt
+*.rwkvq
+*.rwkvq.source.json
+*.gguf
 *.safetensors
 *.onnx
 *.engine
 *.plan
+*.v4ctrl
+*.v4cb
 
 # Editor / tool caches
 .cache/
@@ -37,7 +44,14 @@ pure_rwkv_v2/data_raw/
 *.tar.gz
 *.tgz
 *.wav
+*.mp3
 *.npz
+
+# Local demo showcase outputs (keep canonical audited timelines tracked)
+demos/*showcase*.json
+demos/*_live_timeline.json
+!demos/v4_cuda_timeline.json
+!demos/v4_stage_b_zero_asr_demo_timeline.json
 
 # Flutter mobile app caches & local build artifacts
 mobile_app/.dart_tool/

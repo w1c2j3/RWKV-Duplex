@@ -2,11 +2,13 @@
 """Closed-Loop Audible Full-Duplex Zero-ASR Vocal Test against the native CUDA/HIP V4.2 + Stage B Engine.
 
 Runs a 100% genuine, frame-by-frame closed-loop vocal conversation (ZERO CTC ASR):
-  - User voice: Qwen3-TTS-12Hz-1.7B-CustomVoice (speaker="dylan", natural Mandarin male)
-  - Assistant voice: Qwen3-TTS-12Hz-1.7B-Base (March 7th reference bank or synthetic Vivian reference)
+  - Open-Source Default (`1.5b-w8a16` + `Qwen3-TTS-12Hz-0.6B-Anime8/best`, 4.42 GiB HF bundle, 100% offline):
+      * User voice: built-in male speaker (`danheng` or `aventurine`)
+      * Assistant voice: built-in `march7th` (or any of the 8 built-in anime personas)
+  - Legacy 2.9B Baseline (`2.9b-fp16` when `Qwen3-TTS-12Hz-1.7B-CustomVoice` + `march7th/m7_09_442.wav` exist locally):
+      * User voice: `Qwen3-TTS-12Hz-1.7B-CustomVoice` (`speaker="dylan"`)
+      * Assistant voice: `Qwen3-TTS-12Hz-1.7B-Base` (March 7th reference bank or synthetic Vivian reference)
   - Full-Duplex Brain: local `duplex_v4_cli --mode serve-stdio` or remote HIP via SSH
-      * S_ctrl: 360ms SenseVoice 24-LFR HIP Graph + 8d Prosody/F0 + EmoEvtProj + RWKV-7 2.9B + S_ctrl MiSS-r8
-      * S_content: 100% ZERO-ASR 57MB ContentAudioProjector + 100% Frozen RWKV-7 2.9B (adapter=nullptr) + DSH tools + S_confirmed audio-memory rollback
   - Live Tools: Open-Meteo live weather & search via `py_duplex/dsh_live_tools.py`
 
 Outputs playable 24kHz WAV recordings + millisecond-accurate JSON timeline in `demos/`.
@@ -85,18 +87,74 @@ def engine_command(args: argparse.Namespace) -> list[str]:
     return resolve_engine_command(cfg)
 
 
-def synthesize_user_clips(models_dir: Path, device: str, voice: str) -> Dict[str, np.ndarray]:
-    """Synthesizes natural Mandarin male user vocal clips (24kHz) via Qwen3-TTS CustomVoice (`dylan`)."""
-    print("[user-tts] Loading Qwen3-TTS-12Hz-1.7B-CustomVoice (speaker=dylan)...", flush=True)
+def _resolve_tts_fallback(models_dir: Path, tts_model: Optional[str] = None) -> Tuple[bool, Optional[Path]]:
+    """Detects whether to fall back to open-source `Qwen3-TTS-12Hz-0.6B-Anime8/best` for offline execution."""
+    models_root = Path(models_dir)
+    custom_1p7b_dir = models_root / "Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    has_custom_1p7b = custom_1p7b_dir.is_dir() and any(custom_1p7b_dir.glob("*.safetensors"))
+    has_m7_refs = all(path.is_file() for path, _ in MARCH7TH_VOICE_BANK.values())
+
+    anime8_candidates = [Path(tts_model)] if tts_model else []
+    anime8_candidates.append(models_root / "Qwen3-TTS-12Hz-0.6B-Anime8" / "best")
+    anime8_dir = next(
+        (p for p in anime8_candidates if p.is_dir() and (p / "model.safetensors").is_file()),
+        None,
+    )
+    use_anime8 = (not has_custom_1p7b) or (not has_m7_refs)
+    return use_anime8, anime8_dir
+
+
+def synthesize_user_clips(
+    models_dir: Path,
+    device: str,
+    voice: str,
+    user_voice: str = "danheng",
+    tts_model: Optional[str] = None,
+) -> Dict[str, np.ndarray]:
+    """Synthesizes natural Mandarin male user vocal clips (24kHz) via Anime8 (`danheng`/`aventurine`) or 1.7B (`dylan`)."""
     from faster_qwen3_tts import FasterQwen3TTS
 
+    use_anime8, anime8_dir = _resolve_tts_fallback(models_dir, tts_model)
+    anime8_speakers = {"march7th", "furina", "firefly", "kafka", "silverwolf", "zhongli", "danheng", "aventurine"}
+    prefer_anime8 = anime8_dir is not None and (use_anime8 or (user_voice or "").strip().lower() in anime8_speakers)
+
+    if prefer_anime8 and anime8_dir is not None:
+        model_ref = str(anime8_dir)
+    else:
+        model_ref = tts_path(models_dir, "CustomVoice")
+
+    print(f"[user-tts] Loading {model_ref} (requested speaker={user_voice})...", flush=True)
     model = FasterQwen3TTS.from_pretrained(
-        tts_path(models_dir, "CustomVoice"),
+        model_ref,
         device=device,
         dtype=torch.bfloat16,
         attn_implementation="sdpa",
         max_seq_len=384,
     )
+
+    is_0p6b = getattr(model.model, "tts_model_size", "") in {"0b6", "0.6b"} or prefer_anime8
+    if is_0p6b:
+        pg = getattr(model, "predictor_graph", None)
+        if pg is not None:
+            pg.temperature = 0.45
+            pg.top_k = 20
+            pg.top_p = 0.85
+
+    raw_spk_map = getattr(model.model.model.config.talker_config, "spk_id", None) or {}
+    valid_speakers = {str(k).lower() for k in raw_spk_map.keys()}
+    spk = (user_voice or "danheng").strip().lower()
+    if valid_speakers and spk not in valid_speakers:
+        for candidate in ("danheng", "aventurine", "dylan"):
+            if candidate in valid_speakers:
+                spk = candidate
+                break
+        else:
+            spk = sorted(valid_speakers)[0]
+    if spk == (voice or "").strip().lower():
+        for alt in ("aventurine", "danheng", "zhongli", "dylan"):
+            if alt != spk and (not valid_speakers or alt in valid_speakers):
+                spk = alt
+                break
 
     prompts = {
         "u1_part1": ("哎你好，我想问一下，", "语气随和自然，像刚开口思考问题一样，尾音稍微犹豫拖一点。"),
@@ -111,31 +169,41 @@ def synthesize_user_clips(models_dir: Path, device: str, voice: str) -> Dict[str
     clips: Dict[str, np.ndarray] = {}
     for key, (txt, inst) in prompts.items():
         t0 = time.perf_counter()
-        wavs, sr = model.generate_custom_voice(
+        gen_kw: Dict[str, Any] = dict(
             text=txt,
             language="Chinese",
-            speaker="dylan",
-            instruct=inst,
+            speaker=spk,
             max_new_tokens=160,
-            temperature=0.65,
-            top_k=40,
-            top_p=0.88,
+            temperature=0.55 if is_0p6b else 0.65,
+            top_k=30 if is_0p6b else 40,
+            top_p=0.90 if is_0p6b else 0.88,
             repetition_penalty=1.05,
         )
+        if not is_0p6b:
+            gen_kw["instruct"] = inst
+        wavs, sr = model.generate_custom_voice(**gen_kw)
         w = np.asarray(wavs[0] if isinstance(wavs, (list, tuple)) else wavs, dtype=np.float32).reshape(-1)
         w = resample_linear(w, int(sr), SR_AUDIO)
         w = trim_silence(w, SR_AUDIO, thresh=0.012, pad_ms=35)
         w = normalize_rms(w, target_rms=0.085 if key != "u1_backchannel" else 0.065)
         clips[key] = w
-        print(f"  [user-tts] {key:15s} dur={len(w)/SR_AUDIO:.2f}s ({(time.perf_counter()-t0)*1000:.0f}ms) | {txt}", flush=True)
-
-    if voice == "vivian":
-        # The weights-only release does not include the original voice bank.
-        ref, text = VIVIAN_REF
-        wavs, sr = model.generate_custom_voice(
-            text=text, speaker="vivian", language="Chinese",
-            instruct="声音明亮亲切，语气自然，像跟朋友聊天。", max_new_tokens=160,
+        print(
+            f"  [user-tts:{spk}] {key:15s} dur={len(w)/SR_AUDIO:.2f}s ({(time.perf_counter()-t0)*1000:.0f}ms) | {txt}",
+            flush=True,
         )
+
+    if voice == "vivian" and (not valid_speakers or "vivian" in valid_speakers):
+        # The legacy weights-only 1.7B Base path uses a synthesized Vivian clone reference.
+        ref, text = VIVIAN_REF
+        viv_kw: Dict[str, Any] = dict(
+            text=text,
+            speaker="vivian",
+            language="Chinese",
+            max_new_tokens=160,
+        )
+        if not is_0p6b:
+            viv_kw["instruct"] = "声音明亮亲切，语气自然，像跟朋友聊天。"
+        wavs, sr = model.generate_custom_voice(**viv_kw)
         ref.parent.mkdir(parents=True, exist_ok=True)
         save_wav(ref, np.asarray(wavs[0]).reshape(-1), int(sr))
 
@@ -225,6 +293,12 @@ class TimelineRecorder:
 
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="V4.2 + Stage B Pure Zero-ASR Live Closed-Loop Full-Duplex Vocal Demo")
+    ap.add_argument(
+        "--profile",
+        choices=["auto", "1.5b-w8a16", "2.9b-fp16"],
+        default="auto",
+        help="Engine profile (auto prefers local puff_1p5b 1.5B W8A16, else 2.9B FP16)",
+    )
     ap.add_argument("--gpu-id", type=int, default=0)
     ap.add_argument("--models-dir", type=Path, default=ROOT / "models")
     ap.add_argument("--ssh-host", help="Optional remote HIP engine host, e.g. mi250-1")
@@ -236,7 +310,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--content-proj")
     ap.add_argument("--content-miss", default="")
     ap.add_argument("--cli-bin")
-    ap.add_argument("--voice", default="auto", help="Preset voice id (auto/march7th/furina/firefly/kafka/silverwolf/zhongli/danheng/aventurine/vivian)")
+    ap.add_argument("--voice", default="auto", help="Assistant voice id (auto/march7th/furina/firefly/kafka/silverwolf/zhongli/danheng/aventurine/vivian)")
+    ap.add_argument(
+        "--user-voice",
+        default=None,
+        help="Synthetic user voice id (defaults to 'danheng' when falling back to 0.6B-Anime8, else 'dylan' on 1.7B-CustomVoice)",
+    )
     ap.add_argument("--seed", type=int, default=42, help="Torch seed for synthesized audio")
     ap.add_argument("--prepare-only", action="store_true", help="Write user WAVs and golden_audio_3.jsonl only")
     ap.add_argument("--lookahead-lfr", type=int, default=0)
@@ -254,7 +333,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--out-prefix", default="v4_local")
     args = ap.parse_args(argv)
     if args.cmix_sparse is None:
-        args.cmix_sparse = "no-fc" if args.ssh_host or torch.version.hip else "off"
+        args.cmix_sparse = "no-fc" if args.ssh_host or getattr(torch.version, "hip", None) else "off"
+    if not args.user_voice or args.user_voice == "auto":
+        use_anime8, _ = _resolve_tts_fallback(Path(args.models_dir), args.tts_model)
+        args.user_voice = "danheng" if use_anime8 else "dylan"
     return args
 
 
@@ -264,11 +346,18 @@ def main() -> int:
         cmd = engine_command(args)
     device = f"cuda:{args.gpu_id}"
     torch.cuda.set_device(args.gpu_id)
+    use_anime8, anime8_dir = _resolve_tts_fallback(Path(args.models_dir), args.tts_model)
     if args.voice == "auto":
         has_refs = all(path.is_file() for path, _ in MARCH7TH_VOICE_BANK.values())
-        args.voice = "march7th" if has_refs else "vivian"
+        args.voice = "march7th" if (has_refs or anime8_dir is not None) else "vivian"
     torch.manual_seed(args.seed)
-    user_clips = synthesize_user_clips(args.models_dir, device, args.voice)
+    user_clips = synthesize_user_clips(
+        args.models_dir,
+        device,
+        args.voice,
+        user_voice=args.user_voice,
+        tts_model=args.tts_model,
+    )
     if args.prepare_only:
         clip_dir = ROOT / "build/v4_inputs"
         clip_dir.mkdir(parents=True, exist_ok=True)
@@ -281,6 +370,7 @@ def main() -> int:
         print(manifest)
         return 0
 
+    resolved_tts_model = args.tts_model or (str(anime8_dir) if (use_anime8 and anime8_dir is not None) else None)
     m7 = AssistantSynth(
         args.models_dir,
         device,
@@ -289,7 +379,7 @@ def main() -> int:
         tts_size=args.tts_size,
         max_seq_len=args.tts_max_seq_len,
         chunk_size=args.tts_chunk_size,
-        tts_model=args.tts_model,
+        tts_model=resolved_tts_model,
     )
     dsh_tools = DshLiveToolExecutor()
     eng = V4Client(cmd, args.gpu_id)
@@ -798,6 +888,15 @@ def main() -> int:
     stereo_path = OUT_DIR / f"{args.out_prefix}_stereo.wav"
     mix_path = OUT_DIR / f"{args.out_prefix}_mix.wav"
     json_path = OUT_DIR / f"{args.out_prefix}_timeline.json"
+    def _rel_str(val: Optional[Any]) -> Optional[str]:
+        if val is None or val == "":
+            return val
+        p = Path(str(val))
+        try:
+            return p.resolve().relative_to(ROOT.resolve()).as_posix()
+        except Exception:
+            return str(val)
+
     total_dur = rec.export(stereo_path, mix_path)
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(
@@ -805,17 +904,19 @@ def main() -> int:
                 "total_duration_sec": round(total_dur, 2),
                 "sample_rate": SR_AUDIO,
                 "zero_asr_mode": True,
+                "profile": args.profile,
+                "user_voice": args.user_voice,
                 "assistant_voice": args.voice,
                 "tts_seed": args.seed,
                 "cmix_sparse": args.cmix_sparse,
-                "content_proj": args.content_proj,
-                "content_miss": args.content_miss,
-                "ctrl_adapter": args.ctrl_adapter,
-                "ctrl_miss": args.ctrl_miss,
+                "content_proj": _rel_str(args.content_proj),
+                "content_miss": _rel_str(args.content_miss),
+                "ctrl_adapter": _rel_str(args.ctrl_adapter),
+                "ctrl_miss": _rel_str(args.ctrl_miss),
                 "lookahead_lfr": args.lookahead_lfr,
                 "soft_duck_spans": [[round(a, 3), round(b, 3), round(g, 2)] for a, b, g in soft_duck_spans],
-                "mix_wav": str(mix_path),
-                "stereo_wav": str(stereo_path),
+                "mix_wav": _rel_str(mix_path),
+                "stereo_wav": _rel_str(stereo_path),
                 "timeline": timeline,
                 "ctrl_steps": ctrl_steps,
             },

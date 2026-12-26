@@ -5,10 +5,10 @@
   "assistant_voice": "vivian",
   "tts_seed": 42,
   "cmix_sparse": "off",
-  "content_proj": "/home/alic-li/RWKV-Duplex/models/v4_stage_b_content_frozen/content_proj_best.pth",
+  "content_proj": "models/v4_stage_b_content_frozen/content_proj_best.pth",
   "content_miss": "",
-  "ctrl_adapter": "/home/alic-li/RWKV-Duplex/models/v42_ctrl_360ms_miss8/ctrl_adapter_best.pth",
-  "ctrl_miss": "/home/alic-li/RWKV-Duplex/models/v42_ctrl_360ms_miss8/ctrl_miss_best.pth",
+  "ctrl_adapter": "models/v42_ctrl_360ms_miss8/ctrl_adapter_best.pth",
+  "ctrl_miss": "models/v42_ctrl_360ms_miss8/ctrl_miss_best.pth",
   "lookahead_lfr": 0,
   "soft_duck_spans": [
     [
@@ -22,8 +22,8 @@
       0.35
     ]
   ],
-  "mix_wav": "/home/alic-li/RWKV-Duplex/demos/v4_cuda_mix.wav",
-  "stereo_wav": "/home/alic-li/RWKV-Duplex/demos/v4_cuda_stereo.wav",
+  "mix_wav": "demos/v4_cuda_mix.wav",
+  "stereo_wav": "demos/v4_cuda_stereo.wav",
   "timeline": [
     {
       "t_sec": 0.4,

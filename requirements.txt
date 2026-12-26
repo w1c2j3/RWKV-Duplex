@@ -1,0 +1,20 @@
+# Core Full-Duplex Runtime & Web/Mobile Server (py_duplex)
+aiohttp>=3.9
+numpy>=1.24
+requests>=2.31
+torch>=2.2
+
+# Streaming 24 kHz TTS Backends (Qwen3-TTS Anime8 / Base + optional CPU ZipVoice INT8)
+faster-qwen3-tts
+qwen-tts
+safetensors>=0.4
+# sherpa-onnx>=1.10  # Optional: enable when running `--tts-backend zipvoice` on CPU
+
+# Live Web Search & Tool Execution (`--search` / DshLiveToolExecutor)
+beautifulsoup4>=4.12
+
+# Mobile Offline Bundle & ONNX Export (`python -m py_duplex export-mobile`)
+onnx>=1.15
+onnxruntime>=1.17
+librosa>=0.10
+

@@ -424,17 +424,71 @@ def train_multispeaker(args: argparse.Namespace) -> None:
 
     # Verify right-padded batch parity vs single-sample forward on 2 val samples before Step 0!
     m.eval()
-    with torch.no_grad():
-        b2 = [val_ds[0], val_ds[1]]
-        l_batch, c0_b, cp_b = compute_step_loss(m, b2, use_chinese_prob=1.0, rng=random.Random(0), cp_weight=args.cp_weight)
-        print(f"[sanity] Pre-train val batch(2) loss={l_batch.item():.4f} (c0={c0_b:.4f}, cp={cp_b:.4f})", flush=True)
+    if len(val_ds) >= 2:
+        with torch.no_grad():
+            s0, s1 = val_ds[0], val_ds[1]
+            t0_n, t1_n = int(s0["codes"].shape[0]), int(s1["codes"].shape[0])
+            l_batch, c0_b, cp_b = compute_step_loss(
+                m, [s0, s1], use_chinese_prob=1.0, rng=random.Random(0), cp_weight=args.cp_weight
+            )
+            _, c0_0, cp_0 = compute_step_loss(
+                m, [s0], use_chinese_prob=1.0, rng=random.Random(0), cp_weight=args.cp_weight
+            )
+            _, c0_1, cp_1 = compute_step_loss(
+                m, [s1], use_chinese_prob=1.0, rng=random.Random(0), cp_weight=args.cp_weight
+            )
+            c0_single = (c0_0 * (t0_n + 1) + c0_1 * (t1_n + 1)) / float(t0_n + t1_n + 2)
+            cp_single = (cp_0 * t0_n + cp_1 * t1_n) / float(max(1, t0_n + t1_n))
+            l_single = c0_single + args.cp_weight * cp_single
+            diff = abs(float(l_batch.item()) - l_single)
+            print(
+                f"[sanity] Pre-train val batch(2)={l_batch.item():.4f} (c0={c0_b:.4f}, cp={cp_b:.4f}) "
+                f"vs single-weighted={l_single:.4f} (c0={c0_single:.4f}, cp={cp_single:.4f}) | abs_diff={diff:.4f}",
+                flush=True,
+            )
+            assert diff < 0.15, f"Right-padded batch(2) vs single-sample loss mismatch: diff={diff:.4f}"
+    elif len(val_ds) == 1:
+        with torch.no_grad():
+            l_single_t, c0_s, cp_s = compute_step_loss(
+                m, [val_ds[0]], use_chinese_prob=1.0, rng=random.Random(0), cp_weight=args.cp_weight
+            )
+            print(f"[sanity] Pre-train val single(1) loss={l_single_t.item():.4f} (c0={c0_s:.4f}, cp={cp_s:.4f})", flush=True)
 
     # Evaluate initial Step-0 val loss
     v0_tot, v0_c0, v0_cp = evaluate(m, val_loader, cp_weight=args.cp_weight)
     print(f"[val epoch 0 (init)] total={v0_tot:.4f} c0={v0_c0:.4f} cp={v0_cp:.4f}", flush=True)
 
-    trainable_params = [p for p in m.talker.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    no_wd_ids = set()
+    for mod in m.talker.modules():
+        if isinstance(mod, (torch.nn.Embedding, torch.nn.LayerNorm, torch.nn.GroupNorm)) or mod.__class__.__name__.endswith("Norm"):
+            for p in mod.parameters(recurse=False):
+                no_wd_ids.add(id(p))
+
+    wd_params, nowd_params = [], []
+    for name, p in m.talker.named_parameters():
+        if not p.requires_grad:
+            continue
+        lname = name.lower()
+        if (
+            id(p) in no_wd_ids
+            or p.squeeze().ndim < 2
+            or lname.endswith(".bias")
+            or "emb" in lname
+            or "norm" in lname
+        ):
+            nowd_params.append(p)
+        else:
+            wd_params.append(p)
+    trainable_params = wd_params + nowd_params
+    opt_groups = [
+        g
+        for g in (
+            {"params": wd_params, "weight_decay": args.weight_decay},
+            {"params": nowd_params, "weight_decay": 0.0},
+        )
+        if g["params"]
+    ]
+    optimizer = torch.optim.AdamW(opt_groups, lr=args.lr, betas=(0.9, 0.95))
 
     steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
     total_steps = steps_per_epoch * args.num_epochs
@@ -455,35 +509,48 @@ def train_multispeaker(args: argparse.Namespace) -> None:
     optimizer.zero_grad(set_to_none=True)
 
     t_start = time.perf_counter()
+    num_batches = len(train_loader)
     for epoch in range(1, args.num_epochs + 1):
         ep_t0 = time.perf_counter()
         ep_loss = ep_c0 = ep_cp = 0.0
         n_micro = 0
+        win_loss = win_c0 = win_cp = 0.0
+        win_micro = 0
         for step_idx, batch in enumerate(train_loader, start=1):
             loss, l_c0, l_cp = compute_step_loss(
                 m, batch, use_chinese_prob=0.85, rng=rng, cp_weight=args.cp_weight
             )
-            (loss / args.grad_accum).backward()
-            ep_loss += float(loss.item())
+            bi = step_idx - 1
+            win_start = (bi // args.grad_accum) * args.grad_accum
+            actual_accum = min(args.grad_accum, num_batches - win_start)
+            (loss / actual_accum).backward()
+            loss_val = float(loss.item())
+            ep_loss += loss_val
             ep_c0 += l_c0
             ep_cp += l_cp
             n_micro += 1
+            win_loss += loss_val
+            win_c0 += l_c0
+            win_cp += l_cp
+            win_micro += 1
 
-            if step_idx % args.grad_accum == 0 or step_idx == len(train_loader):
+            if step_idx % args.grad_accum == 0 or step_idx == num_batches:
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
 
-                if global_step % 25 == 0 or global_step == 1:
+                if (global_step % 25 == 0 or global_step == 1 or step_idx == num_batches) and win_micro > 0:
                     cur_lr = scheduler.get_last_lr()[0]
                     print(
                         f"  ep={epoch}/{args.num_epochs} step={global_step}/{total_steps} "
-                        f"lr={cur_lr:.2e} loss={ep_loss/n_micro:.4f} (c0={ep_c0/n_micro:.4f} cp={ep_cp/n_micro:.4f}) "
+                        f"lr={cur_lr:.2e} loss={win_loss/win_micro:.4f} (c0={win_c0/win_micro:.4f} cp={win_cp/win_micro:.4f}) "
                         f"elapsed={time.perf_counter()-t_start:.0f}s",
                         flush=True,
                     )
+                    win_loss = win_c0 = win_cp = 0.0
+                    win_micro = 0
 
         val_tot, val_c0, val_cp = evaluate(m, val_loader, cp_weight=args.cp_weight)
         ep_dt = time.perf_counter() - ep_t0
@@ -525,12 +592,13 @@ def train_multispeaker(args: argparse.Namespace) -> None:
 
 
 def main() -> int:
+    root = Path(__file__).resolve().parents[1]
     ap = argparse.ArgumentParser()
     ap.add_argument("--prepare", action="store_true")
     ap.add_argument("--train", action="store_true")
-    ap.add_argument("--data-dir", default="models/datasets/anime8_curated")
-    ap.add_argument("--init-model-path", default="models/Qwen3-TTS-12Hz-0.6B-Base")
-    ap.add_argument("--output-model-path", default="models/Qwen3-TTS-12Hz-0.6B-Anime8")
+    ap.add_argument("--data-dir", default=str(root / "models/datasets/anime8_curated"))
+    ap.add_argument("--init-model-path", default=str(root / "models/Qwen3-TTS-12Hz-0.6B-Base"))
+    ap.add_argument("--output-model-path", default=str(root / "models/Qwen3-TTS-12Hz-0.6B-Anime8"))
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--encode-batch-size", type=int, default=32)
     ap.add_argument("--batch-size", type=int, default=4)
