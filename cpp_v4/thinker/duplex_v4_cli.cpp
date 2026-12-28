@@ -1546,6 +1546,9 @@ int main(int argc, char** argv) {
     else if (a == "--bc-s1") cfg.bc_mult_step1 = std::stof(need("--bc-s1"));
     else if (a == "--bc-s2") cfg.bc_mult_step2 = std::stof(need("--bc-s2"));
     else if (a == "--bc-s3") cfg.bc_mult_step3 = std::stof(need("--bc-s3"));
+    else if (a == "--vad-rms-onset") cfg.vad_rms_onset = std::stof(need("--vad-rms-onset"));
+    else if (a == "--offline-voice-direct") cfg.offline_voice_direct = true;
+    else if (a == "--max-think-tokens") cfg.max_think_tokens = std::stoi(need("--max-think-tokens"));
     else if (a == "--start") start_sec = std::stod(need("--start"));
     else if (a == "--end") end_sec = std::stod(need("--end"));
     else if (a == "--ch") channel = std::stoi(need("--ch"));

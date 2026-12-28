@@ -62,6 +62,8 @@ struct DualStateConfig {
   float bc_mult_step2 = 2.5f;         // overlap tick 2 (720ms): guard 2-word Chinese backchannels ("嗯嗯好的")
   float bc_mult_step3 = 1.0f;         // overlap tick 3+ (>=1.08s): full barge-in sensitivity
   int max_history_turns = 8;
+  bool offline_voice_direct = false;  // disable <tool_call> and cap <think> tokens for low-latency offline speech
+  int max_think_tokens = 48;
   std::string system_prompt;
 };
 

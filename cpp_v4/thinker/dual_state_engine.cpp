@@ -155,6 +155,29 @@ size_t utf8_char_count(const std::string& s) {
   return n;
 }
 
+bool ends_with_abbrev_dot(const std::string& s) {
+  // s ends with '.' — avoid splitting on common English title/Latin abbreviations.
+  static const char* kAbbrevs[] = {
+      "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "St.", "vs.", "etc.", "e.g.", "i.e."};
+  for (const char* ab : kAbbrevs) {
+    const size_t al = std::strlen(ab);
+    if (s.size() >= al && s.compare(s.size() - al, al, ab) == 0) {
+      if (s.size() == al || !std::isalpha(static_cast<unsigned char>(s[s.size() - al - 1]))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool has_cjk_bytes(const std::string& s) {
+  for (size_t k = 0; k + 2 < s.size(); ++k) {
+    const unsigned char b0 = static_cast<unsigned char>(s[k]);
+    if (b0 >= 0xE4u && b0 <= 0xE9u) return true;
+  }
+  return false;
+}
+
 std::vector<std::string> split_spoken_sentences(const std::string& text) {
   std::vector<std::string> raw;
   std::string cur;
@@ -172,6 +195,22 @@ std::vector<std::string> split_spoken_sentences(const std::string& text) {
         i += dl;
         matched = true;
         break;
+      }
+    }
+    if (!matched && text[i] == '.') {
+      const bool next_ws_or_end =
+          (i + 1 >= text.size()) || text[i + 1] == ' ' || text[i + 1] == '\n' ||
+          text[i + 1] == '\r' || text[i + 1] == '\t';
+      if (next_ws_or_end) {
+        std::string probe = cur + ".";
+        if (!ends_with_abbrev_dot(trim_str(probe))) {
+          cur.push_back('.');
+          const std::string t = trim_str(cur);
+          if (!t.empty()) raw.push_back(t);
+          cur.clear();
+          ++i;
+          matched = true;
+        }
       }
     }
     if (!matched) {
@@ -1234,6 +1273,14 @@ struct DualStateDuplexEngine::Impl {
             break;
           }
         }
+        if (dl == 0 && raw_gen[i] == '.' && i + 1 < raw_gen.size() &&
+            (raw_gen[i + 1] == ' ' || raw_gen[i + 1] == '\n' || raw_gen[i + 1] == '\r')) {
+          const std::string probe = trim_str(raw_gen.substr(body_scan_pos, (i + 1) - body_scan_pos));
+          if (!ends_with_abbrev_dot(probe)) {
+            dl = 1;
+            is_strong = true;
+          }
+        }
         if (dl == 0) {
           for (const char* d : kClauseDelims) {
             const size_t len = std::strlen(d);
@@ -1243,6 +1290,10 @@ struct DualStateDuplexEngine::Impl {
             }
           }
         }
+        if (dl == 0 && (raw_gen[i] == ',' || raw_gen[i] == ';') &&
+            i + 1 < raw_gen.size() && raw_gen[i + 1] == ' ') {
+          dl = 1;
+        }
         if (dl > 0) {
           const std::string cand = trim_str(raw_gen.substr(body_scan_pos, (i + dl) - body_scan_pos));
           if (cand.find('<') != std::string::npos) {
@@ -1250,13 +1301,14 @@ struct DualStateDuplexEngine::Impl {
             return;
           }
           const size_t n_chars = utf8_char_count(cand);
-          // Smooth natural prosody: allow an early comma break ONLY on seg 0 (>=10 chars) for low TTFA,
-          // or as a long-runaway safety valve (>=36 chars); for seg 1+, prefer complete sentences (>=6 chars)
+          const bool cjk = has_cjk_bytes(cand);
+          // Smooth natural prosody: allow an early comma break ONLY on seg 0 for low TTFA,
+          // or as a long-runaway safety valve; for seg 1+, prefer complete sentences
           // so TTS does not drop pitch & re-attack mid-sentence!
           const bool is_very_first = (base_seg_idx == 0 && streamed_segs.empty());
-          const size_t min_chars =
-              is_strong ? (is_very_first ? 4u : 6u)
-                        : (is_very_first ? 10u : 36u);
+          const size_t min_chars = cjk
+              ? (is_strong ? (is_very_first ? 4u : 6u) : (is_very_first ? 10u : 36u))
+              : (is_strong ? (is_very_first ? 14u : 22u) : (is_very_first ? 26u : 96u));
           if (n_chars >= min_chars) {
             if (!emit_stream_piece(cand)) return;
             body_scan_pos = i + dl;
@@ -1275,6 +1327,18 @@ struct DualStateDuplexEngine::Impl {
     };
 
     for (int step = 0; step < max_tokens; ++step) {
+      if (cfg.offline_voice_direct && cfg.max_think_tokens > 0 &&
+          step >= cfg.max_think_tokens && raw_gen.find("</think>") == std::string::npos) {
+        const std::string force_close = "</think>[自然]";
+        raw_gen += force_close;
+        const auto fc_ids = encode_i64(tokenizer, force_close);
+        if (!fc_ids.empty()) {
+          backend->forward_prefill({fc_ids}, s_content, logits_content);
+        }
+        try_emit_stream_segments();
+        continue;
+      }
+
       const int tok = rwkv7_server::sample_repetition_temperature_topk_topp(
           logits_content, sampler_state, opts);
       ++gen_cnt;
@@ -1282,6 +1346,38 @@ struct DualStateDuplexEngine::Impl {
       const std::string piece = tokenizer.decode(tok);
       const size_t prev_len = raw_gen.size();
       raw_gen += piece;
+
+      if (cfg.offline_voice_direct) {
+        const size_t et = raw_gen.find("</think>");
+        if (et != std::string::npos) {
+          const std::string after = raw_gen.substr(et + 8);
+          size_t ws = 0;
+          while (ws < after.size() &&
+                 (after[ws] == ' ' || after[ws] == '\t' || after[ws] == '\r' || after[ws] == '\n')) {
+            ++ws;
+          }
+          if (ws < after.size() && after[ws] == '<') {
+            std::string inject = "[自然]";
+            if (et + 8 > prev_len) {
+              inject = raw_gen.substr(prev_len, (et + 8) - prev_len) + inject;
+            }
+            raw_gen.resize(prev_len);
+            raw_gen += inject;
+            is_probably_tool = false;
+            const auto inj_ids = encode_i64(tokenizer, inject);
+            if (!inj_ids.empty()) {
+              backend->forward_prefill({inj_ids}, s_content, logits_content);
+            }
+            try_emit_stream_segments();
+            continue;
+          }
+          if (ws < after.size() && piece.find('<') != std::string::npos) {
+            raw_gen.resize(prev_len);
+            try_emit_stream_segments();
+            break;
+          }
+        }
+      }
 
       bool stopped = false;
       bool stopped_on_tool_call = false;

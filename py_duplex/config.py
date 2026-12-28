@@ -22,7 +22,7 @@ def _is_disabled_flag(val: Optional[str]) -> bool:
 class DuplexConfig:
     """Single canonical configuration object driving Web Server, Mobile API, and Offline Demo."""
 
-    profile: str = "auto"  # "auto" | "1.5b-w8a16" | "2.9b-fp16"
+    profile: str = "auto"  # "auto" | "1.5b-bilingual-allrwkv" | "1.5b-w8a16" | "2.9b-fp16"
     gpu_id: int = 0
     remote_gpu_id: Optional[int] = None
     ssh_host: Optional[str] = None
@@ -64,18 +64,24 @@ class DuplexConfig:
 
     def resolved_profile(self) -> str:
         p = (self.profile or "auto").strip().lower()
+        if p in {"allrwkv", "bilingual", "1.5b-allrwkv", "1.5b-bilingual-allrwkv"}:
+            return "1.5b-bilingual-allrwkv"
         if p in {"1.5b", "1.5b-w8a16", "puff", "puff-1.5b"}:
             return "1.5b-w8a16"
         if p in {"2.9b", "2.9b-fp16", "baseline"}:
             return "2.9b-fp16"
         if self.model:
             m_low = self.model.lower()
+            if "allrwkv" in m_low or "bilingual" in m_low:
+                return "1.5b-bilingual-allrwkv"
             if "2.9b" in m_low or "2p9b" in m_low or m_low.endswith(".pth"):
                 return "2.9b-fp16"
             if "1.5b" in m_low or "1p5b" in m_low or m_low.endswith(".rwkvq"):
                 return "1.5b-w8a16"
         if not self.ssh_host:
             m_dir = Path(self.models_dir)
+            if (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq").is_file():
+                return "1.5b-bilingual-allrwkv"
             if (m_dir / "puff_1p5b/rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq").is_file():
                 return "1.5b-w8a16"
             if (m_dir / "rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth").is_file():
@@ -110,6 +116,16 @@ def _profile_defaults(cfg: DuplexConfig) -> Dict[str, str]:
         }
 
     m = Path(cfg.models_dir)
+    if prof == "1.5b-bilingual-allrwkv":
+        return {
+            "cli_bin": str(ROOT / "build/duplex_v4_cli"),
+            "model": str(m / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq"),
+            "vocab": str(ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"),
+            "sensevoice": str(m / "bilingual_allrwkv_1p5b/rwkv7_ear_bilingual.safetensors"),
+            "ctrl_adapter": str(m / "bilingual_allrwkv_1p5b/ctrl_adapter_best.pth"),
+            "ctrl_miss": "",
+            "content_proj": str(m / "bilingual_allrwkv_1p5b/content_proj_best.pth"),
+        }
     if prof == "1.5b-w8a16":
         return {
             "cli_bin": str(ROOT / "build/duplex_v4_cli"),
@@ -161,10 +177,11 @@ def resolve_engine_command(cfg: DuplexConfig) -> List[str]:
             cmd.extend(["--" + k.replace("_", "-"), resolved[k]])
 
     prof = cfg.resolved_profile()
-    tc_fast = "0.48" if prof == "1.5b-w8a16" else "0.54"
-    tc_confirm = "0.26" if prof == "1.5b-w8a16" else "0.42"
-    min_tc_sil = "0.20" if prof == "1.5b-w8a16" else "0.24"
-    max_pause = "1.25" if prof == "1.5b-w8a16" else "2.0"
+    is_1p5b = prof in {"1.5b-w8a16", "1.5b-bilingual-allrwkv"}
+    tc_fast = "0.48" if is_1p5b else "0.54"
+    tc_confirm = "0.26" if is_1p5b else "0.42"
+    min_tc_sil = "0.20" if is_1p5b else "0.24"
+    max_pause = "1.25" if is_1p5b else "2.0"
 
     cmd.extend([
         "--arbiter-v2",

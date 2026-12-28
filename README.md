@@ -22,13 +22,13 @@
 
 ## 国际权威全双工双榜官方实测（100% 零修改协议）
 
-完整测试方法、分场景拆解、消融实验与原始计分审计文件详见 **[reports/official_full_duplex_leaderboard_report.md](reports/official_full_duplex_leaderboard_report.md)**（100% 纯 `RWKV-7` 中英双语全栈实验代码与双榜评测脚本见独立开发分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex)）：
+完整测试方法、分场景拆解、消融实验与原始计分审计文件详见 **[reports/official_full_duplex_leaderboard_report.md](reports/official_full_duplex_leaderboard_report.md)**（纯 `RWKV-7` 因果听觉前端与双榜评测套件已合入 `main`；实验性 `RWKV-7` 时间轴主干 TTS 见独立分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex)）：
 
 | 权威基准 | 被测模型栈 | 核心架构与单卡总显存 | 官方核心成绩与榜单定位 |
 | :--- | :--- | :--- | :--- |
 | **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`RWKV-Duplex 1.5B`**（生产推荐栈） | `RWKV-7 1.5B W8A16` 零 ASR 双状态引擎 + `Anime8 0.6B`（`~5.05 GiB`） | 近场校准 **`Final = 72.1`（Top-3 级）**、450 组跨增益汇总 **`64.2`（全榜第 4 级，`Delay = 0.881s`）**、300 组零接触盲测 **`60.3`（`Delay = 0.794s / D-Sco. = 93.1`）**，全线超越端到端第 1 名 `Lingcon Insight (59.2)`、`Gemini-2.5 (62.3)`、`Freeze-Omni 7B (43.8)` 与 `Moshi 7B (34.5)` |
-| **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`All-RWKV v2`**（100% 纯 `RWKV-7` 双语实验栈） | **`0` 层 Transformer**：`0.4B` 抗噪因果耳朵 + `1.5B` 大脑/仲裁 + `0.4B` 流式嘴巴（`5.23 GiB`） | 近场校准 **`Final = 47.3`**、零门控开箱 **`42.8`（`Delay = 0.859s / D-Sco. = 90.9`）**，首次以零自注意力纯循环架构正面击败 `Freeze-Omni 7B (43.8)`、`AISpeech (43.0)` 与 `Moshi 7B (34.5)`；单独替换纯 `RWKV-7 Talker V4` 消融达 **`64.1`**（超越 `Gemini-2.5`） |
-| **`Full-Duplex-Bench v1.5 & v1.0`**（英文国际总榜，全量 `1,388` 条） | **`All-RWKV v2 / v1`**（100% 纯 `RWKV-7` 双语实验栈） | **`0` 层 Transformer**：全栈纯 `RWKV-7` 80 ms 严格因果流式推理（`4.84 ~ 5.23 GiB`） | **`v1.5` 打断回复延迟 `1.09 s`（刷新全球第 1 快！）**、停止延迟 **`0.55 ~ 1.03 s`（开源前 2 快）**、打断应答率 **`49.0%`**（超 `Gemini 2.0 Live 33.0%` 与 `Nova Sonic v1 24.0%`）、**旁人拒识 `38.0%`（开源第 1）**、**背景人声拒识 `43.0%`（开源第 1，超 `Gemini 2.0 Live 30.0%`）**；`v1.0` 句内停顿误抢话 **`TOR = 0.255 ~ 0.445`（开源第 1）**、附和频率 **`Freq = 0.077`（全球第 1）** |
+| **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`RWKV-Ear-Brain v2 + TalkerV4`**（双语循环实验栈） | **听觉+仲裁+大脑 `0` 层自注意力纯 `RWKV-7`**（`0.4B` 抗噪耳朵 + `1.5B` 大脑）+ `RWKV-7 0.4B` 主干嘴巴（复用冻结 `CodePredictor`/声码器，`5.23 GiB`） | 近场校准 **`Final = 47.3`**、零门控开箱 **`42.8`（`Delay = 0.859s / D-Sco. = 90.9`）**，正面击败 `Freeze-Omni 7B (43.8)`、`AISpeech (43.0)` 与 `Moshi 7B (34.5)`；单独替换 `Rwkv7TalkerV4` 消融达 **`64.1`**（超越 `Gemini-2.5`） |
+| **`Full-Duplex-Bench v1.5 & v1.0`**（英文国际总榜，全量 `1,388` 条） | **`RWKV-Ear-Brain v2 / v1 + TalkerV4`**（双语循环实验栈） | **听觉+仲裁+大脑 `0` 层自注意力纯 `RWKV-7`** + `RWKV-7` 主干流式嘴巴（`80 ms` 严格因果步进，`4.84 ~ 5.23 GiB`） | **`v1.5` 打断回复延迟 `1.09 s`（刷新全球第 1 快！）**、停止延迟 **`0.55 ~ 1.03 s`（开源前 2 快）**、打断应答率 **`49.0%`**（超 `Gemini 2.0 Live 33.0%` 与 `Nova Sonic v1 24.0%`）、**旁人拒识 `38.0%`（开源第 1）**、**背景人声拒识 `43.0%`（开源第 1，超 `Gemini 2.0 Live 30.0%`）**；`v1.0` 句内停顿误抢话 **`TOR = 0.255 ~ 0.445`（开源第 1）**、附和频率 **`Freq = 0.077`（全球第 1）** |
 
 ---
 
@@ -40,7 +40,7 @@
 
 ```mermaid
 flowchart TD
-    Mic["16 kHz / 80 ms 实时麦克风流"] --> Ear["连续声学耳朵 (0% CTC 文字解码)<br/>main: SenseVoice 连续编码层 | feat: RwkvCausalEar-0.4B (24层因果 RWKV-7)"]
+    Mic["16 kHz / 80 ms 实时麦克风流"] --> Ear["连续声学耳朵 (0% CTC 文字解码)<br/>RwkvCausalEar-0.4B (24层纯因果 RWKV-7, 0层自注意力) | SenseVoice 连续编码层"]
     Mic --> Prosody["8 维因果声学韵律提取<br/>(基频 F0 斜率 / 清浊音 / 能量变化)"]
 
     Ear -->|"512维声学隐向量 + 1024维情绪/事件前缀"| CtrlProj["CtrlBranchModule (7.39M)"]
@@ -57,7 +57,7 @@ flowchart TD
     Rollback -.->|"回滚未播状态"| S_content
     TurnGo --> S_content
 
-    S_content -->|"[情绪标签] 流式子句"| Talker["12.5 Hz 双 CUDA Graph 块流式嘴巴 (24 kHz)<br/>main: Qwen3-TTS-0.6B-Anime8 | feat: Rwkv7TalkerV4-0.4B (纯 RWKV-7)"]
+    S_content -->|"[情绪标签] 流式子句"| Talker["12.5 Hz 双 CUDA Graph 块流式嘴巴 (24 kHz)<br/>main: Qwen3-TTS-0.6B-Anime8 | feat 实验栈: Rwkv7TalkerV4-0.4B (RWKV-7 主干 + 冻结深度头/声码器)"]
     Talker -->|"played 采样点级外放确认 ACK"| S_confirmed_ack["推进 S_confirmed 已听记忆边界"]
     S_confirmed_ack -.-> S_content
 ```
@@ -87,10 +87,17 @@ RWKV-SpeechChat/
 ├── CMakeLists.txt                   # 纯 C++/HIP/CUDA 原生构建入口（5 个目标）
 ├── start_web_voice.sh               # 统一一键启动脚本（自动选环境 + Profile）
 ├── cpp_v4/                          # 纯 C++/HIP/CUDA 零 ASR 核心推理与训练器
-│   ├── audio/                       #   SenseVoice-Small 连续声学编码器（HIP/CUDA Graph）
+│   ├── audio/                       #   RwkvCausalEar 纯因果 RWKV-7 听觉算子 + SenseVoice 连续编码器
 │   ├── common/                      #   分片协议 + 8 维因果声学韵律/F0 提取
 │   ├── thinker/                     #   DualStateDuplexEngine + duplex_v4_cli（流式/热切人设）
 │   └── train/                       #   S_ctrl / S_content 原生提取器与训练器
+├── all_rwkv/                        # 100% 纯 RWKV-7 因果听觉编码蒸馏与双语全双工数据管线（实验性 Talker 见 feat 分支）
+│   ├── ear/                         #   RwkvCausalEar (0.1B/0.4B) 干净教师/带噪重叠学生解耦蒸馏与 safetensors 导出
+│   ├── duplex/                      #   中英双语 + Code-Switching 全双工大脑与双声道立体声控制语料构建
+│   └── scripts/                     #   多卡特征提取、带噪双轮打断微调与 W8A16 合模量化流水线
+├── benchmarks/                      # 两大国际全双工权威榜单 100% 官方零修改因果流式评测套件
+│   ├── humdial_fdbench/             #   中文 ICASSP 2026 HumDial-FDBench 官方评测驱动
+│   └── full_duplex_bench_en/        #   英文 Full-Duplex-Bench (v1.0 & v1.5) 全量 1,388 条官方评测驱动
 ├── py_duplex/                       # 统一 Python 核心运行时包（唯一入口：python -m py_duplex）
 │   ├── __main__.py                  #   统一 CLI：serve / voices / export-mobile
 │   ├── config.py                    #   DuplexConfig + Profile 解析（auto / 1.5b-w8a16 / 2.9b-fp16）

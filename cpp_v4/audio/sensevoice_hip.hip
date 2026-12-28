@@ -1,5 +1,6 @@
 #include "audio/sensevoice_hip.hpp"
 
+#include "audio/rwkv_ear_ops.hpp"
 #include "rwkv/bf16_training/ops.hpp"
 
 #include <algorithm>
@@ -34,369 +35,6 @@ constexpr int kFsmnKernel = 11;
 constexpr int kFsmnPad = 5;
 constexpr float kLnEps = 1.0e-5f;
 constexpr float kPi = 3.14159265358979323846f;
-
-// ---------------------------------------------------------------------------
-// Zero-dependency Safetensors Loader (F16, BF16, F32)
-// ---------------------------------------------------------------------------
-
-inline float f16_to_f32_host(uint16_t h) {
-  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-  const uint32_t exp = (h >> 10) & 0x1fu;
-  const uint32_t mant = h & 0x03ffu;
-  uint32_t out = 0;
-  if (exp == 0) {
-    if (mant == 0) {
-      out = sign;
-    } else {
-      uint32_t m = mant;
-      int e = -14;
-      while ((m & 0x0400u) == 0) {
-        m <<= 1;
-        --e;
-      }
-      m &= 0x03ffu;
-      out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
-    }
-  } else if (exp == 31) {
-    out = sign | 0x7f800000u | (mant << 13);
-  } else {
-    out = sign | ((exp + 112u) << 23) | (mant << 13);
-  }
-  float f = 0.0f;
-  std::memcpy(&f, &out, sizeof(f));
-  return f;
-}
-
-struct StTensorMeta {
-  std::string dtype;
-  std::vector<int64_t> shape;
-  uint64_t begin = 0;
-  uint64_t end = 0;
-};
-
-struct SafeTensorsReader {
-  std::string path;
-  uint64_t file_size = 0;
-  uint64_t base_offset = 0;
-  std::map<std::string, StTensorMeta> entries;
-
-  explicit SafeTensorsReader(const std::string& p) : path(p) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
-      throw std::runtime_error("SenseVoiceHipEncoder: cannot open " + path);
-    }
-    const auto end_pos = f.tellg();
-    if (end_pos < 8) {
-      throw std::runtime_error("SenseVoiceHipEncoder: safetensors file too small: " + path);
-    }
-    file_size = static_cast<uint64_t>(end_pos);
-    f.seekg(0, std::ios::beg);
-    if (!f) {
-      throw std::runtime_error("SenseVoiceHipEncoder: seekg failed on " + path);
-    }
-    uint64_t hdr_len = 0;
-    f.read(reinterpret_cast<char*>(&hdr_len), 8);
-    if (!f || f.gcount() != 8 || hdr_len == 0 || hdr_len > (64ULL << 20) ||
-        hdr_len > file_size - 8ULL) {
-      throw std::runtime_error("SenseVoiceHipEncoder: invalid safetensors header: " + path);
-    }
-    std::string hdr(static_cast<size_t>(hdr_len), '\0');
-    f.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
-    if (!f || static_cast<uint64_t>(f.gcount()) != hdr_len) {
-      throw std::runtime_error("SenseVoiceHipEncoder: truncated safetensors header: " + path);
-    }
-    base_offset = 8ULL + hdr_len;
-    parse_header(hdr);
-  }
-
-  void parse_header(const std::string& s) {
-    size_t i = 0;
-    auto skip_ws = [&]() {
-      while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
-    };
-    auto read_str = [&]() -> std::string {
-      skip_ws();
-      if (i >= s.size() || s[i] != '"') throw std::runtime_error("safetensors JSON: expected string");
-      ++i;
-      std::string out;
-      while (i < s.size() && s[i] != '"') {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-          ++i;
-          out.push_back(s[i++]);
-        } else {
-          out.push_back(s[i++]);
-        }
-      }
-      if (i >= s.size()) throw std::runtime_error("safetensors JSON: unterminated string");
-      ++i;
-      return out;
-    };
-    auto read_u64 = [&]() -> uint64_t {
-      skip_ws();
-      const size_t start = i;
-      uint64_t v = 0;
-      while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-        const uint64_t d = static_cast<uint64_t>(s[i++] - '0');
-        if (v > (std::numeric_limits<uint64_t>::max() - d) / 10ULL) {
-          throw std::runtime_error("safetensors JSON: integer overflow in " + path);
-        }
-        v = v * 10ULL + d;
-      }
-      if (i == start) {
-        throw std::runtime_error("safetensors JSON: expected integer in " + path);
-      }
-      return v;
-    };
-    std::function<void()> skip_val = [&]() {
-      skip_ws();
-      if (i >= s.size()) return;
-      if (s[i] == '"') {
-        (void)read_str();
-      } else if (s[i] == '{') {
-        ++i;
-        skip_ws();
-        while (i < s.size() && s[i] != '}') {
-          (void)read_str();
-          skip_ws();
-          if (i < s.size() && s[i] == ':') ++i;
-          skip_val();
-          skip_ws();
-          if (i < s.size() && s[i] == ',') ++i;
-          skip_ws();
-        }
-        if (i < s.size()) ++i;
-      } else if (s[i] == '[') {
-        ++i;
-        skip_ws();
-        while (i < s.size() && s[i] != ']') {
-          const size_t before = i;
-          skip_val();
-          skip_ws();
-          if (i < s.size() && s[i] == ',') ++i;
-          skip_ws();
-          if (i == before) throw std::runtime_error("safetensors JSON: malformed array");
-        }
-        if (i < s.size()) ++i;
-      } else {
-        const size_t before = i;
-        while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']') ++i;
-        if (i == before) throw std::runtime_error("safetensors JSON: unexpected token");
-      }
-    };
-
-    skip_ws();
-    if (i >= s.size() || s[i] != '{') throw std::runtime_error("safetensors JSON: expected '{'");
-    ++i;
-    skip_ws();
-    while (i < s.size() && s[i] != '}') {
-      std::string key = read_str();
-      skip_ws();
-      if (i < s.size() && s[i] == ':') ++i;
-      skip_ws();
-      if (key == "__metadata__") {
-        skip_val();
-      } else {
-        if (i >= s.size() || s[i] != '{') throw std::runtime_error("safetensors JSON: expected tensor obj");
-        ++i;
-        StTensorMeta m;
-        skip_ws();
-        while (i < s.size() && s[i] != '}') {
-          std::string fk = read_str();
-          skip_ws();
-          if (i < s.size() && s[i] == ':') ++i;
-          skip_ws();
-          if (fk == "dtype") {
-            m.dtype = read_str();
-          } else if (fk == "shape") {
-            if (i >= s.size() || s[i] != '[') {
-              throw std::runtime_error("safetensors JSON: expected '[' for shape");
-            }
-            ++i;
-            skip_ws();
-            while (i < s.size() && s[i] != ']') {
-              const uint64_t dim_u = read_u64();
-              if (dim_u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-                throw std::runtime_error("safetensors JSON: shape dimension overflow");
-              }
-              m.shape.push_back(static_cast<int64_t>(dim_u));
-              skip_ws();
-              if (i < s.size() && s[i] == ',') ++i;
-              skip_ws();
-            }
-            if (i >= s.size() || s[i] != ']') {
-              throw std::runtime_error("safetensors JSON: unterminated shape array");
-            }
-            ++i;
-          } else if (fk == "data_offsets") {
-            if (i >= s.size() || s[i] != '[') {
-              throw std::runtime_error("safetensors JSON: expected '[' for data_offsets");
-            }
-            ++i;
-            m.begin = read_u64();
-            skip_ws();
-            if (i >= s.size() || s[i] != ',') {
-              throw std::runtime_error("safetensors JSON: expected ',' in data_offsets");
-            }
-            ++i;
-            m.end = read_u64();
-            skip_ws();
-            if (i >= s.size() || s[i] != ']') {
-              throw std::runtime_error("safetensors JSON: expected ']' in data_offsets");
-            }
-            ++i;
-          } else {
-            skip_val();
-          }
-          skip_ws();
-          if (i < s.size() && s[i] == ',') ++i;
-          skip_ws();
-        }
-        if (i < s.size()) ++i;
-        entries[std::move(key)] = std::move(m);
-      }
-      skip_ws();
-      if (i < s.size() && s[i] == ',') ++i;
-      skip_ws();
-    }
-  }
-
-  bool has(const std::string& name) const {
-    return entries.find(name) != entries.end();
-  }
-
-  size_t validate_and_calc_numel(const std::string& name,
-                                 const StTensorMeta& m,
-                                 size_t elem_bytes) const {
-    if (m.end < m.begin) {
-      throw std::runtime_error("SenseVoice safetensors invalid data_offsets (end < begin) for " + name);
-    }
-    if (base_offset > file_size || m.end > file_size - base_offset) {
-      throw std::runtime_error("SenseVoice safetensors data_offsets exceed file_size for " + name);
-    }
-    const uint64_t nbytes64 = m.end - m.begin;
-    if (elem_bytes == 0 || (nbytes64 % static_cast<uint64_t>(elem_bytes)) != 0ULL) {
-      throw std::runtime_error("SenseVoice safetensors unaligned byte length for " + name);
-    }
-    if (nbytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-        nbytes64 > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
-      throw std::runtime_error("SenseVoice safetensors tensor too large for " + name);
-    }
-    uint64_t numel = 1;
-    for (int64_t dim : m.shape) {
-      if (dim < 0) {
-        throw std::runtime_error("SenseVoice safetensors negative shape dim for " + name);
-      }
-      const uint64_t udim = static_cast<uint64_t>(dim);
-      if (udim == 0ULL) {
-        numel = 0ULL;
-        break;
-      }
-      if (numel > std::numeric_limits<uint64_t>::max() / udim) {
-        throw std::runtime_error("SenseVoice safetensors shape product overflow for " + name);
-      }
-      numel *= udim;
-    }
-    if (numel != nbytes64 / static_cast<uint64_t>(elem_bytes)) {
-      throw std::runtime_error("SenseVoice safetensors shape/byte count mismatch for " + name);
-    }
-    return static_cast<size_t>(numel);
-  }
-
-  std::vector<float> load_f32(const std::string& name) const {
-    auto it = entries.find(name);
-    if (it == entries.end()) {
-      throw std::runtime_error("SenseVoice safetensors missing tensor: " + name);
-    }
-    const auto& m = it->second;
-    size_t elem_bytes = 0;
-    if (m.dtype == "F32") {
-      elem_bytes = 4;
-    } else if (m.dtype == "F16" || m.dtype == "BF16") {
-      elem_bytes = 2;
-    } else {
-      throw std::runtime_error("Unsupported safetensors dtype " + m.dtype + " for " + name);
-    }
-    const size_t numel = validate_and_calc_numel(name, m, elem_bytes);
-    const size_t nbytes = numel * elem_bytes;
-
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-      throw std::runtime_error("SenseVoice safetensors cannot open " + path + " for " + name);
-    }
-    f.seekg(static_cast<std::streamoff>(base_offset + m.begin), std::ios::beg);
-    if (!f) {
-      throw std::runtime_error("SenseVoice safetensors seekg failed for " + name);
-    }
-    if (m.dtype == "F32") {
-      std::vector<float> out(numel);
-      if (nbytes > 0) {
-        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nbytes));
-        if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
-          throw std::runtime_error("SenseVoice safetensors short read for " + name);
-        }
-      }
-      return out;
-    }
-    if (m.dtype == "F16") {
-      std::vector<uint16_t> raw(numel);
-      if (nbytes > 0) {
-        f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
-        if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
-          throw std::runtime_error("SenseVoice safetensors short read for " + name);
-        }
-      }
-      std::vector<float> out(raw.size());
-      for (size_t k = 0; k < raw.size(); ++k) out[k] = f16_to_f32_host(raw[k]);
-      return out;
-    }
-    std::vector<uint16_t> raw(numel);
-    if (nbytes > 0) {
-      f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(nbytes));
-      if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
-        throw std::runtime_error("SenseVoice safetensors short read for " + name);
-      }
-    }
-    std::vector<float> out(raw.size());
-    for (size_t k = 0; k < raw.size(); ++k) {
-      bf16 b{};
-      std::memcpy(&b, &raw[k], sizeof(b));
-      out[k] = to_float(b);
-    }
-    return out;
-  }
-
-  std::vector<bf16> load_bf16(const std::string& name) const {
-    auto it = entries.find(name);
-    if (it == entries.end()) {
-      throw std::runtime_error("SenseVoice safetensors missing tensor: " + name);
-    }
-    const auto& m = it->second;
-    if (m.dtype == "BF16") {
-      const size_t numel = validate_and_calc_numel(name, m, 2);
-      const size_t nbytes = numel * 2;
-      std::ifstream f(path, std::ios::binary);
-      if (!f) {
-        throw std::runtime_error("SenseVoice safetensors cannot open " + path + " for " + name);
-      }
-      f.seekg(static_cast<std::streamoff>(base_offset + m.begin), std::ios::beg);
-      if (!f) {
-        throw std::runtime_error("SenseVoice safetensors seekg failed for " + name);
-      }
-      std::vector<bf16> out(numel);
-      if (nbytes > 0) {
-        f.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(nbytes));
-        if (!f || static_cast<size_t>(f.gcount()) != nbytes) {
-          throw std::runtime_error("SenseVoice safetensors short read for " + name);
-        }
-      }
-      return out;
-    }
-    auto f = load_f32(name);
-    std::vector<bf16> out(f.size());
-    for (size_t k = 0; k < f.size(); ++k) out[k] = to_bf16(f[k]);
-    return out;
-  }
-};
 
 // ---------------------------------------------------------------------------
 // Fast Radix-2 512-point Real FFT for Kaldi Power Spectrum
@@ -759,9 +397,12 @@ struct SanmBlockGpu {
 
 struct SenseVoiceHipEncoder::Impl {
   int max_batch = 64;
+  bool is_rwkv_ear = false;
   float xscale = 22.627417f;
   int left_ctx_lfr = 40;
   int max_pe_len = 512;
+
+  std::unique_ptr<RwkvCausalEarGpu> rwkv_ear;
 
   std::vector<float> query_prefix;   // [4 * 560]
   std::vector<float> sinusoidal_pe;  // [max_pe * 560]
@@ -858,9 +499,64 @@ struct SenseVoiceHipEncoder::Impl {
       : max_batch(std::max(1, max_b)) {
     std::string st_path = st_path_in;
     if (std::filesystem::is_directory(st_path)) {
-      st_path = (std::filesystem::path(st_path) / "sensevoice_encoder_512.safetensors").string();
+      const auto dir = std::filesystem::path(st_path);
+      const auto ear_st = dir / "rwkv7_ear_bilingual.safetensors";
+      if (std::filesystem::exists(ear_st)) {
+        st_path = ear_st.string();
+      } else {
+        st_path = (dir / "sensevoice_encoder_512.safetensors").string();
+      }
     }
     SafeTensorsReader st(st_path);
+
+    mel_banks = st.load_f32("frontend.mel_banks");
+    if (mel_banks.size() != 80ULL * 257ULL) {
+      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.mel_banks size");
+    }
+    povey_window = st.load_f32("frontend.window");
+    if (povey_window.size() != 400ULL) {
+      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.window size");
+    }
+    cmvn_neg_mean = st.load_f32("frontend.cmvn_neg_mean");
+    cmvn_inv_std = st.load_f32("frontend.cmvn_inv_std");
+    if (cmvn_neg_mean.size() != static_cast<size_t>(kSvLfrDim) ||
+        cmvn_inv_std.size() != static_cast<size_t>(kSvLfrDim)) {
+      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.cmvn_* size");
+    }
+
+    auto maybe_load_ctc = [&]() {
+      if (load_ctc && st.has("ctc.weight") && st.has("ctc.bias")) {
+        auto cb = st.load_f32("ctc.bias");
+        auto cw = st.load_bf16("ctc.weight");
+        ctc_vocab = static_cast<int>(cb.size());
+        if (ctc_vocab <= 0 || cw.size() != static_cast<size_t>(ctc_vocab) * kSvHiddenDim) {
+          throw std::runtime_error("SenseVoiceHipEncoder: mismatched ctc.weight / ctc.bias shape");
+        }
+        ctc_vocab_padded = (ctc_vocab + 7) & ~7;
+        if (ctc_vocab_padded != ctc_vocab) {
+          cw.resize(static_cast<size_t>(ctc_vocab_padded) * kSvHiddenDim, to_bf16(0.0f));
+        }
+        upload_vec(ctc_w, cw, "sv ctc_w");
+        upload_vec(ctc_b, cb, "sv ctc_b");
+        has_ctc = true;
+      }
+    };
+
+    if (st.has("ear.arch_version")) {
+      // 100% Pure RWKV-7 Causal Ear (`rwkv7_causal_ear_v1`):
+      // Zero SAN-M Conformer blocks, zero sinusoidal_pe, zero query_prefix allocated!
+      is_rwkv_ear = true;
+      if (st.has("frontend.meta")) {
+        const auto meta = st.load_f32("frontend.meta");
+        if (meta.size() >= 2) {
+          left_ctx_lfr = std::clamp(static_cast<int>(std::lround(meta[1])), 4, 4096);
+        }
+      }
+      rwkv_ear = std::make_unique<RwkvCausalEarGpu>(st, max_batch);
+      maybe_load_ctc();
+      return;
+    }
+
     const auto meta = st.load_f32("frontend.meta");
     if (meta.size() >= 2) {
       xscale = meta[0];
@@ -883,20 +579,6 @@ struct SenseVoiceHipEncoder::Impl {
     max_pe_len = static_cast<int>(sinusoidal_pe.size() / kSvLfrDim);
     if (max_pe_len < 1) {
       throw std::runtime_error("SenseVoiceHipEncoder: max_pe_len must be >= 1");
-    }
-    mel_banks = st.load_f32("frontend.mel_banks");
-    if (mel_banks.size() != 80ULL * 257ULL) {
-      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.mel_banks size");
-    }
-    povey_window = st.load_f32("frontend.window");
-    if (povey_window.size() != 400ULL) {
-      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.window size");
-    }
-    cmvn_neg_mean = st.load_f32("frontend.cmvn_neg_mean");
-    cmvn_inv_std = st.load_f32("frontend.cmvn_inv_std");
-    if (cmvn_neg_mean.size() != static_cast<size_t>(kSvLfrDim) ||
-        cmvn_inv_std.size() != static_cast<size_t>(kSvLfrDim)) {
-      throw std::runtime_error("SenseVoiceHipEncoder: unexpected frontend.cmvn_* size");
     }
 
     enc0.load(st, "encoder.encoders0.0.", kSvLfrDim);
@@ -924,21 +606,7 @@ struct SenseVoiceHipEncoder::Impl {
       }
     }
 
-    if (load_ctc && st.has("ctc.weight") && st.has("ctc.bias")) {
-      auto cb = st.load_f32("ctc.bias");
-      auto cw = st.load_bf16("ctc.weight");
-      ctc_vocab = static_cast<int>(cb.size());
-      if (ctc_vocab <= 0 || cw.size() != static_cast<size_t>(ctc_vocab) * kSvHiddenDim) {
-        throw std::runtime_error("SenseVoiceHipEncoder: mismatched ctc.weight / ctc.bias shape");
-      }
-      ctc_vocab_padded = (ctc_vocab + 7) & ~7;
-      if (ctc_vocab_padded != ctc_vocab) {
-        cw.resize(static_cast<size_t>(ctc_vocab_padded) * kSvHiddenDim, to_bf16(0.0f));
-      }
-      upload_vec(ctc_w, cw, "sv ctc_w");
-      upload_vec(ctc_b, cb, "sv ctc_b");
-      has_ctc = true;
-    }
+    maybe_load_ctc();
 
     // Pre-allocate workspace up to at least (max(1, max_batch), 62) so streaming L_pad=28 -> 62
     // transition never reallocates device buffers or invalidates captured graphs.
@@ -1231,10 +899,11 @@ SenseVoiceHipEncoder::SenseVoiceHipEncoder(
 
 SenseVoiceHipEncoder::~SenseVoiceHipEncoder() = default;
 
+bool SenseVoiceHipEncoder::is_rwkv_causal_ear() const noexcept { return impl_->is_rwkv_ear; }
 bool SenseVoiceHipEncoder::has_ctc_head() const noexcept { return impl_->has_ctc; }
 int SenseVoiceHipEncoder::left_ctx_lfr() const noexcept { return impl_->left_ctx_lfr; }
 void SenseVoiceHipEncoder::set_left_ctx_lfr(int ctx_lfr) noexcept {
-  impl_->left_ctx_lfr = std::clamp(ctx_lfr, 4, 58);
+  impl_->left_ctx_lfr = std::clamp(ctx_lfr, 4, impl_->is_rwkv_ear ? 4096 : 58);
 }
 
 std::vector<std::array<float, kSvLfrDim>> SenseVoiceHipEncoder::extract_lfr_16k(
@@ -1379,6 +1048,94 @@ std::vector<SenseVoiceWindowOutput> SenseVoiceHipEncoder::encode_lfr_steps(
   const int total_lfr = static_cast<int>(lfr_frames.size());
   if (total_lfr <= 0) return {};
 
+  if (impl_->is_rwkv_ear) {
+    struct EarWinSpec {
+      int win_lo;
+      int win_hi;
+      int p_lo;
+      int p_hi;
+    };
+    const int max_keep = std::max(hop_lfr + lookahead_lfr, impl_->left_ctx_lfr);
+    std::vector<EarWinSpec> specs;
+    for (int m_lo = 0; m_lo < total_lfr; m_lo += hop_lfr) {
+      const int m_hi = std::min(total_lfr, m_lo + hop_lfr);
+      const int win_hi = std::min(total_lfr, m_hi + lookahead_lfr);
+      const int win_lo = std::max(0, win_hi - max_keep);
+      const int L_i = std::max(1, win_hi - win_lo);
+      const int p_hi = std::clamp(std::max(1, m_hi - win_lo), 1, L_i);
+      const int p_lo = std::clamp(std::max(0, m_lo - win_lo), 0, std::max(0, p_hi - 1));
+      specs.push_back({win_lo, win_hi, p_lo, p_hi});
+    }
+
+    std::vector<SenseVoiceWindowOutput> results(specs.size());
+    const int B_max = std::max(1, impl_->max_batch);
+    for (size_t s0 = 0; s0 < specs.size(); s0 += static_cast<size_t>(B_max)) {
+      const int B = static_cast<int>(std::min(static_cast<size_t>(B_max), specs.size() - s0));
+      int max_L = 0;
+      std::vector<int32_t> h_lens(static_cast<size_t>(B));
+      for (int bi = 0; bi < B; ++bi) {
+        const auto& sp = specs[s0 + static_cast<size_t>(bi)];
+        const int L_i = sp.win_hi - sp.win_lo;
+        h_lens[static_cast<size_t>(bi)] = L_i;
+        if (L_i > max_L) max_L = L_i;
+      }
+
+      std::vector<float> h_lfr(static_cast<size_t>(B) * max_L * kSvLfrDim, 0.0f);
+      for (int bi = 0; bi < B; ++bi) {
+        const auto& sp = specs[s0 + static_cast<size_t>(bi)];
+        const int L_i = sp.win_hi - sp.win_lo;
+        float* dst_b = h_lfr.data() + static_cast<size_t>(bi) * max_L * kSvLfrDim;
+        std::memcpy(dst_b,
+                    lfr_frames[static_cast<size_t>(sp.win_lo)].data(),
+                    static_cast<size_t>(L_i) * kSvLfrDim * sizeof(float));
+      }
+
+      impl_->rwkv_ear->forward_batch_gpu(
+          stream, B, max_L, h_lfr.data(), h_lens.data(), /*compute_prefix=*/true);
+
+      std::vector<float> h_ac(static_cast<size_t>(B) * max_L * kSvHiddenDim);
+      std::vector<float> h_pr(static_cast<size_t>(B) * max_L * (kSvHiddenDim * 2));
+      gpu_check(cudaMemcpyAsync(h_ac.data(),
+                                impl_->rwkv_ear->d_acoustic_f32(),
+                                h_ac.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                stream),
+                "ear copy win ac");
+      gpu_check(cudaMemcpyAsync(h_pr.data(),
+                                impl_->rwkv_ear->d_prefix_f32(),
+                                h_pr.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                stream),
+                "ear copy win pr");
+      gpu_check(cudaStreamSynchronize(stream), "ear win sync");
+
+      for (int bi = 0; bi < B; ++bi) {
+        const auto& sp = specs[s0 + static_cast<size_t>(bi)];
+        const float inv_cnt = 1.0f / static_cast<float>(std::max(1, sp.p_hi - sp.p_lo));
+        const size_t b_off = static_cast<size_t>(bi) * max_L;
+        auto& res = results[s0 + static_cast<size_t>(bi)];
+
+        for (int c = 0; c < kSvHiddenDim; ++c) {
+          float acc = 0.0f;
+          for (int pos = sp.p_lo; pos < sp.p_hi; ++pos) {
+            acc += h_ac[(b_off + static_cast<size_t>(pos)) * kSvHiddenDim + c];
+          }
+          const bf16 pooled = to_bf16(acc * inv_cnt);
+          std::memcpy(&res.acoustic_bf16[static_cast<size_t>(c)], &pooled, sizeof(pooled));
+        }
+        for (int c = 0; c < kSvHiddenDim * 2; ++c) {
+          float acc = 0.0f;
+          for (int pos = sp.p_lo; pos < sp.p_hi; ++pos) {
+            acc += h_pr[(b_off + static_cast<size_t>(pos)) * (kSvHiddenDim * 2) + c];
+          }
+          const bf16 pooled = to_bf16(acc * inv_cnt);
+          std::memcpy(&res.prefix_bf16[static_cast<size_t>(c)], &pooled, sizeof(pooled));
+        }
+      }
+    }
+    return results;
+  }
+
   // Exact absolute LFR frame ranges for each step s = 0, 1, ...
   // Step s covers newly matured acoustic frames [m_lo, m_hi) where m_lo = s*hop_lfr,
   // m_hi = min(total_lfr, (s+1)*hop_lfr), visible window ends at win_end = min(total_lfr, m_hi + lookahead_lfr).
@@ -1486,6 +1243,27 @@ SenseVoiceWindowOutput SenseVoiceHipEncoder::encode_single_window(
   res.prefix_bf16.fill(0);
   if (!lfr_ptr || num_lfr <= 0) return res;
 
+  if (impl_->is_rwkv_ear) {
+    bf16* d_ac = impl_->rwkv_ear->single_acoustic_buf();
+    bf16* d_pr = impl_->rwkv_ear->single_prefix_buf();
+    encode_single_window_to_device(
+        lfr_ptr, num_lfr, pool_count, lookahead_lfr, d_ac, d_pr, stream);
+    gpu_check(cudaMemcpyAsync(res.acoustic_bf16.data(),
+                              d_ac,
+                              kSvHiddenDim * sizeof(bf16),
+                              cudaMemcpyDeviceToHost,
+                              stream),
+              "ear single out ac");
+    gpu_check(cudaMemcpyAsync(res.prefix_bf16.data(),
+                              d_pr,
+                              kSvHiddenDim * 2 * sizeof(bf16),
+                              cudaMemcpyDeviceToHost,
+                              stream),
+              "ear single out pr");
+    gpu_check(cudaStreamSynchronize(stream), "ear single sync");
+    return res;
+  }
+
   const int L_actual = std::min(kSvMaxSeqLen, kSvPrefixTokens + num_lfr);
   // Pad streaming windows to a fixed bucket (28 for <=24 LFR, else 62 for <=58 LFR) so ONE HIP Graph serves all steps!
   const int L_pad = (L_actual <= 28) ? 28 : ((L_actual <= 62) ? 62 : L_actual);
@@ -1551,6 +1329,15 @@ void SenseVoiceHipEncoder::encode_single_window_to_device(
     return;
   }
 
+  if (impl_->is_rwkv_ear) {
+    const int L_win = num_lfr;
+    const int p_hi = std::clamp(L_win - std::max(0, lookahead_lfr), 1, L_win);
+    const int p_lo = std::clamp(p_hi - std::max(1, pool_count), 0, std::max(0, p_hi - 1));
+    impl_->rwkv_ear->encode_window_to_device(
+        stream, lfr_ptr, L_win, p_lo, p_hi, d_acoustic_out, d_prefix_out);
+    return;
+  }
+
   const int L_actual = std::min(kSvMaxSeqLen, kSvPrefixTokens + num_lfr);
   const int L_pad = (L_actual <= 28) ? 28 : ((L_actual <= 62) ? 62 : L_actual);
   std::vector<bf16> h_in(static_cast<size_t>(L_pad) * kSvLfrDim, to_bf16(0.0f));
@@ -1589,6 +1376,61 @@ std::vector<int32_t> SenseVoiceHipEncoder::decode_full_lfr_ctc_ids(
     int* out_emotion_id,
     cudaStream_t stream) {
   if (!impl_->has_ctc || lfr_frames.empty()) return {};
+
+  if (impl_->is_rwkv_ear) {
+    if (out_emotion_id) *out_emotion_id = -1;
+    const int T = static_cast<int>(lfr_frames.size());
+    const int32_t len_one = T;
+    impl_->rwkv_ear->forward_batch_gpu(
+        stream, 1, T, lfr_frames[0].data(), &len_one, /*compute_prefix=*/false);
+
+    const size_t need_logits = static_cast<size_t>(T) * impl_->ctc_vocab_padded;
+    if (impl_->d_ctc_logits.n < need_logits) {
+      impl_->d_ctc_logits.resize(need_logits, "ear ctc logits");
+    }
+    if (impl_->d_ctc_ids.n < static_cast<size_t>(T)) {
+      impl_->d_ctc_ids.resize(static_cast<size_t>(T), "ear ctc ids");
+    }
+    {
+      const bool prev_consistent = rwkv_bf16_training::consistent_forward_enabled();
+      if (!prev_consistent) {
+        rwkv_bf16_training::set_consistent_forward(/*enabled=*/true, /*tensor_cores=*/true);
+      }
+      struct RestoreConsistent {
+        bool was_enabled;
+        ~RestoreConsistent() {
+          if (!was_enabled) rwkv_bf16_training::set_consistent_forward(false);
+        }
+      } restore_consistent{prev_consistent};
+
+      rwkv7_v3a_linear_bf16_orig_launch(
+          stream, T, kSvHiddenDim, impl_->ctc_vocab_padded,
+          impl_->rwkv_ear->d_acoustic_bf16(), impl_->ctc_w.p, impl_->d_ctc_logits.p);
+    }
+    gpu_check(cudaGetLastError(), "ear ctc linear");
+    sv_ctc_argmax_bf16_kernel<<<T, 256, 0, stream>>>(
+        impl_->d_ctc_logits.p, impl_->ctc_b.p, impl_->ctc_vocab, impl_->ctc_vocab_padded,
+        impl_->d_ctc_ids.p);
+    gpu_check(cudaGetLastError(), "ear ctc argmax");
+
+    std::vector<int32_t> raw_ids(static_cast<size_t>(T));
+    gpu_check(cudaMemcpyAsync(raw_ids.data(),
+                              impl_->d_ctc_ids.p,
+                              static_cast<size_t>(T) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost,
+                              stream),
+              "ear ctc ids");
+    gpu_check(cudaStreamSynchronize(stream), "ear ctc sync");
+
+    std::vector<int32_t> collapsed;
+    int32_t prev = 0;
+    for (int pos = 0; pos < T; ++pos) {
+      const int32_t tid = raw_ids[static_cast<size_t>(pos)];
+      if (tid != 0 && tid != prev) collapsed.push_back(tid);
+      prev = tid;
+    }
+    return collapsed;
+  }
 
   constexpr int kMaxAcFrames = kSvMaxSeqLen - kSvPrefixTokens;
   if (static_cast<int>(lfr_frames.size()) > kMaxAcFrames) {
@@ -1652,6 +1494,11 @@ SenseVoiceFullOutput SenseVoiceHipEncoder::encode_full_lfr_features(
   SenseVoiceFullOutput out{};
   if (lfr_frames.empty()) return out;
 
+  if (impl_->is_rwkv_ear) {
+    auto batch_res = encode_batch_lfr_features({lfr_frames}, stream);
+    return std::move(batch_res[0]);
+  }
+
   constexpr int kMaxAcFrames = kSvMaxSeqLen - kSvPrefixTokens;
   if (static_cast<int>(lfr_frames.size()) > kMaxAcFrames) {
     std::fprintf(stderr,
@@ -1704,6 +1551,87 @@ std::vector<SenseVoiceFullOutput> SenseVoiceHipEncoder::encode_batch_lfr_feature
     cudaStream_t stream) {
   std::vector<SenseVoiceFullOutput> results(batch_lfrs.size());
   if (batch_lfrs.empty()) return results;
+
+  if (impl_->is_rwkv_ear) {
+    std::vector<size_t> active;
+    active.reserve(batch_lfrs.size());
+    for (size_t i = 0; i < batch_lfrs.size(); ++i) {
+      if (!batch_lfrs[i].empty()) active.push_back(i);
+    }
+    const int B_max = std::max(1, impl_->max_batch);
+    for (size_t a0 = 0; a0 < active.size(); a0 += static_cast<size_t>(B_max)) {
+      const int B = static_cast<int>(std::min(static_cast<size_t>(B_max), active.size() - a0));
+      int max_L = 0;
+      std::vector<int32_t> h_lens(static_cast<size_t>(B));
+      for (int bi = 0; bi < B; ++bi) {
+        const int L_b = static_cast<int>(batch_lfrs[active[a0 + static_cast<size_t>(bi)]].size());
+        h_lens[static_cast<size_t>(bi)] = L_b;
+        if (L_b > max_L) max_L = L_b;
+      }
+
+      std::vector<float> h_lfr(static_cast<size_t>(B) * max_L * kSvLfrDim, 0.0f);
+      for (int bi = 0; bi < B; ++bi) {
+        const auto& lf = batch_lfrs[active[a0 + static_cast<size_t>(bi)]];
+        const int L_b = static_cast<int>(lf.size());
+        float* dst_b = h_lfr.data() + static_cast<size_t>(bi) * max_L * kSvLfrDim;
+        std::memcpy(dst_b, lf[0].data(), static_cast<size_t>(L_b) * kSvLfrDim * sizeof(float));
+      }
+
+      impl_->rwkv_ear->forward_batch_gpu(
+          stream, B, max_L, h_lfr.data(), h_lens.data(), /*compute_prefix=*/true);
+
+      std::vector<bf16> h_ac_bf16(static_cast<size_t>(B) * max_L * kSvHiddenDim);
+      std::vector<float> h_pr_f32(static_cast<size_t>(B) * max_L * (kSvHiddenDim * 2));
+      gpu_check(cudaMemcpyAsync(h_ac_bf16.data(),
+                                impl_->rwkv_ear->d_acoustic_bf16(),
+                                h_ac_bf16.size() * sizeof(bf16),
+                                cudaMemcpyDeviceToHost,
+                                stream),
+                "ear batch copy ac");
+      gpu_check(cudaMemcpyAsync(h_pr_f32.data(),
+                                impl_->rwkv_ear->d_prefix_f32(),
+                                h_pr_f32.size() * sizeof(float),
+                                cudaMemcpyDeviceToHost,
+                                stream),
+                "ear batch copy pr");
+      gpu_check(cudaStreamSynchronize(stream), "ear batch sync");
+
+      for (int bi = 0; bi < B; ++bi) {
+        const size_t idx = active[a0 + static_cast<size_t>(bi)];
+        const int L_b = h_lens[static_cast<size_t>(bi)];
+        const float inv_L = 1.0f / static_cast<float>(L_b);
+        const size_t b_off = static_cast<size_t>(bi) * max_L;
+
+        auto& out = results[idx];
+        out.num_acoustic = L_b;
+        out.frames_bf16.resize(static_cast<size_t>(2 + L_b) * kSvHiddenDim);
+
+        // Row 0: emotion[512] = mean of prefix[0..L_b-1][0:512]
+        // Row 1: event[512]   = mean of prefix[0..L_b-1][512:1024]
+        for (int c = 0; c < kSvHiddenDim; ++c) {
+          float acc_emo = 0.0f;
+          float acc_evt = 0.0f;
+          for (int t = 0; t < L_b; ++t) {
+            const float* pr_row =
+                h_pr_f32.data() + (b_off + static_cast<size_t>(t)) * (kSvHiddenDim * 2);
+            acc_emo += pr_row[c];
+            acc_evt += pr_row[kSvHiddenDim + c];
+          }
+          const bf16 emo_b = to_bf16(acc_emo * inv_L);
+          const bf16 evt_b = to_bf16(acc_evt * inv_L);
+          std::memcpy(&out.frames_bf16[static_cast<size_t>(c)], &emo_b, sizeof(emo_b));
+          std::memcpy(&out.frames_bf16[static_cast<size_t>(kSvHiddenDim + c)],
+                      &evt_b, sizeof(evt_b));
+        }
+
+        // Rows 2..L_b+1: acoustic[0..L_b-1][0:512]
+        std::memcpy(out.frames_bf16.data() + static_cast<size_t>(2) * kSvHiddenDim,
+                    h_ac_bf16.data() + b_off * kSvHiddenDim,
+                    static_cast<size_t>(L_b) * kSvHiddenDim * sizeof(bf16));
+      }
+    }
+    return results;
+  }
 
   // Gather non-empty indices so empty utterances never hit GPU
   constexpr int kMaxAcFrames = kSvMaxSeqLen - kSvPrefixTokens;

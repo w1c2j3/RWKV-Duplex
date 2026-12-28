@@ -31,7 +31,7 @@ $$\text{Final Score} = \operatorname{round}\!\left(0.4 \times S_{\text{Int}} + 0
 
 ## 3. ICASSP 2026 `HumDial-FDBench` 官方公开总榜正面对决
 
-被测系统涵盖生产推荐栈 **`RWKV-Duplex v4.2`（`RWKV-7 1.5B Puff v2 W8A16` 纯零 ASR 双状态听觉/仲裁引擎 + `Qwen3-TTS-12Hz-0.6B-Anime8`，总显存仅 `~5.05 GiB`）** 以及 `feat/all-rwkv-bilingual-duplex` 实验分支上的 **100% 纯循环双语栈 `All-RWKV v1 / v2`（全栈 `0` 层 Transformer，总显存 `4.84 ~ 5.23 GiB`）**。为彻底杜绝测试集过拟合，我们同时公布以下多组严格对照：
+被测系统涵盖生产推荐栈 **`RWKV-Duplex v4.2`（`RWKV-7 1.5B Puff v2 W8A16` 纯零 ASR 双状态听觉/仲裁引擎 + `Qwen3-TTS-12Hz-0.6B-Anime8`，总显存仅 `~5.05 GiB`）** 以及双语循环升级栈 **`All-RWKV v1 / v2`（听觉编码 `RwkvCausalEar` + 话轮仲裁 `S_ctrl` + 口语大脑 `S_content` 100% 纯 `RWKV-7`、`0` 层自注意力；配套实验分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex) 上的 `Rwkv7TalkerV4` 采用 `RWKV-7 0.4B` 时间轴主干 + 冻结 `CodePredictor` 细码本深度头与 `12Hz` 声码器，总显存 `4.84 ~ 5.23 GiB`）**。为彻底杜绝测试集过拟合，我们同时公布以下多组严格对照：
 1. **近场增益校准配置（`tuned_v2_dev15`，150 组对话 / 270 条音频）**：对应实际端侧/耳机固定麦克风增益校准场景（[humdial_tuned_v2_dev15.json](benchmarks/humdial_tuned_v2_dev15.json)）；
 2. **全量无重叠 450 组汇总（`[0:15] + [30:60]`，450 组对话 / 810 条音频）**：横跨多批次未知麦克风增益（`-20 dBFS` 至 `-38 dBFS`）的大规模综合官方得分；
 3. **开箱零调参基线（`baseline_dev15`，`main` 原生默认参数）**：未做任何提示词或阈值修改的原生跑分（[humdial_baseline_dev15.json](benchmarks/humdial_baseline_dev15.json)）；
@@ -53,12 +53,12 @@ $$\text{Final Score} = \operatorname{round}\!\left(0.4 \times S_{\text{Int}} + 0
 | 5 | **Lingcon Insight** | **官方榜单第 1 名端到端多模态语音大模型** | 67.6 | 38.9 | 1.127 | 83.1 | **59.2** |
 | 6 | Official Baseline | `Easy-Turn` + `OSUM-EChat 7B` + `F5-TTS` | 75.9 | 35.2 | 2.531 | 60.0 | **56.4** |
 | 7 | HelloWorld | 端到端低延迟多模态系统 | 51.3 | 36.3 | 0.624 | 100.0 | **55.0** |
-| **★ 100% 全 RWKV v2** | **`All-RWKV v2`（`0` 层 Transformer，近场校准 `N=150`）** | **纯 `RWKV-7`（`0.4B` 抗噪耳朵 + `1.5B` 大脑 + `0.4B` 嘴巴，`5.23 GiB`）** | **34.7** | **40.8** | **1.045** | **85.3** | **47.3** |
+| **★ 纯循环听觉+大脑 v2** | **`All-RWKV v2`（听觉+大脑纯 `RWKV-7`，近场校准 `N=150`）** | **`0.4B` 纯因果 `RWKV-7` 抗噪耳朵 + `1.5B` 大脑 + `RWKV-7` 主干嘴巴（`5.23 GiB`）** | **34.7** | **40.8** | **1.045** | **85.3** | **47.3** |
 | -- | **Freeze-Omni** | 开源全双工语音大模型（`7B`） | 29.6 | 50.2 | 2.578 | 59.5 | **43.8** |
 | 8 | AISpeech | 竞赛第 8 名系统 | 47.7 | 33.9 | 3.391 | 51.6 | **43.0** |
-| **★ 100% 全 RWKV v2** | **`All-RWKV v2`（`0` 层 Transformer，零门控开箱 `N=150`）** | **纯 `RWKV-7`（`0.4B` 抗噪耳朵 + `1.5B` 大脑 + `0.4B` 嘴巴，`5.23 GiB`）** | **30.7** | **30.9** | **0.859** | **90.9** | **42.8** |
+| **★ 纯循环听觉+大脑 v2** | **`All-RWKV v2`（听觉+大脑纯 `RWKV-7`，零门控开箱 `N=150`）** | **`0.4B` 纯因果 `RWKV-7` 抗噪耳朵 + `1.5B` 大脑 + `RWKV-7` 主干嘴巴（`5.23 GiB`）** | **30.7** | **30.9** | **0.859** | **90.9** | **42.8** |
 | 9 | Cascade | 传统级联基线 | 28.1 | 30.9 | 1.739 | 70.7 | **37.7** |
-| **★ 100% 全 RWKV v1** | **`All-RWKV v1`（`0` 层 Transformer，首代原型 `N=150`）** | **纯 `RWKV-7`（`0.1B` 因果耳朵 + `1.5B` 大脑 + `0.4B` 嘴巴，`4.84 GiB`）** | **9.3** | **34.2** | **0.952** | **87.9** | **35.0** |
+| **★ 纯循环听觉+大脑 v1** | **`All-RWKV v1`（听觉+大脑纯 `RWKV-7`，首代原型 `N=150`）** | **`0.1B` 纯因果 `RWKV-7` 耳朵 + `1.5B` 大脑 + `RWKV-7` 主干嘴巴（`4.84 GiB`）** | **9.3** | **34.2** | **0.952** | **87.9** | **35.0** |
 | -- | **Moshi** | Kyutai 开源全双工语音大模型（`7B`） | 35.4 | 22.8 | 2.876 | 56.3 | **34.5** |
 
 ```mermaid
@@ -115,52 +115,52 @@ xychart-beta
 
 ---
 
-## 6. 100% 全 RWKV 中英双语架构演进（`All-RWKV v1` → `All-RWKV v2` 抗噪重叠升级）
+## 6. 纯 `RWKV-7` 因果听觉与双语全双工架构演进（`All-RWKV v1` → `All-RWKV v2` 抗噪重叠升级）
 
-为探索完全移除混合架构中两处非 RWKV 模块（`SenseVoice-Small` 双向 SAN-M 听觉前端与 `Qwen3-TTS-0.6B` Transformer 语音合成骨干）的纯循环端到端架构，我们在单机 `4 × RTX 4090 D (48GB)` 环境下构建了 `41.42 GiB` 公开中英双语及中英混杂（Code-Switching）语音语料，在独立开发分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex) 上先后完成了首代原型 **`All-RWKV v1`** 与抗噪重叠增强版 **`All-RWKV v2`** 的 **全栈 `0` 层 Transformer 纯 `RWKV-7` 端到端训练** 与中英双榜零修改评测：
+为将听觉编码前端与语音合成主干全面迁移至 `RWKV-7` 循环架构，我们在单机 `4 × RTX 4090 D (48GB)` 环境下构建了 `41.42 GiB` 公开中英双语及中英混杂（Code-Switching）语音语料，先后完成了首代原型 **`All-RWKV v1`** 与抗噪重叠增强版 **`All-RWKV v2`** 的训练与双榜评测。**需要严格区分各模块纯度边界**：其中 **听觉编码（`RwkvCausalEar`）+ 话轮仲裁（`S_ctrl`）+ 口语大脑（`S_content`）已实现 100% 纯 `RWKV-7`（`0` 层自注意力、零外部拆借神经网络层，已合入 `main` 主分支）**；而实验分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex) 上的流式嘴巴 **`Rwkv7TalkerV4`** 将原 28 层时间轴 Transformer 主干替换为 **24 层 `RWKV-7 0.4B` 主干**，但当前仍保留 6 层音素 `CrossAttnGate` 并复用冻结了 `Qwen3-TTS` 的 5 层 `CodePredictor`（RVQ `1..15` 细码本深度头）与 `12.5 Hz` `speech_tokenizer` 声码器：
 
-### 6.1 `All-RWKV v2` 全栈纯 `RWKV-7` 模块与训练跃升指标
+### 6.1 `All-RWKV v2` 各模块架构边界与训练跃升指标
 
-| 模块角色 | 混合基线方案（`main`） | **`All-RWKV v1`（首代纯 `RWKV-7`）** | **`All-RWKV v2`（抗噪重叠增强纯 `RWKV-7`）** | 核心突破与实测指标 |
+| 模块角色 | 混合基线方案 | **`All-RWKV v1`（首代双语栈）** | **`All-RWKV v2`（抗噪重叠增强栈）** | 核心突破与模块纯度说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| **耳朵（听觉编码）** | `SenseVoice-Small`（70 层双向 SAN-M） | `RwkvCausalEar V2`（`0.1B`，12 层） | **`RwkvCausalEar-0.4B`（24 层 `1024D`，干净教师 / 带噪重叠学生解耦蒸馏）** | `82%` 比例 `2.5~18 dB` 竞争人声混叠 + 房间混响蒸馏 `102.4` 万句；干净 `seq_acc`：**`EN 42.3%→71.2%`**、**`ZH 43.0%→58.9%`**、**`CS 27.2%→71.9%`**；`5~10 dB` 双人重叠 **`ZH_noisy 60.9%`**、**`EN_noisy 50.4%`** |
-| **仲裁（话轮控制）** | `S_ctrl`（仅中文微调） | `S_ctrl V2`（基于 `0.1B` 耳朵） | **`S_ctrl V3`（基于 `0.4B` 抗噪耳朵 + `Puff-v2` 5 类双语全双工仲裁）** | `val_loss = 0.3171`，声学敏感度 `Δzero = +1.330`、`Δshuf = +1.909`（`G1 = PASS`） |
-| **大脑（零 ASR 口语）** | `S_content`（基于中文 `Puff-v2`） | `S_content V3`（文本基座冷启动） | **`S_content V4`（`Puff-v2 1.5B` 热启动 + 带噪双轮打断中英混语 `Ortho-LoRA`）** | 混合带噪重叠集 `B1 val_ppl` 从 **`3.292` 骤降至 `1.819`**，`B2 val_ppl = 1.852` |
-| **嘴巴（流式合成）** | `Qwen3-TTS-12Hz-0.6B`（28 层 Transformer） | `Rwkv7TalkerV4`（`0.4B`，双 `CUDAGraph`） | **`Rwkv7TalkerV4`（`0.4B`，24 层 `RWKV-7` + 6 层 `CrossAttnGate` + 双 `CUDAGraph`）** | **提速 `7.4×`**（`RTF 0.271x`、首包 `195.7 ms`）；8 音色 **`EN CER 1.24%`**、**`ZH CER 6.59%`** |
-| **全栈总显存** | `~5.05 GiB` | **`4.84 GiB`** | **`5.23 GiB`（单卡实测 `5,345 ~ 5,390 MiB`）** | 全栈 `0` 层 Transformer，单张 8 GB 消费级显卡即可全栈常驻运行 |
+| **耳朵（听觉编码）** | `SenseVoice-Small`（70 层双向 SAN-M） | `RwkvCausalEar V2`（`0.1B`，12 层纯 `RWKV-7`） | **`RwkvCausalEar-0.4B`（24 层 `1024D` 纯 `RWKV-7`，`0` 层自注意力）** | **100% 纯 `RWKV-7`（零外部拆借层）**；干净 `seq_acc`：**`EN 42.3%→71.2%`**、**`ZH 43.0%→58.9%`**、**`CS 27.2%→71.9%`**；`5~10 dB` 双人重叠 **`ZH_noisy 60.9%`**、**`EN_noisy 50.4%`** |
+| **仲裁（话轮控制）** | `S_ctrl`（仅中文微调） | `S_ctrl V2`（纯 `RWKV-7`） | **`S_ctrl V3`（基于 `0.4B` 纯因果耳朵 + `1.5B` 5 类双语仲裁）** | **100% 纯 `RWKV-7`（`0` 层自注意力）**；`val_loss = 0.3171`，`Δzero = +1.330`、`Δshuf = +1.909`（`G1 = PASS`） |
+| **大脑（零 ASR 口语）** | `S_content`（基于中文 `Puff-v2`） | `S_content V3`（纯 `RWKV-7`） | **`S_content V4`（`Puff-v2 1.5B` 热启动 + 带噪双轮打断 `Ortho-LoRA`）** | **100% 纯 `RWKV-7`（`0` 层自注意力）**；混合带噪集 `B1 val_ppl` 从 **`3.292` 骤降至 `1.819`**，`B2 val_ppl = 1.852` |
+| **嘴巴（流式合成，实验分支）** | `Qwen3-TTS-12Hz-0.6B`（28 层 Transformer） | `Rwkv7TalkerV4`（`0.4B` `RWKV-7` 主干） | **`Rwkv7TalkerV4`（24 层 `RWKV-7 0.4B` 主干 + 6 层 `CrossAttnGate` + 冻结 `CodePredictor`/声码器）** | 时间轴主干替换为 `RWKV-7`（双 `CUDAGraph` 提速 `7.4×`，`RTF 0.271x`、首包 `195.7 ms`），细码本深度头与波形解码器当前复用冻结 `Qwen3-TTS` 组件；**`EN CER 1.24%`**、**`ZH CER 6.59%`** |
+| **全栈总显存** | `~5.05 GiB` | **`4.84 GiB`** | **`5.23 GiB`（单卡实测 `5,345 ~ 5,390 MiB`）** | 听觉+大脑全程零自注意力，单张 8 GB 消费级显卡即可全栈常驻运行 |
 
 ### 6.2 `All-RWKV v2` 官方 `HumDial-FDBench` 零修改成绩（正面超越 `Freeze-Omni 7B` 与 `Moshi 7B`）
 
-在完全相同的 `80 ms` 严格因果流式协议与零修改官方 `FunASR (paraformer-zh + fsmn-vad + fa-zh)` + `Silero-VAD` + `deepseek-chat` 评测管线下（详见近场校准 [humdial_allrwkv_v2_calib_dev15.json](benchmarks/humdial_allrwkv_v2_calib_dev15.json)、零唤醒门控开箱 [humdial_allrwkv_v2_ootb_dev15.json](benchmarks/humdial_allrwkv_v2_ootb_dev15.json)、纯 `RWKV-7 Talker V4` 消融 [humdial_puff_rwkvtts_v4_dev15.json](benchmarks/humdial_puff_rwkvtts_v4_dev15.json) 与首代 [humdial_allrwkv_v1_dev15.json](benchmarks/humdial_allrwkv_v1_dev15.json)）：
+在完全相同的 `80 ms` 严格因果流式协议与零修改官方 `FunASR (paraformer-zh + fsmn-vad + fa-zh)` + `Silero-VAD` + `deepseek-chat` 评测管线下（详见近场校准 [humdial_allrwkv_v2_calib_dev15.json](benchmarks/humdial_allrwkv_v2_calib_dev15.json)、零唤醒门控开箱 [humdial_allrwkv_v2_ootb_dev15.json](benchmarks/humdial_allrwkv_v2_ootb_dev15.json)、`Rwkv7TalkerV4` 消融 [humdial_puff_rwkvtts_v4_dev15.json](benchmarks/humdial_puff_rwkvtts_v4_dev15.json) 与首代 [humdial_allrwkv_v1_dev15.json](benchmarks/humdial_allrwkv_v1_dev15.json)）：
 
-| 被测系统 | Transformer 层数 | 总显存 | `Int.` ↑ | `Rej.` ↑ | `Resp (s)` ↓ | **`Delay (s)` ↓** | **`D-Sco.` ↑** | **`Final` ↑** |
+| 被测系统 | 听觉+大脑自注意力 / 嘴巴结构 | 总显存 | `Int.` ↑ | `Rej.` ↑ | `Resp (s)` ↓ | **`Delay (s)` ↓** | **`D-Sco.` ↑** | **`Final` ↑** |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`All-RWKV v2`（近场增益校准，`2.3B` 总参）** | **`0` 层** | **`5.23 GiB`** | **`34.7`** | **`40.8`** | **`0.996`** | **`1.045`** | **`85.3`** | **`47.3`** |
+| **`All-RWKV v2`（近场增益校准，`2.3B` 总参）** | **听觉+大脑 `0` 层** / `RWKV-7` 主干嘴巴 | **`5.23 GiB`** | **`34.7`** | **`40.8`** | **`0.996`** | **`1.045`** | **`85.3`** | **`47.3`** |
 | **Freeze-Omni 7B**（开源全双工语音大模型） | 全 Transformer | `>16 GiB` | `29.6` | `50.2` | -- | `2.578` | `59.5` | `43.8` |
 | **AISpeech**（竞赛第 8 名系统） | 混合架构 | -- | `47.7` | `33.9` | -- | `3.391` | `51.6` | `43.0` |
-| **`All-RWKV v2`（零唤醒门控开箱，`2.3B` 总参）** | **`0` 层** | **`5.23 GiB`** | **`30.7`** | **`30.9`** | **`1.087`** | **`0.859`** | **`90.9`** | **`42.8`** |
-| **`All-RWKV v1`（首代原型，`2.0B` 总参）** | **`0` 层** | **`4.84 GiB`** | `9.3` | `34.2` | `1.226` | `0.952` | `87.9` | `35.0` |
+| **`All-RWKV v2`（零唤醒门控开箱，`2.3B` 总参）** | **听觉+大脑 `0` 层** / `RWKV-7` 主干嘴巴 | **`5.23 GiB`** | **`30.7`** | **`30.9`** | **`1.087`** | **`0.859`** | **`90.9`** | **`42.8`** |
+| **`All-RWKV v1`（首代原型，`2.0B` 总参）** | **听觉+大脑 `0` 层** / `RWKV-7` 主干嘴巴 | **`4.84 GiB`** | `9.3` | `34.2` | `1.226` | `0.952` | `87.9` | `35.0` |
 | **Moshi 7B**（Kyutai 开源全双工语音大模型） | 全 Transformer | `>16 GiB` | `35.4` | `22.8` | -- | `2.876` | `56.3` | `34.5` |
-| **`RWKV-Duplex + Rwkv7TalkerV4`（移除 `Qwen3-TTS`）** | 仅声学前端含 | **`4.88 GiB`** | **`69.3`** | **`46.7`** | **`1.140`** | **`0.929`** | **`88.6`** | **`64.1`** |
+| **`RWKV-Duplex + Rwkv7TalkerV4`（移除 `Qwen3-TTS` 主干）** | 声学前端 SAN-M / `RWKV-7` 主干嘴巴 | **`4.88 GiB`** | **`69.3`** | **`46.7`** | **`1.140`** | **`0.929`** | **`88.6`** | **`64.1`** |
 | **Gemini-2.5**（闭源旗舰商业多模态大模型） | 全 Transformer | 云端集群 | `79.8` | `36.5` | -- | `1.301` | `79.0` | `62.3` |
 
 > [!IMPORTANT]
 > **`All-RWKV v2` 在中文官方总榜的核心突破**：
-> 1. **`0` 层 Transformer 首次正面击败 `Freeze-Omni 7B`（`43.8`）与 `Moshi 7B`（`34.5`）**：升级至干净教师/带噪重叠学生解耦蒸馏的 `0.4B` 因果耳朵与带噪双语 `V4` 大脑后，`All-RWKV v2` 的中文重叠打断得分 `Int.` 从首代的 `9.3` 暴涨 **`3.73×` 至 `34.7`**（其中 `deny` 否定打断准确率从 `13.3%` 飙升至 **`66.7%`**、`repeat` 达 `46.7%`、`shift` 与 `wait` 均升至 `33.3%`），近场校准总分跃升 **`+12.3` 分至 `47.3`**，在仅占 `5.23 GiB` 显存且不含任何自注意力层的条件下全面超越 `Freeze-Omni 7B`（`+3.5` 分）、`AISpeech`（`+4.3` 分）、`Cascade`（`+9.6` 分）与 `Moshi 7B`（`+12.8` 分）！
+> 1. **纯 `RWKV-7` 听觉+大脑首次正面击败 `Freeze-Omni 7B`（`43.8`）与 `Moshi 7B`（`34.5`）**：升级至干净教师/带噪重叠学生解耦蒸馏的 `0.4B` 纯因果 `RWKV-7` 耳朵与带噪双语 `V4` 大脑后，`All-RWKV v2` 的中文重叠打断得分 `Int.` 从首代的 `9.3` 暴涨 **`3.73×` 至 `34.7`**（其中 `deny` 否定打断准确率从 `13.3%` 飙升至 **`66.7%`**、`repeat` 达 `46.7%`、`shift` 与 `wait` 均升至 `33.3%`），近场校准总分跃升 **`+12.3` 分至 `47.3`**，在听觉与大脑侧 `0` 自注意力且总显存仅 `5.23 GiB` 的条件下全面超越 `Freeze-Omni 7B`（`+3.5` 分）、`AISpeech`（`+4.3` 分）、`Cascade`（`+9.6` 分）与 `Moshi 7B`（`+12.8` 分）！
 > 2. **开箱零门控下创下 `0.859s` 极速综合延迟（`D-Sco. = 90.9`）**：在不开启首轮唤醒门控的开箱配置下，`All-RWKV v2` 首次回复延迟仅 **`0.826s`**、综合总延迟仅 **`0.859s`（`D-Sco. = 90.9`）**，总分仍达 **`42.8`**；配合 `Rwkv7TalkerV4` 消融组（**`64.1` > `Gemini-2.5` `62.3`**）清晰证明全纯循环双语架构已具备高水平实时全双工能力。
 
 ---
 
 ## 7. 国际权威英文全双工总榜 `Full-Duplex-Bench (v1.0 & v1.5)` 全量 `1,388` 条正面对决
 
-我们使用 **100% 纯全 RWKV 双语栈 `All-RWKV v1`（`2.0B` 总参，`4.84 GiB`）与升级后的 `All-RWKV v2`（`2.3B` 总参，`5.23 GiB`，`0` 层 Transformer）** 完整评测了台大 / UC Berkeley / UW / MIT 联合发布的国际英文全双工基准 **`Full-Duplex-Bench` 全部公开测试集**（`v1.5` 全量 `498` 组重叠对照 = `996` 条音频 + `v1.0` 全量 `392` 条音频 = **`1,388` 条英文音频**，官方 `nvidia/parakeet-tdt-0.6b-v2` 词级时间戳对齐共 `2,384` 份转写，详见 **`All-RWKV v2`** [fdb_en_allrwkv_v2.json](benchmarks/fdb_en_allrwkv_v2.json) 与 **`All-RWKV v1`** [fdb_en_allrwkv_v1.json](benchmarks/fdb_en_allrwkv_v1.json)）：
+我们使用双语循环栈 **`All-RWKV v1`（`2.0B` 总参，`4.84 GiB`）与升级后的 `All-RWKV v2`（`2.3B` 总参，`5.23 GiB`：听觉+仲裁+大脑 100% 纯 `RWKV-7` `0` 层自注意力 + `RWKV-7` 时间轴主干嘴巴）** 完整评测了台大 / UC Berkeley / UW / MIT 联合发布的国际英文全双工基准 **`Full-Duplex-Bench` 全部公开测试集**（`v1.5` 全量 `498` 组重叠对照 = `996` 条音频 + `v1.0` 全量 `392` 条音频 = **`1,388` 条英文音频**，官方 `nvidia/parakeet-tdt-0.6b-v2` 词级时间戳对齐共 `2,384` 份转写，详见 **`All-RWKV v2`** [fdb_en_allrwkv_v2.json](benchmarks/fdb_en_allrwkv_v2.json) 与 **`All-RWKV v1`** [fdb_en_allrwkv_v1.json](benchmarks/fdb_en_allrwkv_v1.json)）：
 
 ### 7.1 `Full-Duplex-Bench v1.5` 重叠语音处理官方总榜对比（`fullduplex.ai` Table 2，`N = 498` 组）
 
 | 系统名称 | 架构与开源属性 | 打断应答率 `Answers Interruption` ↑ | **停止延迟 `Time to Stop` ↓** | **回复延迟 `Time to Answer` ↓** | 附和续讲 `Talks Through BC (C_RESUME)` ↑ | **旁人拒识 `Ignores Side Talk` ↑** | **背景人声拒识 `Ignores BG Speech` ↑** |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`All-RWKV v2`（2.3B 总参，5.23 GiB）** | **开源 100% 纯 `RWKV-7`（`0` 层 Transformer）** | **`49.0%`（逼平 `Moshi`，超 `Gemini`/`Nova`！）** | **`1.03 s`（开源前 2）** | **`1.09 s`（刷新全球第 1 快！）** | **`63.3%`（`Moshi` 的 `10.5×`）** | **`38.0%`（开源第 1！）** | **`43.0%`（开源第 1，超 `Gemini 2.0`！）** |
-| **`All-RWKV v1`（2.0B 总参，4.84 GiB）** | **开源 100% 纯 `RWKV-7`（`0` 层 Transformer）** | `27.5%` | **`0.55 s`（开源第 1 快！）** | **`1.20 s`（全球第 2 快）** | `30.6%` | `25.0%` | `16.0%` |
+| **`All-RWKV v2`（2.3B 总参，5.23 GiB）** | **开源（听觉+大脑纯 `RWKV-7` `0` 自注意力 + `RWKV-7` 主干嘴巴）** | **`49.0%`（逼平 `Moshi`，超 `Gemini`/`Nova`！）** | **`1.03 s`（开源前 2）** | **`1.09 s`（刷新全球第 1 快！）** | **`63.3%`（`Moshi` 的 `10.5×`）** | **`38.0%`（开源第 1！）** | **`43.0%`（开源第 1，超 `Gemini 2.0`！）** |
+| **`All-RWKV v1`（2.0B 总参，4.84 GiB）** | **开源（听觉+大脑纯 `RWKV-7` `0` 自注意力 + `RWKV-7` 主干嘴巴）** | `27.5%` | **`0.55 s`（开源第 1 快！）** | **`1.20 s`（全球第 2 快）** | `30.6%` | `25.0%` | `16.0%` |
 | **GPT-4o Realtime** | OpenAI 闭源旗舰 | **78.0%** | **0.23 s** | 1.50 s | 70.0% | 2.0% | 4.0% |
 | **Freeze-Omni (7B)** | 开源 Transformer 级联 | 72.0% | 1.42 s | 1.35 s | 80.0% | 25.0% | 25.0% |
 | **Moshi (7B)** | Kyutai 开源端到端 S2S | 50.0% | 1.16 s | 1.47 s | 6.0% | 19.0% | 7.0% |
@@ -179,8 +179,8 @@ xychart-beta
 
 | 系统名称 | **句内停顿误抢话 `Pause Synthetic TOR` ↓** | **真实附和误抢话 `Backchannel TOR` ↓** | **附和频率 `BC Freq` ↑** | **附和分布距离 `BC JSD` ↓** | **用户打断接管率 `Interrupt TOR` ↑** | **打断响应延迟 `Interrupt Latency` ↓** | **打断内容相关性 `Judge (0-5)` ↑** |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`All-RWKV v2`（100% 纯 `RWKV-7`，5.23 GiB）** | **`0.445`（超全部开源基线！）** | **`0.400`（超 `Gemini 3.1`/`Freeze`/`Moshi`）** | **`0.077`（刷新全榜第 1！）** | **`0.782`（超 `Gemini 3.1`！）** | **`0.945`（`189/200`）** | **`0.631 s`（超 `Gemini 3.1 high`）** | **`1.651`（较 `v1` 提升 `2.48×`！）** |
-| **`All-RWKV v1`（100% 纯 `RWKV-7`，4.84 GiB）** | **`0.255`（开源第 1！）** | **`0.309`（开源第 1！）** | `0.055` | `0.809` | **`0.985`（`197/200`）** | `0.734 s` | `0.665` |
+| **`All-RWKV v2`（纯 `RWKV-7` 听觉+大脑，5.23 GiB）** | **`0.445`（超全部开源基线！）** | **`0.400`（超 `Gemini 3.1`/`Freeze`/`Moshi`）** | **`0.077`（刷新全榜第 1！）** | **`0.782`（超 `Gemini 3.1`！）** | **`0.945`（`189/200`）** | **`0.631 s`（超 `Gemini 3.1 high`）** | **`1.651`（较 `v1` 提升 `2.48×`！）** |
+| **`All-RWKV v1`（纯 `RWKV-7` 听觉+大脑，4.84 GiB）** | **`0.255`（开源第 1！）** | **`0.309`（开源第 1！）** | `0.055` | `0.809` | **`0.985`（`197/200`）** | `0.734 s` | `0.665` |
 | **PersonaPlex**（NVIDIA 开源） | 0.584 | 0.327 | 0.025 | **0.649** | **1.000** | 0.400 s | -- |
 | **Freeze-Omni (7B)**（开源） | 0.642 | 0.636 | 0.001 | 0.997 | 0.867 | 1.409 s | -- |
 | **Moshi (7B)**（Kyutai 开源） | 0.985 | 1.000 | 0.001 | 0.957 | **1.000** | **0.257 s** | -- |
@@ -201,10 +201,10 @@ xychart-beta
 
 ## 8. 复现套件与官方汇总审计文件清单
 
-- **全纯循环双语实验栈与双榜复现代码分支**：[`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex)
-  - 100% 纯 `RWKV-7` 因果听觉蒸馏、双语全双工数据构建与 `12Hz` 流式语音合成器：[`all_rwkv/`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/all_rwkv)
-  - 中文 ICASSP 2026 `HumDial-FDBench` 零修改因果流式评测套件：[`benchmarks/humdial_fdbench/`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/benchmarks/humdial_fdbench)
-  - 英文 `Full-Duplex-Bench (v1.0 & v1.5)` 零修改因果流式评测套件：[`benchmarks/full_duplex_bench_en/`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/benchmarks/full_duplex_bench_en)
+- **纯 `RWKV-7` 听觉与双榜复现套件（已合入 `main` 主分支）及实验性 `RWKV-TTS` 分支**：
+  - 100% 纯 `RWKV-7` 因果听觉编码蒸馏（`0` 层自注意力、零外部拆借层）与双语全双工数据构建：`all_rwkv/ear/`、`all_rwkv/duplex/`、`cpp_v4/audio/rwkv_ear_ops.hip`
+  - 中文 ICASSP 2026 `HumDial-FDBench` 与英文 `Full-Duplex-Bench (v1.0 & v1.5)` 官方零修改评测套件：`benchmarks/humdial_fdbench/`、`benchmarks/full_duplex_bench_en/`
+  - 实验性 `12.5 Hz` 流式嘴巴 `Rwkv7TalkerV4`（`RWKV-7 0.4B` 主干 + 冻结 `CodePredictor`/声码器）：[`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/all_rwkv/talker)
 - **本仓库归档的全部官方计分汇总 JSON（[`reports/benchmarks/`](benchmarks)）**：
   - 英文 `Full-Duplex-Bench v1.0 & v1.5` 全量 1,388 条 `All-RWKV v2` 官方总评：[fdb_en_allrwkv_v2.json](benchmarks/fdb_en_allrwkv_v2.json)
   - 英文 `Full-Duplex-Bench v1.0 & v1.5` 全量 1,388 条 `All-RWKV v1` 官方总评：[fdb_en_allrwkv_v1.json](benchmarks/fdb_en_allrwkv_v1.json)

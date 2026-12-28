@@ -120,6 +120,7 @@ class SenseVoiceHipEncoder {
       const std::vector<std::vector<std::array<float, kSvLfrDim>>>& batch_lfrs,
       cudaStream_t stream = nullptr);
 
+  bool is_rwkv_causal_ear() const noexcept;
   bool has_ctc_head() const noexcept;
   int left_ctx_lfr() const noexcept;
   void set_left_ctx_lfr(int ctx_lfr) noexcept;

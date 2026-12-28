@@ -53,6 +53,10 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/rwkv-lightning-v1.8.20/CMakeLists.txt
   message(FATAL_ERROR "rwkv-lightning-v1.8.20 submodule not initialized. Run: git submodule update --init")
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/build/_sysroot/usr")
+  list(APPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/build/_sysroot/usr")
+endif()
+
 add_subdirectory(rwkv-lightning-v1.8.20 EXCLUDE_FROM_ALL)
 
 # Helper: compile unified GPU .hip sources with either HIP or CUDA
@@ -83,8 +87,11 @@ function(v4_optimize_target target_name)
   endif()
 endfunction()
 
-# 1. C++/HIP BF16 SenseVoice-Small Encoder (zero PyTorch, zero ONNX/MIGraphX)
-set(V4_SV_GPU_SRC cpp_v4/audio/sensevoice_hip.hip)
+# 1. C++/HIP BF16 SenseVoice-Small & Pure RWKV-7 Causal Ear Encoder (zero PyTorch, zero ONNX/MIGraphX)
+set(V4_SV_GPU_SRC
+  cpp_v4/audio/rwkv_ear_ops.hip
+  cpp_v4/audio/sensevoice_hip.hip
+)
 v4_set_gpu_sources(${V4_SV_GPU_SRC})
 add_library(v4_sensevoice_hip STATIC ${V4_SV_GPU_SRC})
 target_include_directories(v4_sensevoice_hip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp_v4)
@@ -143,4 +150,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cpp_v4/thinker/dual_state_engine.cpp")
   )
   target_link_libraries(duplex_v4_cli PRIVATE v4_sensevoice_hip v4_ctrl_ops v4_content_ops rwkv::backend rwkv::training)
   v4_optimize_target(duplex_v4_cli)
+endif()
+
+# 6. Optional Pure RWKV-7 Causal Ear vs FP32 CPU Parity & SenseVoice Regression Test
+option(V4_BUILD_TESTS "Build v4 C++/GPU verification tests" ON)
+if(V4_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rwkv_ear_parity.cpp")
+  add_executable(test_rwkv_ear_parity tests/test_rwkv_ear_parity.cpp)
+  target_include_directories(test_rwkv_ear_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp_v4)
+  target_link_libraries(test_rwkv_ear_parity PRIVATE v4_sensevoice_hip rwkv::backend rwkv::training)
+  v4_optimize_target(test_rwkv_ear_parity)
 endif()
