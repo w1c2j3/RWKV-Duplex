@@ -48,6 +48,7 @@ pure_rwkv_v2/data_raw/
 *.npz
 
 # Local demo showcase outputs (keep canonical audited timelines tracked)
+demos/pure_allrwkv_v3_showcase/
 demos/*showcase*.json
 demos/*_live_timeline.json
 !demos/v4_cuda_timeline.json

@@ -1051,8 +1051,9 @@ def create_app(args: Any) -> web.Application:
         ws = web.WebSocketResponse(
             heartbeat=20,
             max_msg_size=32768,
-            headers=SECURITY_HEADERS,
         )
+        for hk, hv in SECURITY_HEADERS.items():
+            ws.headers.setdefault(hk, hv)
         await ws.prepare(request)
         if rt.busy:
             await ws.close(code=1013, message="已有通话，请先在其他页面挂断".encode())

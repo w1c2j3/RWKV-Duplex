@@ -80,10 +80,10 @@ class DuplexConfig:
                 return "1.5b-w8a16"
         if not self.ssh_host:
             m_dir = Path(self.models_dir)
-            if (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq").is_file():
-                return "1.5b-bilingual-allrwkv"
             if (m_dir / "puff_1p5b/rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq").is_file():
                 return "1.5b-w8a16"
+            if (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq").is_file():
+                return "1.5b-bilingual-allrwkv"
             if (m_dir / "rwkv7-g1m-2.9b-dsh-zh-v3-merged.pth").is_file():
                 return "2.9b-fp16"
         return "1.5b-w8a16"
