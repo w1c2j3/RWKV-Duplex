@@ -133,6 +133,8 @@ def test_cmake_targets_and_python_syntax() -> None:
     ]
     if (ROOT / "scripts/rwkv7_talker/README.md").is_file():
         md_files.append(ROOT / "scripts/rwkv7_talker/README.md")
+    if (ROOT / "all_rwkv/README.md").is_file():
+        md_files.append(ROOT / "all_rwkv/README.md")
     for md in md_files:
         assert md.exists(), f"Missing doc: {md}"
         txt = md.read_text(encoding="utf-8")

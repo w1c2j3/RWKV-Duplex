@@ -32,6 +32,54 @@
 
 ---
 
+## 核心架构原理：为什么不是 VAD？为什么不是 CTC 转写级联？
+
+传统语音助手采用 **`外部静音 VAD 切分 → ASR/CTC 转文字 → 文本 LLM → TTS`** 级联流水线，存在三大根本缺陷：① VAD 只看静音时长，遇到用户句中思考停顿（“我明天想……呃……”）必误抢话，遇到“嗯嗯 / uh-huh”附和或旁人说话必误打断；② CTC 转成离散文字后彻底丢失语气、叹气、笑声与重叠声场信息；③ 中途被打断时，文本 LLM 不知道扬声器实际播到了哪半句，导致多轮上下文错乱。
+
+**`RWKV-Duplex` 彻底摒弃了外部 VAD 切轮与推理期 CTC 文字转写**，用 **单份 `RWKV-7 1.5B W8A16` 权重在显存中同时维护 5 个循环状态（`DualStateDuplexEngine`）**，全链路由连续声学浮点向量端到端直驱：
+
+```mermaid
+flowchart TD
+    Mic["16 kHz / 80 ms 实时麦克风流"] --> Ear["连续声学耳朵 (0% CTC 文字解码)<br/>main: SenseVoice 连续编码层 | feat: RwkvCausalEar-0.4B (24层因果 RWKV-7)"]
+    Mic --> Prosody["8 维因果声学韵律提取<br/>(基频 F0 斜率 / 清浊音 / 能量变化)"]
+
+    Ear -->|"512维声学隐向量 + 1024维情绪/事件前缀"| CtrlProj["CtrlBranchModule (7.39M)"]
+    Prosody --> CtrlProj
+    CtrlProj --> S_ctrl["状态 1: S_ctrl (RWKV-7 持久控制循环态)<br/>每 360ms 输出 5 类语义+韵律全双工决策"]
+
+    S_ctrl -->|"KEEP_LISTENING (句未说完/犹豫)"| Hold["继续倾听 · 绝不抢话"]
+    S_ctrl -->|"BACKCHANNEL (嗯嗯 / uh-huh 附和)"| Duck["0.35x~0.65x 礼貌软压音 · 不中断播报"]
+    S_ctrl -->|"BARGE_IN (实质打断)"| Rollback["20ms 余弦停播 + S_confirmed 精确记忆回滚<br/>(仅保留扬声器已播子句, parity = 0.000000)"]
+    S_ctrl -->|"TURN_COMPLETE (语义+语调收束)"| TurnGo["触发零 ASR 口语生成"]
+
+    Ear -->|"每 2 帧拼接 (120ms / 8.33Hz 连续向量)"| ContProj["ContentAudioProjector (9.45M)<br/>1024 -> 3072 -> 2048 直注 blocks.0.ln0"]
+    ContProj --> S_content["状态 2~5: S_sys / S_confirmed / S_pre_turn / S_content<br/>单权重共享 RWKV-7 1.5B 零 ASR 口语大脑 (历史直接存连续音频嵌入)"]
+    Rollback -.->|"回滚未播状态"| S_content
+    TurnGo --> S_content
+
+    S_content -->|"[情绪标签] 流式子句"| Talker["12.5 Hz 双 CUDA Graph 块流式嘴巴 (24 kHz)<br/>main: Qwen3-TTS-0.6B-Anime8 | feat: Rwkv7TalkerV4-0.4B (纯 RWKV-7)"]
+    Talker -->|"played 采样点级外放确认 ACK"| S_confirmed_ack["推进 S_confirmed 已听记忆边界"]
+    S_confirmed_ack -.-> S_content
+```
+
+### 1. 单权重五状态循环机制（[cpp_v4/thinker/dual_state_engine.hpp](cpp_v4/thinker/dual_state_engine.hpp)）
+
+| 循环状态 | 物理作用 | 核心实现细节 |
+| :--- | :--- | :--- |
+| **`S_ctrl`** | **非 VAD 神经网络话轮与重叠仲裁器** | 跨整场通话持续演进，不随单轮重置。同时接收连续声学语义、副语言情绪事件、8 维基频 `F0` 斜率（[cpp_v4/common/prosody_features.hpp](cpp_v4/common/prosody_features.hpp)）与当前播报状态嵌入，用双声道真人重叠对话（`SmoothConv` + 双语重叠合成会话）以 Stateful TBPTT 监督训练 5 类动作头（[cpp_v4/train/duplex_train_ctrl.cpp](cpp_v4/train/duplex_train_ctrl.cpp)）。 |
+| **`S_sys`** | **角色人设与工具协议常驻缓存态** | 启动或热切换角色（`set_system_prompt`）时一次性预填角色人设与联网搜索协议，`O(1)` 显存拷贝即可开启新会话。 |
+| **`S_confirmed`** | **用户“真实听过”的地面真值对话记忆** | 用户轮次直接以 **`<aud_bos> [连续声学嵌入序列] <aud_eos>`** 推进状态（无文字转写）；助手轮次**仅在收到前端扬声器 `played` 外放完毕确认后**才按子句增量推进 `S_confirmed`。 |
+| **`S_pre_turn`** | **单轮生成前快照态** | 每轮开口前对 `S_confirmed` 做零开销状态快照，异常或空打断时瞬时恢复。 |
+| **`S_content`** | **活跃流式思考/工具/口语生成态** | 从 `S_confirmed + 本轮用户连续音频嵌入` 出发，流式生成极短思考链（或直接从音频嵌入触发 `web_search`）与带情绪标签的口语回复；若播报中途遭遇 `BARGE_IN`，立即丢弃未播尾句，从 `S_confirmed + 已播前缀` 精确重构记忆（误差 `0.000000`）。 |
+
+### 2. 常见疑问澄清：为什么 `all_rwkv/ear/` 训练代码里有 `CTCLoss`，推理却是 `0% CTC ASR`？
+
+如果在 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/all_rwkv) 分支查看纯 `RWKV-7` 因果耳朵（`RwkvCausalEar`）的 Stage-0 训练脚本，会看到一项辅助 `CTCLoss`——**请勿将其误认为 ASR 识别级联**：
+- **训练期（干净老师 / 双人重叠带噪学生解耦蒸馏）**：我们将**干净无噪语音**喂给双向注意力老师编码器，同时将**混入 `2.5~18 dB` 第二说话人重叠干扰与房间混响的带噪语音**喂给单向因果 `RWKV-7` 耳朵学生。主损失是直接拟合老师的 **`512` 维连续声学隐状态（`loss_ac`）与 `1024` 维情绪/事件前缀向量（`loss_pref`）**；附加的 `CTCLoss` **仅作为训练期的“防时间漂移音素锚点正则项”**，强迫单向 RNN 在无未来帧前瞻（`lookahead = 0`）和强人声重叠下把每一帧连续特征精确钉在当前 `120 ms` 时刻上，防止隐状态向后拖影发糊。
+- **导出与全链路推理期（`100%` 剥离 CTC 头，零文字瓶颈）**：导出权重（`export_ear_safetensors.py`）时 **`ctc_head` 被直接丢弃，不写入 `.safetensors`**；C++ 原生耳朵算子与 Stage 2/3 训练、线上推理引擎中**没有任何 CTC 词表、无文字解码、无 Beam Search**，耳朵输出的连续隐向量全程点对点直通 `RWKV-7 1.5B` 大脑与仲裁器。
+
+---
+
 ## 一、目录结构（统一模块化架构）
 
 ```text
