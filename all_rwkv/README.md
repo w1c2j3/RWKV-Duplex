@@ -1,12 +1,18 @@
-# `all_rwkv/` — Pure `RWKV-7` Causal Ear (`0` Self-Attention Layers) & Bilingual Full-Duplex Training Pipeline
+# `all_rwkv/` — 100% Pure `RWKV-7` End-to-End Bilingual Full-Duplex Stack (`0` Attention Layers, `0` Borrowed Weights)
 
-本目录实现了 **100% 纯 `RWKV-7`（`0` 层自注意力、零外部拆借神经网络层）中英双语（普通话 + 英语 + 中英混杂 Code-Switching）因果听觉编码器 `RwkvCausalEar`** 与 **双语全双工五状态大脑/仲裁数据构建管线**。
+本目录实现了从 **`16 kHz` 麦克风波形输入** 到 **`24 kHz` 扬声器波形输出** 全链路 **`0` 层自注意力、`0` 层交叉注意力、`0` 外部拆借权重、推理期 `0` `qwen_tts` / `transformers` 导入** 的 **100% 纯血 `RWKV-7` 双语全双工语音对话系统（`All-RWKV v3 Pure`，整机单卡总显存仅 `4.65 GiB`）**：
 
-- **`main` 主分支已正式合入部分（100% 纯 `RWKV-7` 听觉与全双工大脑侧）**：
-  - `all_rwkv/ear/` + [../cpp_v4/audio/rwkv_ear_ops.hip](../cpp_v4/audio/rwkv_ear_ops.hip)：24 层 `0.4B`（及 12 层 `0.1B`）纯因果 `RWKV-7` 听觉编码器，推理期 **`0` 层自注意力、`0` 外部拆借层、`0% CTC` 文字解码**；
+- **纯 `RWKV-7` 听觉与全双工大脑侧（已合入 `main`）**：
+  - `all_rwkv/ear/` + [../cpp_v4/audio/rwkv_ear_ops.hip](../cpp_v4/audio/rwkv_ear_ops.hip)：24 层 `0.4B`（及 12 层 `0.1B`）纯因果抗噪 `RWKV-7` 听觉编码器 `RwkvCausalEar`（`0` 层自注意力、`0` 外部拆借层、`0% CTC` 文字解码）；
   - `all_rwkv/duplex/` + `all_rwkv/scripts/`：双语 + 双人重叠打断全双工大脑（`S_content`）与双声道立体声 5 态仲裁器（`S_ctrl`）训练流水线。
-- **`feat/all-rwkv-bilingual-duplex` 实验分支专属部分（实验性混合解码嘴巴 `Rwkv7TalkerV4`）**：
-  - [`all_rwkv/talker/`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/all_rwkv/talker)：将 TTS 时间轴主干替换为 24 层 `RWKV-7 0.4B`（配合双 `CUDAGraph` 流式生成），但当前版本仍保留 6 层音素 `CrossAttnGate` 并复用冻结了 `Qwen3-TTS` 的 5 层 `CodePredictor`（RVQ `1..15` 细码本深度解码头）与 `12.5 Hz` `speech_tokenizer` 声码器；完全不借助外部解码器与声码器的纯 `RWKV-7` 语音合成器正在独立研发中，因此暂不合入 `main`。
+- **100% 纯 `RWKV-7` 双语流式嘴巴与纯因果 `24 kHz` 声码器（`all_rwkv/talker/`，`All-RWKV v3 Pure`）**：
+  - **[talker/pure_rwkv_talker.py](talker/pure_rwkv_talker.py)**（`Rwkv7PureTalkerV5`，`510.78M` 纯 `RWKV-7` 参数）：
+    - 彻底移除了旧版 `Talker V4` 中残余的全部 4 处非 RWKV 组件（移除 3 层音素 `TransformerEncoder`、移除 6 层 `CrossAttnGate`、移除借用的 5 层 `Qwen3-TTS CodePredictor`、移除外部 `speech_tokenizer` 解码器）；
+    - 采用 **24 层 `PureRWKV7Backbone`（`0.4B` 官方底座热启动）+ 4 层从头初始化的 `PureRwkvPhonemeEncoder`（通过 `[TextBPE, <PH_SEP>, PhonemeRWKV, SPK, AUDIO_BOS]` 纯因果循环状态预填充实现零交叉注意力发音对齐，Stage 2 验证集 `RVQ-0` Top-1 准确率高达 `71.42%`！）+ 16 张从头初始化的 `rvq_embs` 码本表 + 6 层从头初始化的 `PureRwkv7DepthPredictor`（16 步深度因果 `RWKV-7` 预测 `RVQ 1..15` 细码本）**。
+  - **[talker/pure_rwkv_vocoder.py](talker/pure_rwkv_vocoder.py)**（`Rwkv7CausalVocoder`，`127.43M` 纯 `RWKV-7` + 因果 `SnakeBeta` 参数）：
+    - 16 张从头初始化的 `vq_embs` + `CausalConv1d` + **12 层纯因果 `RWKV-7`（`0.1B` 官方底座热启动）** + 严格零前瞻（`past_diff = 0.00e+00`）因果 `SnakeBeta` 多倍率时域波形生成器（`12.5 Hz → 24,000 Hz`，精确 `1920` 采样点/帧），支持 `O(1)` 恒定状态流式解码（流式与整句波形浮点误差 `6.7e-8`，4 帧 `320 ms` 分块解码仅 `46.4 ms`，批量 `RTF = 0.0115` 即实时 `86.6×`）；
+    - 训练期通过 [talker/train_pure_talker_v5_ddp.py](talker/train_pure_talker_v5_ddp.py) 与 [talker/train_pure_vocoder_ddp.py](talker/train_pure_vocoder_ddp.py) 在 `533.4` 小时中英双语语料上开展离线教师软标签蒸馏与多周期/多分辨率（`MPD + MRD`）对抗训练，导出权重时彻底丢弃教师与判别器；
+    - 接入 [../py_duplex/tts_synth.py](../py_duplex/tts_synth.py)（`--tts-backend rwkv_pure`）后，隔离进程实测 **`0` 外部包导入、合成+声码总显存仅 `1.27 GiB`、首包延迟 `TTFA = 185.8 ms`、`RTF = 0.332`、英语 8 角色平均词错率 `WER = 3.96%`（`6/8` 角色 `0.0%` WER）、普通话 `5/8` 角色长句 `0.0%` CER**！
 
 > [!IMPORTANT]
 > **架构核心说明：本系统既不是外部 VAD 切轮，也不是 CTC ASR 文字转写级联！**
@@ -47,4 +53,6 @@ flowchart LR
 | **[ear/export_ear_safetensors.py](ear/export_ear_safetensors.py)**<br>**[../cpp_v4/audio/rwkv_ear_ops.hip](../cpp_v4/audio/rwkv_ear_ops.hip)** | 剥离训练辅助头并对接 C++ 原生 GPU 流式推理 | 导出时彻底丢弃 `ctc_head`，写出带 `ear.arch_version` 元数据的紧凑 BF16 `.safetensors`，由 C++ `RwkvCausalEarGpu` 按 `80 ms` 增量状态流式执行。 |
 | **[duplex/build_bilingual_duplex_data.py](duplex/build_bilingual_duplex_data.py)** | 中英/混语全双工大脑与双声道控制数据集构建 | 构建：① `S_content` 零 ASR 听写（B1）与多轮口语/联网搜索/`wait`/`repeat` 恢复（B2）清单；② `S_ctrl` 双声道立体声 `16 kHz` 会话（融合 `SmoothConv` 真人重叠对话与双语附和/硬停顿/打断/背景人声拒识立体声会话）。 |
 | **[scripts/build_v4_noisy_overlap_bilingual.py](scripts/build_v4_noisy_overlap_bilingual.py)**<br>**[scripts/run_4gpu_v4_allrwkv_duplex.sh](scripts/run_4gpu_v4_allrwkv_duplex.sh)** | `All-RWKV v2` 带噪重叠与双轮打断端到端微调脚本 | 解包 `Puff-v2 1.5B` BF16 底座 → 合成 `9,600` 条带竞争人声重叠的单轮与**双轮中途打断切题/否定/追问**音频 → 4 卡并行通过 `RwkvCausalEar-0.4B` 提取 `.v4cb` 连续特征 → C++ 训练 `S_content V4`（`Ortho-LoRA r=32` 合模并 W8A16 量化）与 `S_ctrl V3`。 |
-| **[`talker/`（实验分支）](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/all_rwkv/talker)** | `Rwkv7TalkerV4`（实验性 `12.5 Hz` 双语 8 角色流式合成器） | 24 层 `RWKV-7 0.4B` 时间轴主干 + 6 层 `CrossAttnGate` + 冻结 `Qwen3-TTS CodePredictor` 细码本深度头与 `12Hz` 声码器（纯 `RWKV-7` 深度头与声码器研发分支）。 |
+| **[talker/pure_rwkv_talker.py](talker/pure_rwkv_talker.py)**<br>**[talker/train_pure_talker_v5_ddp.py](talker/train_pure_talker_v5_ddp.py)** | 100% 纯 `RWKV-7` 双语 8 角色流式嘴巴 `Rwkv7PureTalkerV5`（`0` 注意力、`0` 外借权重） | 24 层 `PureRWKV7Backbone (0.4B)` + 4 层 `PureRwkvPhonemeEncoder`（纯因果状态预填充，`0` `CrossAttn`）+ 16 张从头训练 `rvq_embs` + 6 层从头训练 `PureRwkv7DepthPredictor`（`val_acc0 = 71.42%`，`EN WER = 3.96%`）。 |
+| **[talker/pure_rwkv_vocoder.py](talker/pure_rwkv_vocoder.py)**<br>**[talker/train_pure_vocoder_ddp.py](talker/train_pure_vocoder_ddp.py)** | 100% 纯因果 `RWKV-7` + `SnakeBeta` `24 kHz` 流式声码器 `Rwkv7CausalVocoder` | 16 张从头训练码本表 + 12 层 `PureRWKV7Backbone (0.1B)` + 严格因果 `SnakeBeta` `1920×` 时域上采样 + `MPD/MRD` 对抗蒸馏（`val_mel_l1 = 0.5065`，`O(1)` 流式分块 `46.4 ms`，`86.6×` 实时率）。 |
+| **[talker/pure_data_optim.py](talker/pure_data_optim.py)** | 零外部依赖 `Muon` 优化器与双语 `12.5 Hz` 长度分桶数据加载器 | 不依赖任何外部 TTS 库，支持在无教师环境下 `100%` 从头训练 `Rwkv7PureTalkerV5`。 |

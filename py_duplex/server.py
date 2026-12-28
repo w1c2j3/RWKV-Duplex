@@ -104,6 +104,7 @@ def _config_from_args(args: Any) -> DuplexConfig:
         tts_backend=getattr(args, "tts_backend", None) or defaults.tts_backend,
         tts_size=getattr(args, "tts_size", None) or defaults.tts_size,
         tts_model=getattr(args, "tts_model", None),
+        vocoder_model=getattr(args, "vocoder_model", None),
         tts_max_seq_len=int(getattr(args, "tts_max_seq_len", defaults.tts_max_seq_len)),
         tts_chunk_size=int(getattr(args, "tts_chunk_size", defaults.tts_chunk_size)),
         host=getattr(args, "host", None) or defaults.host,
@@ -175,6 +176,7 @@ class Runtime:
             max_seq_len=self.cfg.tts_max_seq_len,
             chunk_size=self.cfg.tts_chunk_size,
             tts_model=self.cfg.tts_model,
+            vocoder_model=self.cfg.vocoder_model,
         )
 
     def _desired_persona_prompt(self) -> Optional[str]:
@@ -1130,9 +1132,9 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, description="RWKV-Duplex v4.2 Full-Duplex Web & Mobile Server")
     parser.add_argument(
         "--profile",
-        choices=("auto", "1.5b-w8a16", "2.9b-fp16"),
+        choices=("auto", "1.5b-bilingual-allrwkv", "1.5b-w8a16", "2.9b-fp16"),
         default="auto",
-        help="Model profile preset (default: auto-detect 1.5B W8A16 Puff or 2.9B FP16)",
+        help="Model profile preset (default: auto-detect Pure All-RWKV 1.5B, 1.5B W8A16, or 2.9B FP16)",
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 for LAN/mobile App)")
     parser.add_argument("--port", type=int, default=8765)
@@ -1159,9 +1161,10 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--no-sv-tp", action="store_true", help="Skip SenseVoice 20-layer tp_encoders")
     parser.add_argument("--sys-prompt-file", help="Custom compact system prompt file")
     parser.add_argument("--voice", default="march7th", help="Initial built-in speaker id")
-    parser.add_argument("--tts-backend", choices=("qwen", "rwkv", "zipvoice"), default="qwen")
+    parser.add_argument("--tts-backend", choices=("qwen", "rwkv", "rwkv_pure", "zipvoice"), default="qwen")
     parser.add_argument("--tts-size", choices=("0.6B", "1.7B"), default="0.6B")
-    parser.add_argument("--tts-model", help="Optional explicit Qwen3-TTS CustomVoice checkpoint dir")
+    parser.add_argument("--tts-model", help="Optional explicit TTS / Pure RWKV Talker checkpoint")
+    parser.add_argument("--vocoder-model", help="Optional explicit Pure RWKV 24kHz Vocoder checkpoint")
     parser.add_argument("--tts-max-seq-len", type=int, default=256)
     parser.add_argument("--tts-chunk-size", type=int, default=4, help="Codec frames per TTS stream chunk (4=~333ms)")
     return parser

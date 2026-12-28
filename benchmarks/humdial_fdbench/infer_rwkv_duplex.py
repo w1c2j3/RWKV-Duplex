@@ -129,6 +129,7 @@ class CausalDuplexRunner:
             tts_backend=args.tts_backend,
             tts_size=args.tts_size,
             tts_model=args.tts_model or None,
+            vocoder_model=getattr(args, "vocoder_model", "") or None,
             tts_chunk_size=args.tts_chunk_size,
             sv_left_ctx=args.sv_left_ctx,
             lookahead_lfr=args.lookahead_lfr,
@@ -169,6 +170,7 @@ class CausalDuplexRunner:
                 max_seq_len=self.cfg.tts_max_seq_len,
                 chunk_size=self.cfg.tts_chunk_size,
                 tts_model=self.cfg.tts_model,
+                vocoder_model=self.cfg.vocoder_model,
             )
 
         self.synth: AssistantSynth = self.voice_pool.submit(_load_tts).result()
@@ -851,9 +853,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ctrl-adapter", default="", help="Optional S_ctrl adapter (.pth) override")
     ap.add_argument("--content-proj", default="", help="Optional S_content projector (.pth) override")
     ap.add_argument("--voice", default="march7th")
-    ap.add_argument("--tts-backend", choices=("qwen", "rwkv", "zipvoice"), default="qwen")
+    ap.add_argument("--tts-backend", choices=("qwen", "rwkv", "rwkv_pure", "zipvoice"), default="qwen")
     ap.add_argument("--tts-size", choices=("0.6B", "1.7B"), default="0.6B")
-    ap.add_argument("--tts-model", default="", help="Optional TTS checkpoint/dir override (e.g. Talker V4 best.pt)")
+    ap.add_argument("--tts-model", default="", help="Optional TTS checkpoint/dir override (e.g. Pure Talker V5 best.pt)")
+    ap.add_argument("--vocoder-model", default="", help="Optional Pure RWKV 24kHz Vocoder checkpoint override")
     ap.add_argument("--tts-chunk-size", type=int, default=4)
     ap.add_argument("--sv-left-ctx", type=int, default=24)
     ap.add_argument("--lookahead-lfr", type=int, default=0)

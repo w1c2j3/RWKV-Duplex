@@ -912,12 +912,14 @@ class _WKV7CudaFn(Function):
     @staticmethod
     def forward(ctx, r, w, k, v, a, b, s0):
         ext = get_wkv7_cuda_ext()
+        ctx.in_dtypes = (r.dtype, w.dtype, k.dtype, v.dtype, a.dtype, b.dtype, s0.dtype)
+        dt = r.dtype
         r_c = r.contiguous()
-        w_c = w.contiguous()
-        k_c = k.contiguous()
-        v_c = v.contiguous()
-        a_c = a.contiguous()
-        b_c = b.contiguous()
+        w_c = w.to(dt).contiguous()
+        k_c = k.to(dt).contiguous()
+        v_c = v.to(dt).contiguous()
+        a_c = a.to(dt).contiguous()
+        b_c = b.to(dt).contiguous()
         s0_c = s0.contiguous().float()
         need_grad = any(ctx.needs_input_grad)
         y, sT, tape = ext.forward(r_c, w_c, k_c, v_c, a_c, b_c, s0_c, need_grad)
@@ -935,7 +937,8 @@ class _WKV7CudaFn(Function):
         else:
             dsT_c = dsT.contiguous().float()
         dr, dw, dk, dv, da, db, ds0 = ext.backward(r_c, w_c, k_c, v_c, a_c, b_c, dy_c, dsT_c, tape)
-        return dr, dw, dk, dv, da, db, ds0
+        d0, d1, d2, d3, d4, d5, d6 = ctx.in_dtypes
+        return dr.to(d0), dw.to(d1), dk.to(d2), dv.to(d3), da.to(d4), db.to(d5), ds0.to(d6)
 
 
 def wkv7_step_single(

@@ -50,11 +50,12 @@ class DuplexConfig:
 
     # TTS & Voice settings
     voice: str = "march7th"
-    tts_backend: str = "qwen"  # "qwen" | "rwkv" | "zipvoice"
+    tts_backend: str = "qwen"  # "qwen" | "rwkv" | "rwkv_pure" | "zipvoice"
     tts_size: str = "0.6B"
     tts_model: Optional[str] = None
+    vocoder_model: Optional[str] = None
     tts_max_seq_len: int = 256
-    tts_chunk_size: int = 4  # 4 codec frames (~333ms)
+    tts_chunk_size: int = 4  # 4 codec frames (~320ms @ 12.5Hz)
 
     # Server & Networking
     host: str = "127.0.0.1"
@@ -80,7 +81,10 @@ class DuplexConfig:
                 return "1.5b-w8a16"
         if not self.ssh_host:
             m_dir = Path(self.models_dir)
-            if (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq").is_file():
+            if (
+                (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq").is_file()
+                or (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq").is_file()
+            ):
                 return "1.5b-bilingual-allrwkv"
             if (m_dir / "puff_1p5b/rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq").is_file():
                 return "1.5b-w8a16"

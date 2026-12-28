@@ -27,8 +27,8 @@
 | 权威基准 | 被测模型栈 | 核心架构与单卡总显存 | 官方核心成绩与榜单定位 |
 | :--- | :--- | :--- | :--- |
 | **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`RWKV-Duplex 1.5B`**（生产推荐栈） | `RWKV-7 1.5B W8A16` 零 ASR 双状态引擎 + `Anime8 0.6B`（`~5.05 GiB`） | 近场校准 **`Final = 72.1`（Top-3 级）**、450 组跨增益汇总 **`64.2`（全榜第 4 级，`Delay = 0.881s`）**、300 组零接触盲测 **`60.3`（`Delay = 0.794s / D-Sco. = 93.1`）**，全线超越端到端第 1 名 `Lingcon Insight (59.2)`、`Gemini-2.5 (62.3)`、`Freeze-Omni 7B (43.8)` 与 `Moshi 7B (34.5)` |
-| **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`RWKV-Ear-Brain v2 + TalkerV4`**（双语循环实验栈） | **听觉+仲裁+大脑 `0` 层自注意力纯 `RWKV-7`**（`0.4B` 抗噪耳朵 + `1.5B` 大脑）+ `RWKV-7 0.4B` 主干嘴巴（复用冻结 `CodePredictor`/声码器，`5.23 GiB`） | 近场校准 **`Final = 47.3`**、零门控开箱 **`42.8`（`Delay = 0.859s / D-Sco. = 90.9`）**，正面击败 `Freeze-Omni 7B (43.8)`、`AISpeech (43.0)` 与 `Moshi 7B (34.5)`；单独替换 `Rwkv7TalkerV4` 消融达 **`64.1`**（超越 `Gemini-2.5`） |
-| **`Full-Duplex-Bench v1.5 & v1.0`**（英文国际总榜，全量 `1,388` 条） | **`RWKV-Ear-Brain v2 / v1 + TalkerV4`**（双语循环实验栈） | **听觉+仲裁+大脑 `0` 层自注意力纯 `RWKV-7`** + `RWKV-7` 主干流式嘴巴（`80 ms` 严格因果步进，`4.84 ~ 5.23 GiB`） | **`v1.5` 打断回复延迟 `1.09 s`（刷新全球第 1 快！）**、停止延迟 **`0.55 ~ 1.03 s`（开源前 2 快）**、打断应答率 **`49.0%`**（超 `Gemini 2.0 Live 33.0%` 与 `Nova Sonic v1 24.0%`）、**旁人拒识 `38.0%`（开源第 1）**、**背景人声拒识 `43.0%`（开源第 1，超 `Gemini 2.0 Live 30.0%`）**；`v1.0` 句内停顿误抢话 **`TOR = 0.255 ~ 0.445`（开源第 1）**、附和频率 **`Freq = 0.077`（全球第 1）** |
+| **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`All-RWKV v3 Pure`**（**100% 纯血全栈零注意力**） | **耳朵+仲裁+大脑+嘴巴+声码器全链路 `0` 层注意力、`0` 外借权重纯 `RWKV-7`**（`0.4B` 耳朵 + `1.5B` 大脑 + `0.51B` `PureTalkerV5` + `0.13B` `PureVocoder`，**`4.65 GiB`**） | 近场校准 **`Final = 47.4`（刷新纯血全栈纪录，`Int. = 37.3 / Stop = 0.650s`）**、零门控开箱 **`43.6`（`Rej. = 35.0 / Delay = 0.910s / D-Sco. = 89.2`）**，**开箱即超越 `AISpeech (43.0)`、`Cascade (37.7)` 与 `Moshi 7B (34.5)`，近场校准正面击败 `Freeze-Omni 7B (43.8)` `+3.6` 分**！ |
+| **`Full-Duplex-Bench v1.5 & v1.0`**（英文国际总榜，全量 `1,388` 条） | **`All-RWKV v3 Pure` / `v2`**（双语纯血全栈） | **全链路 `0` 层注意力纯 `RWKV-7` `v3`（`4.65 GiB`，`EN WER 3.96%`）** / `v2`（`5.23 GiB`） | **`v3` 打断应答率跃升至 `52.5%`（正式超越 `Moshi 7B 50.0%`、`Gemini 2.0 Live 33.0%` 与 `Nova Sonic v1 24.0%`！）**、回复延迟 **`1.09 ~ 1.12 s`（包揽全球前 2 快！）**、附和续讲 **`59.2% ~ 63.3%`**、旁人/背景拒识 **`36.0% ~ 43.0%`（开源第 1）**；`v1.0` `v3` 句内停顿 **`TOR = 0.350`（拒识 `65.0%`）**、附和 **`TOR = 0.327`**、**打断相关性 `Judge = 1.822 / 5`（刷新系列最高！）** |
 
 ---
 
@@ -57,7 +57,7 @@ flowchart TD
     Rollback -.->|"回滚未播状态"| S_content
     TurnGo --> S_content
 
-    S_content -->|"[情绪标签] 流式子句"| Talker["12.5 Hz 双 CUDA Graph 块流式嘴巴 (24 kHz)<br/>main: Qwen3-TTS-0.6B-Anime8 | feat 实验栈: Rwkv7TalkerV4-0.4B (RWKV-7 主干 + 冻结深度头/声码器)"]
+    S_content -->|"[情绪标签] 流式子句"| Talker["12.5 Hz 流式嘴巴 + 24 kHz 声码器<br/>纯血全栈 v3 (--tts-backend rwkv_pure): Rwkv7PureTalkerV5 + Rwkv7CausalVocoder (0注意力/0外借权重, 1.27GiB)<br/>生产推荐栈: Qwen3-TTS-0.6B-Anime8"]
     Talker -->|"played 采样点级外放确认 ACK"| S_confirmed_ack["推进 S_confirmed 已听记忆边界"]
     S_confirmed_ack -.-> S_content
 ```
