@@ -1,7 +1,7 @@
 """Single Source of Truth for RWKV-Duplex built-in anime voices and bilingual character personas.
 
 Shared across:
-  - `py_duplex.tts_synth` (Qwen3-TTS-12Hz-0.6B-Anime8 / ZipVoice speaker catalog)
+  - `py_duplex.tts_synth` (Qwen3-TTS-12Hz-0.6B-Anime8 / RWKV-7 12Hz Talker V4 / ZipVoice speaker catalog)
   - `py_duplex.server` (Web Console & Mobile App `/api/info`, `/api/voices`, live `set_system_prompt`)
   - `scripts/export_mobile_bundle.py` (8-voice studio anchor pack for Android/iOS offline mode)
 """

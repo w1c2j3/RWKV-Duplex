@@ -1,6 +1,8 @@
 """Unified 24 kHz streaming TTS synthesizer for RWKV-Duplex.
 
 Supports:
+  - Pure All-RWKV `RWKV-7 0.4B 12Hz Bilingual Talker V4` (`tts_backend="rwkv"`, O(1)-state WKV-7 recurrent
+    streaming + 12Hz RVQ neural acoustic codec, Mandarin + English + Code-Switching across 8 anime voices)
   - Custom multi-speaker `Qwen3-TTS-12Hz-0.6B-Anime8` (O(1) speaker switching, 4-frame CUDA-Graph streaming,
     4 ms zero-loss C0/C1 cosine boundary smoothing for click-free, phase-intact streaming)
   - `Qwen3-TTS-12Hz-{0.6B,1.7B}-Base` zero-shot ICL cloning (cached studio anchor prompt)
@@ -39,10 +41,18 @@ VIVIAN_REF = (
     "今天的天气真好，我们一起去江边走走吧，顺便拍几张照片。",
 )
 _SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-9]")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
 
 
 def _has_speakable_text(text: str) -> bool:
     return bool(text and _SPEAKABLE_RE.search(text))
+
+
+def _detect_tts_language(text: str) -> str:
+    if text and not _CJK_RE.search(text) and _LATIN_RE.search(text):
+        return "English"
+    return "Chinese"
 
 
 def tts_path(models_dir: Path, variant: str, tts_size: str = "1.7B") -> str:
@@ -80,6 +90,15 @@ class AssistantSynth:
         self._zipvoice_tts = None
         self._zipvoice_ref_samples: List[float] = []
         self._zipvoice_ref_sr: int = SR_AUDIO
+        self._rwkv_talker = None
+        self._rwkv_codec = None
+        self._rwkv_world_tok = None
+        self._rwkv_ecapa_bank: Dict[str, torch.Tensor] = {}
+
+        if tts_backend in {"rwkv", "rwkv7", "rwkv_talker"}:
+            self.tts_backend = "rwkv"
+            self._init_rwkv_talker(models_dir, device, voice, tts_model)
+            return
 
         if tts_backend == "zipvoice":
             self._init_zipvoice(models_dir, voice)
@@ -90,6 +109,183 @@ class AssistantSynth:
     def _sync_cuda(self) -> None:
         if torch.cuda.is_available() and str(self.device).startswith("cuda"):
             torch.cuda.synchronize(self.device)
+
+    def _init_rwkv_talker(
+        self,
+        models_dir: Path,
+        device: str,
+        voice: str,
+        tts_model: Optional[str],
+    ) -> None:
+        import torch.nn.functional as F
+        from qwen_tts.inference.qwen3_tts_tokenizer import Qwen3TTSTokenizer
+        from all_rwkv.talker.model_v4 import RWKV7Backbone, RWKV7TalkerV4, SPEAKER_IDS, TalkerV4Config
+        from all_rwkv.talker.tokenizer import get_world_tokenizer
+        from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
+
+        if torch.cuda.is_available() and str(device).startswith("cuda"):
+            torch.cuda.set_device(device)
+
+        ckpt_candidates = []
+        if tts_model:
+            ckpt_candidates.append(Path(tts_model))
+        ckpt_candidates.extend([
+            models_dir / "bilingual_allrwkv_1p5b/talker_v4_bilingual.pt",
+            models_dir / "talker_v4_bilingual_s2/best.pt",
+            models_dir / "runs/talker_v4_bilingual_s2/best.pt",
+        ])
+        ckpt_path = next((p for p in ckpt_candidates if p.is_file()), None)
+        if ckpt_path is None:
+            raise FileNotFoundError(
+                "RWKV Talker V4 checkpoint not found in: " + ", ".join(str(p) for p in ckpt_candidates)
+            )
+
+        print(f"[tts-rwkv] Loading Pure RWKV-7 0.4B 12Hz Bilingual Talker V4 from {ckpt_path} on {device}...", flush=True)
+        ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        raw_cfg = dict(ck.get("cfg", {}))
+        sd: Dict[str, torch.Tensor] = ck["model"]
+
+        # Reconstruct RWKV7Backbone directly from self-contained checkpoint shapes (zero external .pth needed)
+        vocab_size, n_embd = sd["backbone.emb.weight"].shape
+        n_layer = max(int(k.split(".")[2]) for k in sd if k.startswith("backbone.blocks.")) + 1
+        head_size = sd["backbone.blocks.0.att.r_k"].shape[1]
+        d_ffn = sd["backbone.blocks.0.ffn.key.weight"].shape[0]
+        d_decay = sd["backbone.blocks.0.att.w1"].shape[1]
+        d_iclr = sd["backbone.blocks.0.att.a1"].shape[1]
+        d_val = sd["backbone.blocks.1.att.v1"].shape[1] if n_layer > 1 else 32
+        d_gate = sd["backbone.blocks.0.att.g1"].shape[1]
+
+        backbone = RWKV7Backbone(
+            vocab_size=vocab_size,
+            n_layer=n_layer,
+            n_embd=n_embd,
+            head_size=head_size,
+            d_ffn=d_ffn,
+            d_decay=d_decay,
+            d_iclr=d_iclr,
+            d_val=d_val,
+            d_gate=d_gate,
+            with_lm_head=False,
+        )
+        valid_fields = set(TalkerV4Config.__dataclass_fields__.keys())
+        t_cfg = TalkerV4Config(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
+        talker = RWKV7TalkerV4(backbone, t_cfg, qwen_dir=None, load_pretrained_cp=False)
+        talker.load_state_dict(sd, strict=True)
+        talker.freeze_studio_code_predictor()
+        dt = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
+        self._rwkv_talker = talker.to(device=device, dtype=dt).eval()
+
+        # Locate 12Hz neural RVQ waveform codec (`speech_tokenizer`, zero Transformer LLM loaded!)
+        tok_candidates = []
+        if t_cfg.qwen_dir:
+            qd = Path(t_cfg.qwen_dir)
+            tok_candidates.extend([qd / "speech_tokenizer", qd])
+        tok_candidates.extend([
+            models_dir / "Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer",
+            models_dir / "duplex_opensource/Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer",
+            models_dir / "Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer",
+            ckpt_path.parent.parent.parent / "models/duplex_opensource/Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer",
+            ckpt_path.parent.parent.parent / "models/Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer",
+        ])
+        tok_dir = next((p for p in tok_candidates if p.is_dir()), None)
+        if tok_dir is None:
+            raise FileNotFoundError(
+                "12Hz speech_tokenizer codec dir not found in: " + ", ".join(str(p) for p in tok_candidates)
+            )
+        self._rwkv_codec = Qwen3TTSTokenizer.from_pretrained(str(tok_dir), device_map=str(device))
+        self._rwkv_world_tok = get_world_tokenizer()
+
+        # Load 8-character ECAPA speaker embedding bank
+        ecapa_candidates = [
+            ckpt_path.parent / "speaker_init_embeds.pt",
+            models_dir / "bilingual_allrwkv_1p5b/speaker_init_embeds.pt",
+            models_dir / "datasets/anime8_curated/speaker_init_embeds.pt",
+            models_dir / "datasets_raw/anime8_meta/speaker_init_embeds.pt",
+            ckpt_path.parent.parent.parent / "datasets_raw/anime8_meta/speaker_init_embeds.pt",
+        ]
+        ecapa_pt = next((p for p in ecapa_candidates if p.is_file()), None)
+        self._rwkv_ecapa_bank = {}
+        if ecapa_pt is not None:
+            raw_eb = torch.load(str(ecapa_pt), map_location="cpu", weights_only=False)
+            for k, v in raw_eb.items():
+                emb = v["embed"] if isinstance(v, dict) else v
+                self._rwkv_ecapa_bank[str(k).lower()] = F.normalize(emb.float(), dim=-1)
+        if not self._rwkv_ecapa_bank:
+            for spk in SPEAKER_IDS:
+                v_f = torch.zeros(n_embd, dtype=torch.float32)
+                v_f[0] = 1.0
+                self._rwkv_ecapa_bank[spk] = v_f
+
+        self._voices = []
+        for spk, _ in sorted(SPEAKER_IDS.items(), key=lambda kv: kv[1]):
+            lbl, tag = voice_display_label(spk)
+            self._voices.append({"id": spk, "name": lbl, "tag": tag})
+        low_v = (voice or "march7th").strip().lower()
+        self.active_speaker = low_v if any(v["id"] == low_v for v in self._voices) else "march7th"
+        self.is_custom_voice = True
+
+        # Warmup 6 frames through RWKV-7 Talker V4 + 12Hz RVQ codec
+        tids = self._rwkv_world_tok.encode("你好呀，Nice to meet you!")[:64]
+        pids = text_to_phoneme_ids("你好呀，Nice to meet you!")
+        ec = self._rwkv_ecapa_bank[self.active_speaker]
+        aid = SPEAKER_IDS.get(self.active_speaker, 0) + 1
+        codes = self._rwkv_talker.generate(
+            ec,
+            tids,
+            pids,
+            anime_spk_id=aid,
+            max_frames=12,
+            min_frames=6,
+            temp_g0=0.62,
+            top_k_g0=40,
+            top_p_g0=0.92,
+            temp_rest=0.45,
+            top_k_rest=25,
+            top_p_rest=0.95,
+            rep_penalty=1.03,
+            cfg_scale=1.55,
+        )
+        if codes.shape[0] > 0:
+            self._rwkv_codec.decode({"audio_codes": codes})
+        self._sync_cuda()
+        print(
+            f"[tts-rwkv] Ready Pure RWKV-7 Talker V4 ({len(self._voices)} speakers, active={self.active_speaker}, chunk_size={self.chunk_size})!",
+            flush=True,
+        )
+
+    def _decode_rwkv_codes_24k(self, codes_t: torch.Tensor) -> np.ndarray:
+        if codes_t.numel() == 0:
+            return np.zeros(0, dtype=np.float32)
+        wavs, sr = self._rwkv_codec.decode({"audio_codes": codes_t})
+        arr = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+        return resample_linear(arr, int(sr), SR_AUDIO)
+
+    def _synth_rwkv_full_24k(self, clean_txt: str) -> np.ndarray:
+        from all_rwkv.talker.model_v4 import SPEAKER_IDS
+        from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
+
+        tids = self._rwkv_world_tok.encode(clean_txt)[:160]
+        pids = text_to_phoneme_ids(clean_txt)
+        spk = self.active_speaker if self.active_speaker in self._rwkv_ecapa_bank else "march7th"
+        ec = self._rwkv_ecapa_bank[spk]
+        aid = SPEAKER_IDS.get(spk, 0) + 1
+        codes = self._rwkv_talker.generate(
+            ecapa_embed=ec,
+            text_ids=tids,
+            ph_ids=pids,
+            anime_spk_id=aid,
+            max_frames=240,
+            min_frames=6,
+            temp_g0=0.62,
+            top_k_g0=40,
+            top_p_g0=0.92,
+            temp_rest=0.45,
+            top_k_rest=25,
+            top_p_rest=0.95,
+            rep_penalty=1.03,
+            cfg_scale=1.55,
+        )
+        return self._decode_rwkv_codes_24k(codes)
 
     def _init_zipvoice(self, models_dir: Path, voice: str) -> None:
         import sherpa_onnx
@@ -294,7 +490,7 @@ class AssistantSynth:
     ) -> Dict[str, Any]:
         gen_kw: Dict[str, Any] = dict(
             text=clean_txt,
-            language="Chinese",
+            language=_detect_tts_language(clean_txt),
             max_new_tokens=220,
             temperature=0.45,
             top_k=20,
@@ -340,6 +536,103 @@ class AssistantSynth:
         if torch.cuda.is_available() and self.tts_backend != "zipvoice" and str(self.device).startswith("cuda"):
             torch.cuda.set_device(self.device)
 
+        if self.tts_backend == "rwkv":
+            from all_rwkv.talker.model_v4 import SPEAKER_IDS
+            from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
+
+            if self.chunk_size <= 0:
+                raw_24k = self._synth_rwkv_full_24k(clean_txt)
+                if len(raw_24k) > 0:
+                    yield self._postprocess(raw_24k, add_tail_pause_s=add_tail_pause_s), True, raw_24k, clean_txt
+                return
+
+            tids = self._rwkv_world_tok.encode(clean_txt)[:160]
+            pids = text_to_phoneme_ids(clean_txt)
+            spk = self.active_speaker if self.active_speaker in self._rwkv_ecapa_bank else "march7th"
+            ec = self._rwkv_ecapa_bank[spk]
+            aid = SPEAKER_IDS.get(spk, 0) + 1
+            stream_st = self._rwkv_talker.prefill_stream(
+                ecapa_embed=ec,
+                text_ids=tids,
+                ph_ids=pids,
+                anime_spk_id=aid,
+                max_frames=240,
+                min_frames=6,
+                cfg_scale=1.55,
+            )
+            first_chunk = max(3, min(4, int(self.chunk_size)))
+            steady_chunk = max(6, int(self.chunk_size))
+            ctx_overlap = 6  # 6-frame left RVQ receptive-field overlap (~500ms) for click-free 12Hz conv decoding
+            samples_per_frame = SR_AUDIO // 12  # 2000 samples @ 24kHz per 12Hz RVQ frame
+            all_frames: List[List[int]] = []
+            emitted_frames = 0
+            raw_parts: List[np.ndarray] = []
+            prev_last: Optional[float] = None
+
+            while not stream_st.finished and stream_st.step < stream_st.hard_cap:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return
+                cur_step_chunk = first_chunk if emitted_frames == 0 else steady_chunk
+                for _ in range(cur_step_chunk):
+                    fc, _, _ = self._rwkv_talker.step_one_frame(
+                        stream_st,
+                        temp_g0=0.62,
+                        top_k_g0=40,
+                        top_p_g0=0.92,
+                        temp_rest=0.45,
+                        top_k_rest=25,
+                        top_p_rest=0.95,
+                        rep_penalty=1.03,
+                    )
+                    if fc is None:
+                        break
+                    all_frames.append(fc)
+
+                new_total = len(all_frames)
+                if new_total <= emitted_frames:
+                    break
+                win_start = max(0, emitted_frames - ctx_overlap)
+                ctx_n = emitted_frames - win_start
+                win_codes = torch.tensor(all_frames[win_start:new_total], dtype=torch.long)
+                win_24k = self._decode_rwkv_codes_24k(win_codes)
+                c_24k = win_24k[ctx_n * samples_per_frame :]
+                emitted_frames = new_total
+                if len(c_24k) == 0:
+                    continue
+                raw_parts.append(c_24k)
+                out = c_24k.copy()
+                if prev_last is None:
+                    idx = np.where(np.abs(out) >= 0.004)[0]
+                    if len(idx) > 0:
+                        lo = max(0, int(idx[0]) - int(0.025 * SR_AUDIO))
+                        out = out[lo:]
+                    if len(out) == 0:
+                        continue
+                    out = np.clip(out * 0.85, -0.94, 0.94).astype(np.float32)
+                    fn = min(len(out) // 4, int(0.006 * SR_AUDIO))
+                    if fn > 4:
+                        ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
+                        out[:fn] *= ramp
+                else:
+                    out = np.clip(out * 0.85, -0.94, 0.94).astype(np.float32)
+                    out = smooth_chunk_boundary(prev_last, out, CROSSFADE_SAMPLES)
+                prev_last = float(out[-1])
+                yield out, False, None, clean_txt
+
+            if cancel_ev is not None and cancel_ev.is_set():
+                return
+            if not raw_parts or prev_last is None:
+                return
+            full_raw = np.concatenate(raw_parts).astype(np.float32)
+            fade_n = int(0.010 * SR_AUDIO)
+            tail_ramp = (
+                prev_last * 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
+            ).astype(np.float32)
+            pause_n = max(int(0.004 * SR_AUDIO), int(round(add_tail_pause_s * SR_AUDIO)))
+            tail_chunk = np.concatenate([tail_ramp, np.zeros(pause_n, dtype=np.float32)]).astype(np.float32)
+            yield tail_chunk, True, full_raw, clean_txt
+            return
+
         if self.tts_backend == "zipvoice":
             aud = self._zipvoice_tts.generate(
                 clean_txt,
@@ -359,7 +652,7 @@ class AssistantSynth:
             cv_kw: Dict[str, Any] = dict(
                 text=clean_txt,
                 speaker=self.active_speaker,
-                language="Chinese",
+                language=_detect_tts_language(clean_txt),
                 max_new_tokens=220,
                 temperature=0.55,
                 top_k=30,
@@ -450,7 +743,9 @@ class AssistantSynth:
             if not _has_speakable_text(clean_txt):
                 yield np.zeros(0, dtype=np.float32)
                 continue
-            if self.tts_backend == "zipvoice":
+            if self.tts_backend == "rwkv":
+                raw_24k = self._synth_rwkv_full_24k(clean_txt)
+            elif self.tts_backend == "zipvoice":
                 aud = self._zipvoice_tts.generate(
                     clean_txt,
                     prompt_text=self.anchor_txt,
@@ -464,7 +759,7 @@ class AssistantSynth:
                 wavs, sr = self.model.generate_custom_voice(
                     text=clean_txt,
                     speaker=self.active_speaker,
-                    language="Chinese",
+                    language=_detect_tts_language(clean_txt),
                     max_new_tokens=220,
                     temperature=0.55,
                     top_k=30,

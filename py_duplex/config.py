@@ -50,7 +50,7 @@ class DuplexConfig:
 
     # TTS & Voice settings
     voice: str = "march7th"
-    tts_backend: str = "qwen"  # "qwen" | "zipvoice"
+    tts_backend: str = "qwen"  # "qwen" | "rwkv" | "zipvoice"
     tts_size: str = "0.6B"
     tts_model: Optional[str] = None
     tts_max_seq_len: int = 256

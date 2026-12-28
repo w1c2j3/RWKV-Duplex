@@ -170,7 +170,7 @@ class Runtime:
             self.cfg.models_dir,
             device,
             self.cfg.voice,
-            tts_backend="qwen",
+            tts_backend=self.cfg.tts_backend,
             tts_size=self.cfg.tts_size,
             max_seq_len=self.cfg.tts_max_seq_len,
             chunk_size=self.cfg.tts_chunk_size,
@@ -1159,7 +1159,7 @@ def build_arg_parser(prog: str | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--no-sv-tp", action="store_true", help="Skip SenseVoice 20-layer tp_encoders")
     parser.add_argument("--sys-prompt-file", help="Custom compact system prompt file")
     parser.add_argument("--voice", default="march7th", help="Initial built-in speaker id")
-    parser.add_argument("--tts-backend", choices=("qwen", "zipvoice"), default="qwen")
+    parser.add_argument("--tts-backend", choices=("qwen", "rwkv", "zipvoice"), default="qwen")
     parser.add_argument("--tts-size", choices=("0.6B", "1.7B"), default="0.6B")
     parser.add_argument("--tts-model", help="Optional explicit Qwen3-TTS CustomVoice checkpoint dir")
     parser.add_argument("--tts-max-seq-len", type=int, default=256)

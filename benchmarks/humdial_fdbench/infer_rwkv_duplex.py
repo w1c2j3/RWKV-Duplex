@@ -851,7 +851,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ctrl-adapter", default="", help="Optional S_ctrl adapter (.pth) override")
     ap.add_argument("--content-proj", default="", help="Optional S_content projector (.pth) override")
     ap.add_argument("--voice", default="march7th")
-    ap.add_argument("--tts-backend", choices=("qwen", "zipvoice"), default="qwen")
+    ap.add_argument("--tts-backend", choices=("qwen", "rwkv", "zipvoice"), default="qwen")
     ap.add_argument("--tts-size", choices=("0.6B", "1.7B"), default="0.6B")
     ap.add_argument("--tts-model", default="", help="Optional TTS checkpoint/dir override (e.g. Talker V4 best.pt)")
     ap.add_argument("--tts-chunk-size", type=int, default=4)

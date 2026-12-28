@@ -325,7 +325,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--gpu-embedding", action="store_true", help="Keep emb+ln0 on GPU VRAM (default off)")
     ap.add_argument("--no-sv-tp", action="store_true", help="Skip SenseVoice 20-layer tp_encoders (-121 MiB)")
     ap.add_argument("--sys-prompt-file", help="Optional custom compact system prompt file")
-    ap.add_argument("--tts-backend", choices=("qwen", "zipvoice"), default="qwen")
+    ap.add_argument("--tts-backend", choices=("qwen", "rwkv", "zipvoice"), default="qwen")
     ap.add_argument("--tts-size", choices=("0.6B", "1.7B"), default="0.6B")
     ap.add_argument("--tts-model", help="Optional explicit Qwen3-TTS checkpoint dir (e.g. Qwen3-TTS-12Hz-0.6B-Anime8/best)")
     ap.add_argument("--tts-max-seq-len", type=int, default=256)
