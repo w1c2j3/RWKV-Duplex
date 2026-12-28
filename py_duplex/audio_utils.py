@@ -27,6 +27,18 @@ def resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     n_dst = max(1, int(round(len(arr) * dst_sr / src_sr)))
     if len(arr) == 1:
         return np.full(n_dst, float(arr[0]), dtype=np.float32)
+    if dst_sr < src_sr and len(arr) >= 64 and n_dst >= 16:
+        # Bandlimited anti-aliased FFT downsampling to prevent Nyquist folding (e.g. 24 kHz -> 16 kHz)
+        mean_dc = float(np.mean(arr))
+        spec = np.fft.rfft(arr - mean_dc)
+        n_freq_dst = n_dst // 2 + 1
+        spec_dst = spec[:n_freq_dst].copy()
+        roll = max(4, int(0.08 * n_freq_dst))
+        if roll < len(spec_dst):
+            t = np.linspace(0.0, np.pi, roll, dtype=np.float32)
+            spec_dst[-roll:] *= 0.5 * (1.0 + np.cos(t))
+        out = np.fft.irfft(spec_dst, n=n_dst) * (float(n_dst) / float(len(arr))) + mean_dc
+        return out.astype(np.float32)
     x_old = np.arange(len(arr), dtype=np.float64)
     x_new = np.arange(n_dst, dtype=np.float64) * (float(src_sr) / float(dst_sr))
     return np.interp(x_new, x_old, arr).astype(np.float32)

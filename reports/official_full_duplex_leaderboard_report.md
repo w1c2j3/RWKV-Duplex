@@ -31,7 +31,7 @@ $$\text{Final Score} = \operatorname{round}\!\left(0.4 \times S_{\text{Int}} + 0
 
 ## 3. ICASSP 2026 `HumDial-FDBench` 官方公开总榜正面对决
 
-被测系统涵盖生产推荐栈 **`RWKV-Duplex v4.2`（`RWKV-7 1.5B Puff v2 W8A16` 纯零 ASR 双状态听觉/仲裁引擎 + `Qwen3-TTS-12Hz-0.6B-Anime8`，总显存仅 `~5.05 GiB`）** 以及双语循环升级栈 **`All-RWKV v1 / v2`（听觉编码 `RwkvCausalEar` + 话轮仲裁 `S_ctrl` + 口语大脑 `S_content` 100% 纯 `RWKV-7`、`0` 层自注意力；配套实验分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex) 上的 `Rwkv7TalkerV4` 采用 `RWKV-7 0.4B` 时间轴主干 + 冻结 `CodePredictor` 细码本深度头与 `12Hz` 声码器，总显存 `4.84 ~ 5.23 GiB`）**。为彻底杜绝测试集过拟合，我们同时公布以下多组严格对照：
+被测系统涵盖生产推荐栈 **`RWKV-Duplex v4.2`（`RWKV-7 1.5B Puff v2 W8A16` 纯零 ASR 双状态听觉/仲裁引擎 + `Qwen3-TTS-12Hz-0.6B-Anime8`，总显存仅 `~5.05 GiB`）** 以及 **100% 纯血零注意力双语全栈 `All-RWKV v3 Pure`（听觉编码 `RwkvCausalEar-0.4B` + 话轮仲裁 `S_ctrl` + 口语大脑 `S_content 1.5B` + 纯 `RWKV-7` 流式嘴巴 `Rwkv7PureTalkerV5` + 纯因果 `RWKV-7 + SnakeBeta` `24 kHz` 声码器 `Rwkv7CausalVocoder`，全链路 `0` 层注意力、`0` 外借权重、`0` 外部 TTS 库依赖，总显存仅 `4.51 ~ 4.65 GiB`，现已完整合入 `main` 分支 [`all_rwkv/`](../all_rwkv/)）**。为彻底杜绝测试集过拟合，我们同时公布以下多组严格对照：
 1. **近场增益校准配置（`tuned_v2_dev15`，150 组对话 / 270 条音频）**：对应实际端侧/耳机固定麦克风增益校准场景（[humdial_tuned_v2_dev15.json](benchmarks/humdial_tuned_v2_dev15.json)）；
 2. **全量无重叠 450 组汇总（`[0:15] + [30:60]`，450 组对话 / 810 条音频）**：横跨多批次未知麦克风增益（`-20 dBFS` 至 `-38 dBFS`）的大规模综合官方得分；
 3. **开箱零调参基线（`baseline_dev15`，`main` 原生默认参数）**：未做任何提示词或阈值修改的原生跑分（[humdial_baseline_dev15.json](benchmarks/humdial_baseline_dev15.json)）；
@@ -66,9 +66,9 @@ $$\text{Final Score} = \operatorname{round}\!\left(0.4 \times S_{\text{Int}} + 0
 ```mermaid
 xychart-beta
     title "ICASSP 2026 HumDial-FDBench Official Final Score Comparison"
-    x-axis ["Moshi 7B", "Freeze-Omni 7B", "All-RWKV v2", "Baseline 7B", "Lingcon E2E", "RWKV Blind300", "Gemini-2.5", "RWKV Pooled450", "SenseDialog", "RWKV Calib150", "Badcat", "Cookie asr"]
+    x-axis ["Moshi 7B", "Freeze-Omni 7B", "All-RWKV v3 Pure", "Baseline 7B", "Lingcon E2E", "RWKV Blind300", "Gemini-2.5", "RWKV Pooled450", "SenseDialog", "RWKV Calib150", "Badcat", "Cookie asr"]
     y-axis "Official Final Score" 30 --> 80
-    bar [34.5, 43.8, 47.3, 56.4, 59.2, 60.3, 62.3, 64.2, 71.0, 72.1, 73.5, 76.6]
+    bar [34.5, 43.8, 47.4, 56.4, 59.2, 60.3, 62.3, 64.2, 71.0, 72.1, 73.5, 76.6]
 ```
 
 > [!TIP]

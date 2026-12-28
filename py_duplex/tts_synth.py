@@ -1,8 +1,9 @@
 """Unified 24 kHz streaming TTS synthesizer for RWKV-Duplex.
 
 Supports:
-  - Pure All-RWKV `RWKV-7 0.4B 12Hz Bilingual Talker V4` (`tts_backend="rwkv"`, O(1)-state WKV-7 recurrent
-    streaming + 12Hz RVQ neural acoustic codec, Mandarin + English + Code-Switching across 8 anime voices)
+  - 100% Pure All-RWKV `Rwkv7PureTalkerV5 + Rwkv7CausalVocoder` (`tts_backend="rwkv"` / `"rwkv_pure"`,
+    `0` Attention layers, `0` borrowed weights, `0` `qwen_tts`/`transformers` imports, O(1)-state WKV-7
+    recurrent streaming across Mandarin + English + Code-Switching and 8 built-in anime voices)
   - Custom multi-speaker `Qwen3-TTS-12Hz-0.6B-Anime8` (O(1) speaker switching, 4-frame CUDA-Graph streaming,
     4 ms zero-loss C0/C1 cosine boundary smoothing for click-free, phase-intact streaming)
   - `Qwen3-TTS-12Hz-{0.6B,1.7B}-Base` zero-shot ICL cloning (cached studio anchor prompt)
@@ -122,11 +123,13 @@ class AssistantSynth:
         voice: str,
         tts_model: Optional[str],
         vocoder_model: Optional[str] = None,
-        force_pure: bool = False,
+        force_pure: bool = True,
     ) -> None:
         import torch.nn.functional as F
-        from all_rwkv.talker.tokenizer import get_world_tokenizer
         from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
+        from all_rwkv.talker.pure_rwkv_talker import Rwkv7PureTalkerV5, SPEAKER_IDS
+        from all_rwkv.talker.pure_rwkv_vocoder import Rwkv7CausalVocoder
+        from all_rwkv.talker.tokenizer import get_world_tokenizer
 
         if torch.cuda.is_available() and str(device).startswith("cuda"):
             torch.cuda.set_device(device)
@@ -135,122 +138,55 @@ class AssistantSynth:
         if tts_model:
             ckpt_candidates.append(Path(tts_model))
         ckpt_candidates.extend([
+            models_dir / "pure_talker_v5_bilingual.pt",
             models_dir / "bilingual_allrwkv_1p5b/pure_talker_v5_bilingual.pt",
             models_dir / "pure_talker_v5_s2/best.pt",
             models_dir / "runs/pure_talker_v5_s2/best.pt",
         ])
-        if not force_pure:
-            ckpt_candidates.extend([
-                models_dir / "bilingual_allrwkv_1p5b/talker_v4_bilingual.pt",
-                models_dir / "talker_v4_bilingual_s2/best.pt",
-                models_dir / "runs/talker_v4_bilingual_s2/best.pt",
-            ])
         ckpt_path = next((p for p in ckpt_candidates if p.is_file()), None)
         if ckpt_path is None:
             raise FileNotFoundError(
-                "RWKV Talker checkpoint not found in: " + ", ".join(str(p) for p in ckpt_candidates)
+                "Pure RWKV-7 Talker V5 checkpoint not found in: " + ", ".join(str(p) for p in ckpt_candidates)
             )
 
-        ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-        arch = str(ck.get("arch", ""))
         dt = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
+        self._is_pure_rwkv_v5 = True
+        self._rwkv_speaker_ids = dict(SPEAKER_IDS)
+        print(
+            f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Talker V5 (`0` Attention) from {ckpt_path} on {device}...",
+            flush=True,
+        )
+        self._rwkv_talker = Rwkv7PureTalkerV5.from_checkpoint(ckpt_path, device=device, dtype=dt)
+        n_embd = self._rwkv_talker.backbone.n_embd
 
-        if force_pure or arch == "rwkv7_pure_talker_v5" or "depth_predictor.proj_h.weight" in ck.get("model", {}):
-            # 100% Pure RWKV-7 Talker V5 + Pure RWKV-7 Causal SnakeBeta Vocoder (`0` qwen_tts / transformers imports!)
-            from all_rwkv.talker.pure_rwkv_talker import Rwkv7PureTalkerV5, SPEAKER_IDS
-            from all_rwkv.talker.pure_rwkv_vocoder import Rwkv7CausalVocoder
-
-            self._is_pure_rwkv_v5 = True
-            self._rwkv_speaker_ids = dict(SPEAKER_IDS)
-            print(
-                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Talker V5 (`0` Attention) from {ckpt_path} on {device}...",
-                flush=True,
+        voc_candidates = []
+        if vocoder_model:
+            voc_candidates.append(Path(vocoder_model))
+        voc_candidates.extend([
+            ckpt_path.parent / "pure_vocoder_24k.pt",
+            ckpt_path.parent / "pure_vocoder.pt",
+            models_dir / "pure_vocoder_24k.pt",
+            models_dir / "bilingual_allrwkv_1p5b/pure_vocoder_24k.pt",
+            ckpt_path.parent.parent / "pure_vocoder_v1/best.pt",
+            models_dir / "pure_vocoder_v1/best.pt",
+            models_dir / "runs/pure_vocoder_v1/best.pt",
+        ])
+        voc_path = next((p for p in voc_candidates if p.is_file()), None)
+        if voc_path is None:
+            raise FileNotFoundError(
+                "Pure RWKV-7 Vocoder checkpoint not found in: " + ", ".join(str(p) for p in voc_candidates)
             )
-            self._rwkv_talker = Rwkv7PureTalkerV5.from_checkpoint(ckpt_path, device=device, dtype=dt)
-            n_embd = self._rwkv_talker.backbone.n_embd
-
-            voc_candidates = []
-            if vocoder_model:
-                voc_candidates.append(Path(vocoder_model))
-            voc_candidates.extend([
-                ckpt_path.parent / "pure_vocoder_24k.pt",
-                ckpt_path.parent / "pure_vocoder.pt",
-                ckpt_path.parent.parent / "pure_vocoder_v1/best.pt",
-                models_dir / "bilingual_allrwkv_1p5b/pure_vocoder_24k.pt",
-                models_dir / "pure_vocoder_v1/best.pt",
-                models_dir / "runs/pure_vocoder_v1/best.pt",
-            ])
-            voc_path = next((p for p in voc_candidates if p.is_file()), None)
-            if voc_path is None:
-                raise FileNotFoundError(
-                    "Pure RWKV-7 Vocoder checkpoint not found in: " + ", ".join(str(p) for p in voc_candidates)
-                )
-            print(
-                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Causal 24kHz Vocoder (`0` Attention) from {voc_path}...",
-                flush=True,
-            )
-            self._pure_vocoder = Rwkv7CausalVocoder.from_checkpoint(voc_path, device=device, dtype=dt)
-        else:
-            from qwen_tts.inference.qwen3_tts_tokenizer import Qwen3TTSTokenizer
-            from all_rwkv.talker.model_v4 import RWKV7Backbone, RWKV7TalkerV4, SPEAKER_IDS, TalkerV4Config
-
-            self._is_pure_rwkv_v5 = False
-            self._rwkv_speaker_ids = dict(SPEAKER_IDS)
-            print(f"[tts-rwkv] Loading Hybrid RWKV-7 Talker V4 from {ckpt_path} on {device}...", flush=True)
-            raw_cfg = dict(ck.get("cfg", {}))
-            sd: Dict[str, torch.Tensor] = ck["model"]
-
-            vocab_size, n_embd = sd["backbone.emb.weight"].shape
-            n_layer = max(int(k.split(".")[2]) for k in sd if k.startswith("backbone.blocks.")) + 1
-            head_size = sd["backbone.blocks.0.att.r_k"].shape[1]
-            d_ffn = sd["backbone.blocks.0.ffn.key.weight"].shape[0]
-            d_decay = sd["backbone.blocks.0.att.w1"].shape[1]
-            d_iclr = sd["backbone.blocks.0.att.a1"].shape[1]
-            d_val = sd["backbone.blocks.1.att.v1"].shape[1] if n_layer > 1 else 32
-            d_gate = sd["backbone.blocks.0.att.g1"].shape[1]
-
-            backbone = RWKV7Backbone(
-                vocab_size=vocab_size,
-                n_layer=n_layer,
-                n_embd=n_embd,
-                head_size=head_size,
-                d_ffn=d_ffn,
-                d_decay=d_decay,
-                d_iclr=d_iclr,
-                d_val=d_val,
-                d_gate=d_gate,
-                with_lm_head=False,
-            )
-            valid_fields = set(TalkerV4Config.__dataclass_fields__.keys())
-            t_cfg = TalkerV4Config(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
-            talker = RWKV7TalkerV4(backbone, t_cfg, qwen_dir=None, load_pretrained_cp=False)
-            talker.load_state_dict(sd, strict=True)
-            talker.freeze_studio_code_predictor()
-            self._rwkv_talker = talker.to(device=device, dtype=dt).eval()
-
-            tok_candidates = []
-            if t_cfg.qwen_dir:
-                qd = Path(t_cfg.qwen_dir)
-                tok_candidates.extend([qd / "speech_tokenizer", qd])
-            tok_candidates.extend([
-                models_dir / "Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer",
-                models_dir / "duplex_opensource/Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer",
-                models_dir / "Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer",
-                ckpt_path.parent.parent.parent / "models/duplex_opensource/Qwen3-TTS-12Hz-0.6B-Anime8/best/speech_tokenizer",
-                ckpt_path.parent.parent.parent / "models/Qwen3-TTS-12Hz-0.6B-Base/speech_tokenizer",
-            ])
-            tok_dir = next((p for p in tok_candidates if p.is_dir()), None)
-            if tok_dir is None:
-                raise FileNotFoundError(
-                    "12Hz speech_tokenizer codec dir not found in: " + ", ".join(str(p) for p in tok_candidates)
-                )
-            self._rwkv_codec = Qwen3TTSTokenizer.from_pretrained(str(tok_dir), device_map=str(device))
-
+        print(
+            f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Causal 24kHz Vocoder (`0` Attention) from {voc_path}...",
+            flush=True,
+        )
+        self._pure_vocoder = Rwkv7CausalVocoder.from_checkpoint(voc_path, device=device, dtype=dt)
         self._rwkv_world_tok = get_world_tokenizer()
 
         # Load 8-character ECAPA speaker embedding bank
         ecapa_candidates = [
             ckpt_path.parent / "speaker_init_embeds.pt",
+            models_dir / "speaker_init_embeds.pt",
             models_dir / "bilingual_allrwkv_1p5b/speaker_init_embeds.pt",
             models_dir / "datasets/anime8_curated/speaker_init_embeds.pt",
             models_dir / "datasets_raw/anime8_meta/speaker_init_embeds.pt",
@@ -277,7 +213,7 @@ class AssistantSynth:
         self.active_speaker = low_v if any(v["id"] == low_v for v in self._voices) else "march7th"
         self.is_custom_voice = True
 
-        # Warmup 6 frames through RWKV-7 Talker + Vocoder/Codec
+        # Warmup 6 frames through Pure RWKV-7 Talker V5 + Pure Causal Vocoder
         tids = self._rwkv_world_tok.encode("你好呀，Nice to meet you!")[:64]
         pids = text_to_phoneme_ids("你好呀，Nice to meet you!")
         ec = self._rwkv_ecapa_bank[self.active_speaker]
@@ -301,21 +237,16 @@ class AssistantSynth:
         if codes.shape[0] > 0:
             _ = self._decode_rwkv_codes_24k(codes)
         self._sync_cuda()
-        tag_ver = "100% Pure RWKV-7 Talker V5 + Pure Vocoder" if self._is_pure_rwkv_v5 else "RWKV-7 Talker V4"
         print(
-            f"[tts-rwkv] Ready {tag_ver} ({len(self._voices)} speakers, active={self.active_speaker}, chunk_size={self.chunk_size})!",
+            f"[tts-rwkv-pure] Ready 100% Pure RWKV-7 Talker V5 + Pure Vocoder ({len(self._voices)} speakers, active={self.active_speaker}, chunk_size={self.chunk_size})!",
             flush=True,
         )
 
     def _decode_rwkv_codes_24k(self, codes_t: torch.Tensor) -> np.ndarray:
         if codes_t.numel() == 0:
             return np.zeros(0, dtype=np.float32)
-        if self._is_pure_rwkv_v5:
-            wav_t = self._pure_vocoder.decode_codes(codes_t.to(device=self.device, dtype=torch.long))
-            return wav_t.detach().cpu().numpy().astype(np.float32, copy=False)
-        wavs, sr = self._rwkv_codec.decode({"audio_codes": codes_t})
-        arr = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
-        return resample_linear(arr, int(sr), SR_AUDIO)
+        wav_t = self._pure_vocoder.decode_codes(codes_t.to(device=self.device, dtype=torch.long))
+        return wav_t.detach().cpu().numpy().astype(np.float32, copy=False)
 
     def _synth_rwkv_full_24k(self, clean_txt: str) -> np.ndarray:
         from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids

@@ -81,9 +81,14 @@ class DuplexConfig:
                 return "1.5b-w8a16"
         if not self.ssh_host:
             m_dir = Path(self.models_dir)
-            if (
-                (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq").is_file()
-                or (m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq").is_file()
+            if any(
+                p.is_file()
+                for p in (
+                    m_dir / "rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq",
+                    m_dir / "rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq",
+                    m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq",
+                    m_dir / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq",
+                )
             ):
                 return "1.5b-bilingual-allrwkv"
             if (m_dir / "puff_1p5b/rwkv7-g1n-1.5b-puff-v2-audio-w8a16.rwkvq").is_file():
@@ -121,14 +126,25 @@ def _profile_defaults(cfg: DuplexConfig) -> Dict[str, str]:
 
     m = Path(cfg.models_dir)
     if prof == "1.5b-bilingual-allrwkv":
+        sub = m if (m / "ctrl_adapter_best.pth").is_file() else (m / "bilingual_allrwkv_1p5b")
+        mod_p = (
+            sub / "rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq"
+            if (sub / "rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq").is_file()
+            else sub / "rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq"
+        )
+        ear_p = (
+            sub / "rwkv7_ear_0p4b_bilingual.safetensors"
+            if (sub / "rwkv7_ear_0p4b_bilingual.safetensors").is_file()
+            else sub / "rwkv7_ear_bilingual.safetensors"
+        )
         return {
             "cli_bin": str(ROOT / "build/duplex_v4_cli"),
-            "model": str(m / "bilingual_allrwkv_1p5b/rwkv7-g1n-1.5b-bilingual-allrwkv-w8a16.rwkvq"),
+            "model": str(mod_p),
             "vocab": str(ROOT / "src/rwkv/rwkv_vocab_v20230424.txt"),
-            "sensevoice": str(m / "bilingual_allrwkv_1p5b/rwkv7_ear_bilingual.safetensors"),
-            "ctrl_adapter": str(m / "bilingual_allrwkv_1p5b/ctrl_adapter_best.pth"),
+            "sensevoice": str(ear_p),
+            "ctrl_adapter": str(sub / "ctrl_adapter_best.pth"),
             "ctrl_miss": "",
-            "content_proj": str(m / "bilingual_allrwkv_1p5b/content_proj_best.pth"),
+            "content_proj": str(sub / "content_proj_best.pth"),
         }
     if prof == "1.5b-w8a16":
         return {
@@ -181,11 +197,17 @@ def resolve_engine_command(cfg: DuplexConfig) -> List[str]:
             cmd.extend(["--" + k.replace("_", "-"), resolved[k]])
 
     prof = cfg.resolved_profile()
+    is_allrwkv = prof == "1.5b-bilingual-allrwkv"
     is_1p5b = prof in {"1.5b-w8a16", "1.5b-bilingual-allrwkv"}
-    tc_fast = "0.48" if is_1p5b else "0.54"
-    tc_confirm = "0.26" if is_1p5b else "0.42"
-    min_tc_sil = "0.20" if is_1p5b else "0.24"
-    max_pause = "1.25" if is_1p5b else "2.0"
+    if is_allrwkv:
+        tc_fast, tc_confirm, min_tc_sil, max_pause = "0.52", "0.34", "0.28", "1.75"
+        bc_s1, bc_s2, bc_s3 = "4.3", "3.4", "1.9"
+    elif is_1p5b:
+        tc_fast, tc_confirm, min_tc_sil, max_pause = "0.48", "0.26", "0.20", "1.25"
+        bc_s1, bc_s2, bc_s3 = "3.5", "2.5", "1.0"
+    else:
+        tc_fast, tc_confirm, min_tc_sil, max_pause = "0.54", "0.42", "0.24", "2.0"
+        bc_s1, bc_s2, bc_s3 = "3.5", "2.5", "1.0"
 
     cmd.extend([
         "--arbiter-v2",
@@ -197,10 +219,12 @@ def resolve_engine_command(cfg: DuplexConfig) -> List[str]:
         "--tc-confirm", tc_confirm,
         "--min-tc-sil", min_tc_sil,
         "--max-pause-timeout", max_pause,
-        "--bc-s1", "3.5",
-        "--bc-s2", "2.5",
-        "--bc-s3", "1.0",
+        "--bc-s1", bc_s1,
+        "--bc-s2", bc_s2,
+        "--bc-s3", bc_s3,
     ])
+    if is_allrwkv:
+        cmd.extend(["--barge-thresh", "0.58"])
     if cfg.wkv16:
         cmd.append("--wkv16")
     if cfg.gpu_embedding:

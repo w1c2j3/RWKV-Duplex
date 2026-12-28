@@ -2,7 +2,7 @@
 
 本目录实现了从 **`16 kHz` 麦克风波形输入** 到 **`24 kHz` 扬声器波形输出** 全链路 **`0` 层自注意力、`0` 层交叉注意力、`0` 外部拆借权重、推理期 `0` `qwen_tts` / `transformers` 导入** 的 **100% 纯血 `RWKV-7` 双语全双工语音对话系统（`All-RWKV v3 Pure`，整机单卡总显存仅 `4.65 GiB`）**：
 
-- **纯 `RWKV-7` 听觉与全双工大脑侧（已合入 `main`）**：
+- **纯 `RWKV-7` 听觉与全双工大脑侧**：
   - `all_rwkv/ear/` + [../cpp_v4/audio/rwkv_ear_ops.hip](../cpp_v4/audio/rwkv_ear_ops.hip)：24 层 `0.4B`（及 12 层 `0.1B`）纯因果抗噪 `RWKV-7` 听觉编码器 `RwkvCausalEar`（`0` 层自注意力、`0` 外部拆借层、`0% CTC` 文字解码）；
   - `all_rwkv/duplex/` + `all_rwkv/scripts/`：双语 + 双人重叠打断全双工大脑（`S_content`）与双声道立体声 5 态仲裁器（`S_ctrl`）训练流水线。
 - **100% 纯 `RWKV-7` 双语流式嘴巴与纯因果 `24 kHz` 声码器（`all_rwkv/talker/`，`All-RWKV v3 Pure`）**：

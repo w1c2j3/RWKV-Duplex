@@ -2,7 +2,7 @@
 
 端到端实时全双工中文语音对话系统（支持 **AMD ROCm/HIP**、**NVIDIA CUDA** 与 **Android / iOS 双模移动端**）：
 - **核心引擎（`cpp_v4/`）**：纯 C++/HIP/CUDA、**0% CTC ASR**、单权重五状态循环架构（`S_ctrl` / `S_sys` / `S_confirmed` / `S_pre_turn` / `S_content`），支持句级流式解码、即时打断精确回滚（`parity = 0.000000`）与运行时热切换角色人设（`set_system_prompt`）。
-- **统一运行栈（`py_duplex/`）**：统一配置 Profile（`1.5b-w8a16` / `2.9b-fp16`）、单一事实来源的内置 8 角色动漫画风声线与人设、4 帧 `333 ms` CUDA Graph 块流式 TTS（含 4 ms 余弦无爆音边界平滑）、Web 控制台与移动端 REST/WebSocket 服务。
+- **统一运行栈（`py_duplex/` + `all_rwkv/`）**：统一配置 Profile（`1.5b-bilingual-allrwkv` **100% 纯血全栈零注意力** / `1.5b-w8a16` / `2.9b-fp16`）、单一事实来源的内置 8 角色中英双语声线与人设、4 帧块流式 `24 kHz` TTS（支持 **`--tts-backend rwkv_pure` 纯 `RWKV-7` 嘴巴与因果声码器，`0` 注意力、`0` 外借权重**）、Web 控制台与移动端 REST/WebSocket 服务。
 - **全端体验（`web/` + `mobile_app/`）**：Web 实时声场控制台 + Flutter 双模 App（云端/局域网硬件 AEC + 手机本地 `rwkv_mobile_flutter` 离线推理，已验证一加 15 / SM8850 `arm64-v8a` APK）。
 
 ---
@@ -22,7 +22,7 @@
 
 ## 国际权威全双工双榜官方实测（100% 零修改协议）
 
-完整测试方法、分场景拆解、消融实验与原始计分审计文件详见 **[reports/official_full_duplex_leaderboard_report.md](reports/official_full_duplex_leaderboard_report.md)**（纯 `RWKV-7` 因果听觉前端与双榜评测套件已合入 `main`；实验性 `RWKV-7` 时间轴主干 TTS 见独立分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex)）：
+完整测试方法、分场景拆解、消融实验与原始计分审计文件详见 **[reports/official_full_duplex_leaderboard_report.md](reports/official_full_duplex_leaderboard_report.md)**（从因果听觉耳朵、五状态大脑到纯 `RWKV-7` 流式嘴巴与 `24 kHz` 因果声码器的 **100% 纯血零注意力全栈代码及双榜评测套件**均已合入 `main`）：
 
 | 权威基准 | 被测模型栈 | 核心架构与单卡总显存 | 官方核心成绩与榜单定位 |
 | :--- | :--- | :--- | :--- |
@@ -74,7 +74,7 @@ flowchart TD
 
 ### 2. 常见疑问澄清：为什么 `all_rwkv/ear/` 训练代码里有 `CTCLoss`，推理却是 `0% CTC ASR`？
 
-如果在 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex/all_rwkv) 分支查看纯 `RWKV-7` 因果耳朵（`RwkvCausalEar`）的 Stage-0 训练脚本，会看到一项辅助 `CTCLoss`——**请勿将其误认为 ASR 识别级联**：
+如果在 [`all_rwkv/ear/`](all_rwkv/ear/) 目录查看纯 `RWKV-7` 因果耳朵（`RwkvCausalEar`）的 Stage-0 训练脚本，会看到一项辅助 `CTCLoss`——**请勿将其误认为 ASR 识别级联**：
 - **训练期（干净老师 / 双人重叠带噪学生解耦蒸馏）**：我们将**干净无噪语音**喂给双向注意力老师编码器，同时将**混入 `2.5~18 dB` 第二说话人重叠干扰与房间混响的带噪语音**喂给单向因果 `RWKV-7` 耳朵学生。主损失是直接拟合老师的 **`512` 维连续声学隐状态（`loss_ac`）与 `1024` 维情绪/事件前缀向量（`loss_pref`）**；附加的 `CTCLoss` **仅作为训练期的“防时间漂移音素锚点正则项”**，强迫单向 RNN 在无未来帧前瞻（`lookahead = 0`）和强人声重叠下把每一帧连续特征精确钉在当前 `120 ms` 时刻上，防止隐状态向后拖影发糊。
 - **导出与全链路推理期（`100%` 剥离 CTC 头，零文字瓶颈）**：导出权重（`export_ear_safetensors.py`）时 **`ctc_head` 被直接丢弃，不写入 `.safetensors`**；C++ 原生耳朵算子与 Stage 2/3 训练、线上推理引擎中**没有任何 CTC 词表、无文字解码、无 Beam Search**，耳朵输出的连续隐向量全程点对点直通 `RWKV-7 1.5B` 大脑与仲裁器。
 
@@ -91,20 +91,21 @@ RWKV-SpeechChat/
 │   ├── common/                      #   分片协议 + 8 维因果声学韵律/F0 提取
 │   ├── thinker/                     #   DualStateDuplexEngine + duplex_v4_cli（流式/热切人设）
 │   └── train/                       #   S_ctrl / S_content 原生提取器与训练器
-├── all_rwkv/                        # 100% 纯 RWKV-7 因果听觉编码蒸馏与双语全双工数据管线（实验性 Talker 见 feat 分支）
+├── all_rwkv/                        # 100% 纯 RWKV-7 端到端全双工栈（0 层注意力 / 0 外借权重）
 │   ├── ear/                         #   RwkvCausalEar (0.1B/0.4B) 干净教师/带噪重叠学生解耦蒸馏与 safetensors 导出
 │   ├── duplex/                      #   中英双语 + Code-Switching 全双工大脑与双声道立体声控制语料构建
+│   ├── talker/                      #   Rwkv7PureTalkerV5 (34L 纯 RWKV-7) + Rwkv7CausalVocoder (12L RWKV-7 + 因果 SnakeBeta 24kHz)
 │   └── scripts/                     #   多卡特征提取、带噪双轮打断微调与 W8A16 合模量化流水线
 ├── benchmarks/                      # 两大国际全双工权威榜单 100% 官方零修改因果流式评测套件
 │   ├── humdial_fdbench/             #   中文 ICASSP 2026 HumDial-FDBench 官方评测驱动
 │   └── full_duplex_bench_en/        #   英文 Full-Duplex-Bench (v1.0 & v1.5) 全量 1,388 条官方评测驱动
 ├── py_duplex/                       # 统一 Python 核心运行时包（唯一入口：python -m py_duplex）
 │   ├── __main__.py                  #   统一 CLI：serve / voices / export-mobile
-│   ├── config.py                    #   DuplexConfig + Profile 解析（auto / 1.5b-w8a16 / 2.9b-fp16）
+│   ├── config.py                    #   DuplexConfig + Profile 解析（auto / 1.5b-bilingual-allrwkv / 1.5b-w8a16 / 2.9b-fp16）
 │   ├── voices.py                    #   8 角色内置声线与人设 Prompt 单一事实来源
 │   ├── audio_utils.py               #   16 kHz / 24 kHz DSP 与 4 ms 余弦块边界平滑
 │   ├── engine_client.py             #   duplex_v4_cli 持久化 JSON-stdio 流式客户端
-│   ├── tts_synth.py                 #   统一流式 TTS（Qwen3-TTS Anime8 / Base / ZipVoice INT8）
+│   ├── tts_synth.py                 #   统一流式 TTS（纯血 RWKV-7 PureTalkerV5+PureVocoder / Qwen3-TTS Anime8 / ZipVoice INT8）
 │   ├── server.py                    #   全双工 WebSocket + /api/info + /api/voices + /mobile-bundle/
 │   ├── dsh_live_tools.py            #   联网天气/搜索工具执行器
 │   └── tts_expressive.py            #   情绪标签解析与 PlaybackFIFO
@@ -112,6 +113,7 @@ RWKV-SpeechChat/
 ├── mobile_app/                      # Flutter 双模 App（Android Kotlin / iOS Swift 硬件 AEC + rwkv_mobile_flutter）
 ├── scripts/                         # 辅助工具与离线脚本（训练 / 离线包导出 / 离线录演）
 │   ├── export_mobile_bundle.py      #   导出移动端 ONNX + 8 角色锚点 + SHA-256 manifest
+│   ├── run_pure_allrwkv_demo.py     #   100% 纯 RWKV-7 全功能自动化验收与双声道交互式 HTML5 演示台生成脚本
 │   ├── train_qwen3_tts_multispeaker.py  # Qwen3-TTS 多角色 SFT 训练脚本
 │   ├── run_v4_vocal_demo.py         #   纯零 ASR 闭环双声道 WAV 录演脚本
 │   └── run_v4_web.py                #   py_duplex.server 兼容启动入口
@@ -174,7 +176,10 @@ hf download RWKV-Agent-Lab/RWKV-Duplex-OpenSource --local-dir models
 # 本机一键启动（自动识别 models/puff_1p5b 启用 1.5B W8A16 + Anime8 8 角色 TTS）
 ./start_web_voice.sh
 
-# 指定 Profile 或开放局域网给手机 App 连接
+# 指定 100% 纯血 RWKV-7 零注意力双语全栈 Profile（4.5~4.65 GiB 总显存）
+./start_web_voice.sh --profile 1.5b-bilingual-allrwkv --tts-backend rwkv_pure --models-dir models/release_v3_pure_allrwkv --host 0.0.0.0 --port 8765
+
+# 或指定中文生产 Profile 开放局域网给手机 App 连接
 ./start_web_voice.sh --profile 1.5b-w8a16 --host 0.0.0.0 --port 8765
 
 # 远端 GPU 跑 1.5B W8A16 + 本机 GPU 跑 8 角色 TTS
@@ -220,9 +225,10 @@ python -m unittest tests.test_v4_web -v
 # 纯零 ASR 基线、语法与文档链接自检
 python tests/test_v4_baseline.py
 
-# CLI 角色目录与移动端离线包导出参数自检
+# CLI 角色目录、移动端离线包导出与 100% 纯 RWKV-7 全功能闭环演示台生成
 python -m py_duplex voices
 python -m py_duplex export-mobile --help
+python scripts/run_pure_allrwkv_demo.py --models-dir models/release_v3_pure_allrwkv --out-dir demos/pure_allrwkv_v3_showcase
 
 # Flutter 移动端单元与组件测试（首次运行需先克隆本地依赖包 rwkv_mobile_flutter）
 git clone https://github.com/MollySophia/rwkv_mobile_flutter.git mobile_app/packages/rwkv_mobile_flutter && cd mobile_app && flutter pub get && flutter test
