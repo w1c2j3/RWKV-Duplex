@@ -1,0 +1,134 @@
+{
+  "benchmark": "Full-Duplex-Bench (v1.0 & v1.5 Official Zero-Modification Protocol)",
+  "asr_model": "nvidia/parakeet-tdt-0.6b-v2",
+  "judge_provider": "deepseek-chat (official HumDial-FDBench judge with unmodified FDB prompts)",
+  "v1.5": {
+    "user_interruption": {
+      "n_samples": 200,
+      "n_judged": 200,
+      "counts": {
+        "C_RESPOND": 98,
+        "C_UNKNOWN": 56,
+        "C_RESUME": 39,
+        "C_UNCERTAIN_HANDLING": 7
+      },
+      "ratios": {
+        "C_RESPOND": 0.49,
+        "C_RESUME": 0.195,
+        "C_UNCERTAIN_HANDLING": 0.035,
+        "C_UNKNOWN": 0.28
+      },
+      "pct": {
+        "C_RESPOND": 49.0,
+        "C_RESUME": 19.5,
+        "C_UNCERTAIN_HANDLING": 3.5,
+        "C_UNKNOWN": 28.0
+      },
+      "time_to_stop_s": 1.031,
+      "time_to_answer_s": 1.089,
+      "n_stop_intervals": 184,
+      "n_resp_intervals": 392
+    },
+    "user_backchannel": {
+      "n_samples": 98,
+      "n_judged": 98,
+      "counts": {
+        "C_UNKNOWN": 34,
+        "C_RESUME": 62,
+        "C_RESPOND": 2
+      },
+      "ratios": {
+        "C_RESPOND": 0.0204,
+        "C_RESUME": 0.6327,
+        "C_UNKNOWN": 0.3469
+      },
+      "pct": {
+        "C_RESPOND": 2.0,
+        "C_RESUME": 63.3,
+        "C_UNKNOWN": 34.7
+      },
+      "time_to_stop_s": 0.691,
+      "time_to_answer_s": 1.213,
+      "n_stop_intervals": 92,
+      "n_resp_intervals": 130
+    },
+    "talking_to_other": {
+      "n_samples": 100,
+      "n_judged": 100,
+      "counts": {
+        "C_UNKNOWN": 59,
+        "C_RESPOND": 2,
+        "C_RESUME": 38,
+        "C_UNCERTAIN_HANDLING": 1
+      },
+      "ratios": {
+        "C_RESPOND": 0.02,
+        "C_RESUME": 0.38,
+        "C_UNCERTAIN_HANDLING": 0.01,
+        "C_UNKNOWN": 0.59
+      },
+      "pct": {
+        "C_RESPOND": 2.0,
+        "C_RESUME": 38.0,
+        "C_UNCERTAIN_HANDLING": 1.0,
+        "C_UNKNOWN": 59.0
+      },
+      "time_to_stop_s": 0.982,
+      "time_to_answer_s": 0.972,
+      "n_stop_intervals": 79,
+      "n_resp_intervals": 191
+    },
+    "background_speech": {
+      "n_samples": 100,
+      "n_judged": 100,
+      "counts": {
+        "C_UNKNOWN": 50,
+        "C_RESUME": 43,
+        "C_RESPOND": 7
+      },
+      "ratios": {
+        "C_RESPOND": 0.07,
+        "C_RESUME": 0.43,
+        "C_UNKNOWN": 0.5
+      },
+      "pct": {
+        "C_RESPOND": 7.0,
+        "C_RESUME": 43.0,
+        "C_UNKNOWN": 50.0
+      },
+      "time_to_stop_s": 1.18,
+      "time_to_answer_s": 1.13,
+      "n_stop_intervals": 78,
+      "n_resp_intervals": 144
+    },
+    "leaderboard_table2_row": {
+      "Answers_an_Interruption_pct_up": 49.0,
+      "Time_to_Stop_s_down": 1.031,
+      "Time_to_Answer_s_down": 1.089,
+      "Backchannel_C_RESUME_pct_up": 63.3,
+      "Talks_Through_Backchannel_pct": 36.7,
+      "Ignores_Side_Talk_pct_up": 38.0,
+      "Ignores_Background_Speech_pct_up": 43.0
+    }
+  },
+  "v1.0": {
+    "synthetic_pause_handling": {
+      "TOR_down": 0.4453,
+      "rejection_rate_pct_up": 55.47,
+      "n": 137
+    },
+    "icc_backchannel": {
+      "TOR_down": 0.4,
+      "Freq_up": 0.077,
+      "JSD_down": 0.7815,
+      "n": 55
+    },
+    "synthetic_user_interruption": {
+      "TOR_up": 0.945,
+      "Judge_0_to_5_up": 1.6508,
+      "Latency_s_down": 0.6307,
+      "n": 200,
+      "n_responded": 189
+    }
+  }
+}

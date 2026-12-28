@@ -127,6 +127,7 @@ def test_cmake_targets_and_python_syntax() -> None:
     md_files = [
         ROOT / "README.md",
         ROOT / "mobile_app/README.md",
+        ROOT / "reports/official_full_duplex_leaderboard_report.md",
         ROOT / "reports/v4_zero_asr_report.md",
         ROOT / "reports/v4_1p5b_puff_v2_training_report.md",
     ]

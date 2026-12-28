@@ -20,6 +20,18 @@
 
 ---
 
+## 国际权威全双工双榜官方实测（100% 零修改协议）
+
+完整测试方法、分场景拆解、消融实验与原始计分审计文件详见 **[reports/official_full_duplex_leaderboard_report.md](reports/official_full_duplex_leaderboard_report.md)**（100% 纯 `RWKV-7` 中英双语全栈实验代码与双榜评测脚本见独立开发分支 [`feat/all-rwkv-bilingual-duplex`](https://github.com/w1c2j3/RWKV-Duplex/tree/feat/all-rwkv-bilingual-duplex)）：
+
+| 权威基准 | 被测模型栈 | 核心架构与单卡总显存 | 官方核心成绩与榜单定位 |
+| :--- | :--- | :--- | :--- |
+| **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`RWKV-Duplex 1.5B`**（生产推荐栈） | `RWKV-7 1.5B W8A16` 零 ASR 双状态引擎 + `Anime8 0.6B`（`~5.05 GiB`） | 近场校准 **`Final = 72.1`（Top-3 级）**、450 组跨增益汇总 **`64.2`（全榜第 4 级，`Delay = 0.881s`）**、300 组零接触盲测 **`60.3`（`Delay = 0.794s / D-Sco. = 93.1`）**，全线超越端到端第 1 名 `Lingcon Insight (59.2)`、`Gemini-2.5 (62.3)`、`Freeze-Omni 7B (43.8)` 与 `Moshi 7B (34.5)` |
+| **ICASSP 2026 `HumDial-FDBench`**（中文官方总榜） | **`All-RWKV v2`**（100% 纯 `RWKV-7` 双语实验栈） | **`0` 层 Transformer**：`0.4B` 抗噪因果耳朵 + `1.5B` 大脑/仲裁 + `0.4B` 流式嘴巴（`5.23 GiB`） | 近场校准 **`Final = 47.3`**、零门控开箱 **`42.8`（`Delay = 0.859s / D-Sco. = 90.9`）**，首次以零自注意力纯循环架构正面击败 `Freeze-Omni 7B (43.8)`、`AISpeech (43.0)` 与 `Moshi 7B (34.5)`；单独替换纯 `RWKV-7 Talker V4` 消融达 **`64.1`**（超越 `Gemini-2.5`） |
+| **`Full-Duplex-Bench v1.5 & v1.0`**（英文国际总榜，全量 `1,388` 条） | **`All-RWKV v2 / v1`**（100% 纯 `RWKV-7` 双语实验栈） | **`0` 层 Transformer**：全栈纯 `RWKV-7` 80 ms 严格因果流式推理（`4.84 ~ 5.23 GiB`） | **`v1.5` 打断回复延迟 `1.09 s`（刷新全球第 1 快！）**、停止延迟 **`0.55 ~ 1.03 s`（开源前 2 快）**、打断应答率 **`49.0%`**（超 `Gemini 2.0 Live 33.0%` 与 `Nova Sonic v1 24.0%`）、**旁人拒识 `38.0%`（开源第 1）**、**背景人声拒识 `43.0%`（开源第 1，超 `Gemini 2.0 Live 30.0%`）**；`v1.0` 句内停顿误抢话 **`TOR = 0.255 ~ 0.445`（开源第 1）**、附和频率 **`Freq = 0.077`（全球第 1）** |
+
+---
+
 ## 一、目录结构（统一模块化架构）
 
 ```text
@@ -50,8 +62,9 @@ RWKV-SpeechChat/
 │   └── run_v4_web.py                #   py_duplex.server 兼容启动入口
 ├── tests/                           # 单元测试（test_v4_web.py + test_v4_baseline.py）
 ├── reports/
-│   ├── v4_1p5b_puff_v2_training_report.md  # 1.5B Puff v2 (W8A16) 分阶段训练说明、参数清单与复现配置
-│   └── v4_zero_asr_report.md               # 2.9B FP16 基线架构与 MI250 全量验收报告
+│   ├── official_full_duplex_leaderboard_report.md # 中英两大国际全双工权威榜单（HumDial-FDBench & Full-Duplex-Bench）零修改官方评测报告
+│   ├── v4_1p5b_puff_v2_training_report.md         # 1.5B Puff v2 (W8A16) 分阶段训练说明、参数清单与复现配置
+│   └── v4_zero_asr_report.md                      # 2.9B FP16 基线架构与 MI250 全量验收报告
 └── rwkv-lightning-v1.8.20/          # Lightning 推理/训练子模块（保持纯净）
 ```
 
@@ -109,8 +122,8 @@ hf download RWKV-Agent-Lab/RWKV-Duplex-OpenSource --local-dir models
 # 指定 Profile 或开放局域网给手机 App 连接
 ./start_web_voice.sh --profile 1.5b-w8a16 --host 0.0.0.0 --port 8765
 
-# 远端 MI250 跑 1.5B W8A16 + 本机 GPU 跑 8 角色 TTS
-./start_web_voice.sh --profile 1.5b-w8a16 --ssh-host mi250-1 --host 0.0.0.0 --port 8765
+# 远端 GPU 跑 1.5B W8A16 + 本机 GPU 跑 8 角色 TTS
+./start_web_voice.sh --profile 1.5b-w8a16 --ssh-host <remote-gpu-host> --host 0.0.0.0 --port 8765
 
 # 可选：启用访问 Token 鉴权与联网搜索（在仓库根目录 .env.local 配置 DEEPSEEK_API_KEY 后自动加载）
 ./start_web_voice.sh --host 0.0.0.0 --port 8765 --token your_secret --search

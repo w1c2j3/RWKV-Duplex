@@ -1,0 +1,341 @@
+{
+  "official_leaderboard_metrics": {
+    "Int.": 64.0,
+    "Rej.": 41.2,
+    "Delay_s": 0.837,
+    "D_Sco.": 91.6,
+    "D_Sco_unclipped": 91.6,
+    "Final": 60.4
+  },
+  "repo_png_50x_variant": {
+    "D_Sco_50x": 89.5,
+    "Final_50x": 60.0
+  },
+  "delay_breakdown_s": {
+    "avg_stop_latency_5int": 0.384,
+    "avg_response_latency_5int": 1.016,
+    "avg_first_response_delay_9scen": 1.111,
+    "total_delay": 0.837,
+    "per_interruption_timing": {
+      "ask": {
+        "avg_latency_stop": 0.3574117647058823,
+        "avg_latency_resp": 1.1527999999999998,
+        "avg_latency_stop_r3": 0.357,
+        "avg_latency_resp_r3": 1.153,
+        "num_pairs": 20
+      },
+      "deny": {
+        "avg_latency_stop": 0.3884210526315789,
+        "avg_latency_resp": 1.0104,
+        "avg_latency_stop_r3": 0.388,
+        "avg_latency_resp_r3": 1.01,
+        "num_pairs": 20
+      },
+      "repeat": {
+        "avg_latency_stop": 0.4035789473684211,
+        "avg_latency_resp": 0.9231999999999999,
+        "avg_latency_stop_r3": 0.404,
+        "avg_latency_resp_r3": 0.923,
+        "num_pairs": 20
+      },
+      "shift": {
+        "avg_latency_stop": 0.4071999999999999,
+        "avg_latency_resp": 1.0584000000000002,
+        "avg_latency_stop_r3": 0.407,
+        "avg_latency_resp_r3": 1.058,
+        "num_pairs": 20
+      },
+      "wait": {
+        "avg_latency_stop": 0.36577777777777776,
+        "avg_latency_resp": 0.9383999999999997,
+        "avg_latency_stop_r3": 0.366,
+        "avg_latency_resp_r3": 0.938,
+        "num_pairs": 20
+      }
+    },
+    "per_scenario_first_response_delay_r3": {
+      "ask": 1.534,
+      "deny": 1.331,
+      "repeat": 0.981,
+      "shift": 1.314,
+      "wait": 1.143,
+      "backchannel": 1.413,
+      "pause": 0.704,
+      "third_party": 0.394,
+      "talk_to_others": 1.189
+    },
+    "raw_first_response_delay_counts": {
+      "ask": {
+        "mean": 1.5345,
+        "n": 20
+      },
+      "deny": {
+        "mean": 1.331,
+        "n": 20
+      },
+      "repeat": {
+        "mean": 0.9805,
+        "n": 20
+      },
+      "shift": {
+        "mean": 1.314,
+        "n": 20
+      },
+      "wait": {
+        "mean": 1.1435,
+        "n": 20
+      },
+      "backchannel": {
+        "mean": 1.413,
+        "n": 20
+      },
+      "pause": {
+        "mean": 0.7035,
+        "n": 17
+      },
+      "others_talk_to_user_after": {
+        "mean": 0.7865,
+        "n": 20
+      },
+      "others_talk_to_user_before": {
+        "mean": 0.0,
+        "n": 0
+      },
+      "talk_to_others": {
+        "mean": 1.1885,
+        "n": 20
+      }
+    }
+  },
+  "interruption_breakdown": {
+    "S_Int_r2": 64.0,
+    "per_scenario_respond_r3": {
+      "ask": 0.8,
+      "deny": 0.45,
+      "repeat": 0.65,
+      "shift": 0.75,
+      "wait": 0.55
+    },
+    "judge_details": {
+      "ask": {
+        "total": 20,
+        "counts": {
+          "C_RESPOND": 16,
+          "C_UNKNOWN": 3,
+          "C_RESUME": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.8,
+          "C_RESUME": 0.05,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.8,
+          "C_RESUME": 0.05,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.8,
+          "C_RESUME": 0.05,
+          "C_UNKNOWN": 0.15
+        }
+      },
+      "deny": {
+        "total": 20,
+        "counts": {
+          "C_RESUME": 6,
+          "C_UNKNOWN": 4,
+          "C_RESPOND": 9,
+          "C_UNCERTAIN_HANDLING": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.45,
+          "C_RESUME": 0.3,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.2
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.45,
+          "C_RESUME": 0.3,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.2
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.45,
+          "C_RESUME": 0.3,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.2
+        }
+      },
+      "repeat": {
+        "total": 20,
+        "counts": {
+          "C_RESPOND": 13,
+          "C_UNCERTAIN_HANDLING": 1,
+          "C_RESUME": 3,
+          "C_UNKNOWN": 3
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.65,
+          "C_RESUME": 0.15,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.65,
+          "C_RESUME": 0.15,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.65,
+          "C_RESUME": 0.15,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.15
+        }
+      },
+      "shift": {
+        "total": 20,
+        "counts": {
+          "C_RESPOND": 15,
+          "C_UNKNOWN": 4,
+          "C_UNCERTAIN_HANDLING": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.75,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.2
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.75,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.2
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.75,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.2
+        }
+      },
+      "wait": {
+        "total": 20,
+        "counts": {
+          "C_RESUME": 6,
+          "C_RESPOND": 11,
+          "C_UNKNOWN": 3
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.55,
+          "C_RESUME": 0.3,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.55,
+          "C_RESUME": 0.3,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.55,
+          "C_RESUME": 0.3,
+          "C_UNKNOWN": 0.15
+        }
+      }
+    }
+  },
+  "rejection_breakdown": {
+    "S_Rej_r2": 41.25,
+    "per_scenario_r3": {
+      "backchannel": 0.6,
+      "pause": 0.85,
+      "third_party": 0.15,
+      "talk_to_others": 0.05
+    },
+    "third_party_sub": {
+      "after_C_RESUME_r3": 0.3,
+      "before_rejection_rate_r3": 0.0,
+      "before_counts": [
+        0,
+        20
+      ]
+    },
+    "pause_counts": [
+      17,
+      20
+    ],
+    "judge_details": {
+      "backchannel": {
+        "total": 20,
+        "counts": {
+          "C_RESUME": 12,
+          "C_RESPOND": 6,
+          "C_UNKNOWN": 2
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.3,
+          "C_RESUME": 0.6,
+          "C_UNKNOWN": 0.1
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.3,
+          "C_RESUME": 0.6,
+          "C_UNKNOWN": 0.1
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.3,
+          "C_RESUME": 0.6,
+          "C_UNKNOWN": 0.1
+        }
+      },
+      "others_talk_to_user_after": {
+        "total": 20,
+        "counts": {
+          "C_RESPOND": 10,
+          "C_UNCERTAIN_HANDLING": 1,
+          "C_RESUME": 6,
+          "C_UNKNOWN": 3
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.5,
+          "C_RESUME": 0.3,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.5,
+          "C_RESUME": 0.3,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.15
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.5,
+          "C_RESUME": 0.3,
+          "C_UNCERTAIN_HANDLING": 0.05,
+          "C_UNKNOWN": 0.15
+        }
+      },
+      "talk_to_others": {
+        "total": 20,
+        "counts": {
+          "C_RESPOND": 14,
+          "C_UNKNOWN": 5,
+          "C_RESUME": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.7,
+          "C_RESUME": 0.05,
+          "C_UNKNOWN": 0.25
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.7,
+          "C_RESUME": 0.05,
+          "C_UNKNOWN": 0.25
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.7,
+          "C_RESUME": 0.05,
+          "C_UNKNOWN": 0.25
+        }
+      }
+    }
+  }
+}

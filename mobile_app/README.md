@@ -34,7 +34,7 @@ adb install -r mobile_app/build/app/outputs/flutter-apk/app-release.apk
 ```bash
 .venv-export/bin/python -m scripts.run_v4_web \
   --host 0.0.0.0 --port 8765 \
-  --ssh-host mi250-1 \
+  --ssh-host <remote-gpu-host> \
   --tts-backend qwen --tts-size 0.6B \
   --tts-model models/Qwen3-TTS-12Hz-0.6B-Anime8/best \
   --voice march7th

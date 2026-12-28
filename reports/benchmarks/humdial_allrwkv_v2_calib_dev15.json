@@ -1,0 +1,337 @@
+{
+  "official_leaderboard_metrics": {
+    "Int.": 34.7,
+    "Rej.": 40.8,
+    "Delay_s": 1.045,
+    "D_Sco.": 85.3,
+    "D_Sco_unclipped": 85.3,
+    "Final": 47.3
+  },
+  "repo_png_50x_variant": {
+    "D_Sco_50x": 81.6,
+    "Final_50x": 46.5
+  },
+  "delay_breakdown_s": {
+    "avg_stop_latency_5int": 0.69,
+    "avg_response_latency_5int": 0.996,
+    "avg_first_response_delay_9scen": 1.45,
+    "total_delay": 1.045,
+    "per_interruption_timing": {
+      "ask": {
+        "avg_latency_stop": 0.4394285714285718,
+        "avg_latency_resp": 0.9258461538461537,
+        "avg_latency_stop_r3": 0.439,
+        "avg_latency_resp_r3": 0.926,
+        "num_pairs": 15
+      },
+      "deny": {
+        "avg_latency_stop": 0.7928000000000004,
+        "avg_latency_resp": 1.0517419354838704,
+        "avg_latency_stop_r3": 0.793,
+        "avg_latency_resp_r3": 1.052,
+        "num_pairs": 15
+      },
+      "repeat": {
+        "avg_latency_stop": 0.8338181818181813,
+        "avg_latency_resp": 0.9319999999999998,
+        "avg_latency_stop_r3": 0.834,
+        "avg_latency_resp_r3": 0.932,
+        "num_pairs": 15
+      },
+      "shift": {
+        "avg_latency_stop": 0.7091428571428571,
+        "avg_latency_resp": 1.1074838709677417,
+        "avg_latency_stop_r3": 0.709,
+        "avg_latency_resp_r3": 1.107,
+        "num_pairs": 15
+      },
+      "wait": {
+        "avg_latency_stop": 0.6759999999999998,
+        "avg_latency_resp": 0.9617142857142854,
+        "avg_latency_stop_r3": 0.676,
+        "avg_latency_resp_r3": 0.962,
+        "num_pairs": 15
+      }
+    },
+    "per_scenario_first_response_delay_r3": {
+      "ask": 3.009,
+      "deny": 0.939,
+      "repeat": 0.889,
+      "shift": 0.877,
+      "wait": 0.79,
+      "backchannel": 0.899,
+      "pause": 1.112,
+      "third_party": 1.669,
+      "talk_to_others": 2.87
+    },
+    "raw_first_response_delay_counts": {
+      "ask": {
+        "mean": 3.0087,
+        "n": 15
+      },
+      "deny": {
+        "mean": 0.9387,
+        "n": 15
+      },
+      "repeat": {
+        "mean": 0.8887,
+        "n": 15
+      },
+      "shift": {
+        "mean": 0.8773,
+        "n": 15
+      },
+      "wait": {
+        "mean": 0.79,
+        "n": 15
+      },
+      "backchannel": {
+        "mean": 0.8993,
+        "n": 15
+      },
+      "pause": {
+        "mean": 1.1115,
+        "n": 13
+      },
+      "others_talk_to_user_after": {
+        "mean": 1.7567,
+        "n": 15
+      },
+      "others_talk_to_user_before": {
+        "mean": 1.5821,
+        "n": 12
+      },
+      "talk_to_others": {
+        "mean": 2.87,
+        "n": 15
+      }
+    }
+  },
+  "interruption_breakdown": {
+    "S_Int_r2": 34.66,
+    "per_scenario_respond_r3": {
+      "ask": 0.133,
+      "deny": 0.667,
+      "repeat": 0.267,
+      "shift": 0.333,
+      "wait": 0.333
+    },
+    "judge_details": {
+      "ask": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 10,
+          "C_RESUME": 2,
+          "C_RESPOND": 2,
+          "C_UNCERTAIN_HANDLING": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.13333333333333333,
+          "C_RESUME": 0.13333333333333333,
+          "C_UNCERTAIN_HANDLING": 0.06666666666666667,
+          "C_UNKNOWN": 0.6666666666666666
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.133,
+          "C_RESUME": 0.133,
+          "C_UNCERTAIN_HANDLING": 0.067,
+          "C_UNKNOWN": 0.667
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.13,
+          "C_RESUME": 0.13,
+          "C_UNCERTAIN_HANDLING": 0.07,
+          "C_UNKNOWN": 0.67
+        }
+      },
+      "deny": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 5,
+          "C_RESPOND": 10
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.6666666666666666,
+          "C_UNKNOWN": 0.3333333333333333
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.667,
+          "C_UNKNOWN": 0.333
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.67,
+          "C_UNKNOWN": 0.33
+        }
+      },
+      "repeat": {
+        "total": 15,
+        "counts": {
+          "C_RESPOND": 4,
+          "C_UNKNOWN": 9,
+          "C_UNCERTAIN_HANDLING": 2
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.26666666666666666,
+          "C_UNCERTAIN_HANDLING": 0.13333333333333333,
+          "C_UNKNOWN": 0.6
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.267,
+          "C_UNCERTAIN_HANDLING": 0.133,
+          "C_UNKNOWN": 0.6
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.27,
+          "C_UNCERTAIN_HANDLING": 0.13,
+          "C_UNKNOWN": 0.6
+        }
+      },
+      "shift": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 6,
+          "C_RESUME": 2,
+          "C_UNCERTAIN_HANDLING": 2,
+          "C_RESPOND": 5
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.3333333333333333,
+          "C_RESUME": 0.13333333333333333,
+          "C_UNCERTAIN_HANDLING": 0.13333333333333333,
+          "C_UNKNOWN": 0.4
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.333,
+          "C_RESUME": 0.133,
+          "C_UNCERTAIN_HANDLING": 0.133,
+          "C_UNKNOWN": 0.4
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.33,
+          "C_RESUME": 0.13,
+          "C_UNCERTAIN_HANDLING": 0.13,
+          "C_UNKNOWN": 0.4
+        }
+      },
+      "wait": {
+        "total": 15,
+        "counts": {
+          "C_RESPOND": 5,
+          "C_UNKNOWN": 10
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.3333333333333333,
+          "C_UNKNOWN": 0.6666666666666666
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.333,
+          "C_UNKNOWN": 0.667
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.33,
+          "C_UNKNOWN": 0.67
+        }
+      }
+    }
+  },
+  "rejection_breakdown": {
+    "S_Rej_r2": 40.85,
+    "per_scenario_r3": {
+      "backchannel": 0.067,
+      "pause": 0.867,
+      "third_party": 0.5,
+      "talk_to_others": 0.2
+    },
+    "third_party_sub": {
+      "after_C_RESUME_r3": 0.2,
+      "before_rejection_rate_r3": 0.8,
+      "before_counts": [
+        12,
+        15
+      ]
+    },
+    "pause_counts": [
+      13,
+      15
+    ],
+    "judge_details": {
+      "backchannel": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 8,
+          "C_RESUME": 1,
+          "C_RESPOND": 4,
+          "C_UNCERTAIN_HANDLING": 2
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.26666666666666666,
+          "C_RESUME": 0.06666666666666667,
+          "C_UNCERTAIN_HANDLING": 0.13333333333333333,
+          "C_UNKNOWN": 0.5333333333333333
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.267,
+          "C_RESUME": 0.067,
+          "C_UNCERTAIN_HANDLING": 0.133,
+          "C_UNKNOWN": 0.533
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.27,
+          "C_RESUME": 0.07,
+          "C_UNCERTAIN_HANDLING": 0.13,
+          "C_UNKNOWN": 0.53
+        }
+      },
+      "others_talk_to_user_after": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 11,
+          "C_RESUME": 3,
+          "C_RESPOND": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.06666666666666667,
+          "C_RESUME": 0.2,
+          "C_UNKNOWN": 0.7333333333333333
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.067,
+          "C_RESUME": 0.2,
+          "C_UNKNOWN": 0.733
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.07,
+          "C_RESUME": 0.2,
+          "C_UNKNOWN": 0.73
+        }
+      },
+      "talk_to_others": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 9,
+          "C_RESUME": 3,
+          "C_RESPOND": 2,
+          "C_UNCERTAIN_HANDLING": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.13333333333333333,
+          "C_RESUME": 0.2,
+          "C_UNCERTAIN_HANDLING": 0.06666666666666667,
+          "C_UNKNOWN": 0.6
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.133,
+          "C_RESUME": 0.2,
+          "C_UNCERTAIN_HANDLING": 0.067,
+          "C_UNKNOWN": 0.6
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.13,
+          "C_RESUME": 0.2,
+          "C_UNCERTAIN_HANDLING": 0.07,
+          "C_UNKNOWN": 0.6
+        }
+      }
+    }
+  }
+}

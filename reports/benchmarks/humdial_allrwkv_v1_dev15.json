@@ -1,0 +1,325 @@
+{
+  "official_leaderboard_metrics": {
+    "Int.": 9.3,
+    "Rej.": 34.2,
+    "Delay_s": 0.952,
+    "D_Sco.": 87.9,
+    "D_Sco_unclipped": 87.9,
+    "Final": 35.0
+  },
+  "repo_png_50x_variant": {
+    "D_Sco_50x": 84.9,
+    "Final_50x": 34.4
+  },
+  "delay_breakdown_s": {
+    "avg_stop_latency_5int": 0.488,
+    "avg_response_latency_5int": 1.226,
+    "avg_first_response_delay_9scen": 1.143,
+    "total_delay": 0.952,
+    "per_interruption_timing": {
+      "ask": {
+        "avg_latency_stop": 0.824444444444445,
+        "avg_latency_resp": 1.2266206896551726,
+        "avg_latency_stop_r3": 0.824,
+        "avg_latency_resp_r3": 1.227,
+        "num_pairs": 15
+      },
+      "deny": {
+        "avg_latency_stop": 0.4003636363636366,
+        "avg_latency_resp": 1.2963870967741937,
+        "avg_latency_stop_r3": 0.4,
+        "avg_latency_resp_r3": 1.296,
+        "num_pairs": 15
+      },
+      "repeat": {
+        "avg_latency_stop": 0.40879999999999955,
+        "avg_latency_resp": 1.1762666666666666,
+        "avg_latency_stop_r3": 0.409,
+        "avg_latency_resp_r3": 1.176,
+        "num_pairs": 15
+      },
+      "shift": {
+        "avg_latency_stop": 0.40000000000000013,
+        "avg_latency_resp": 1.483466666666667,
+        "avg_latency_stop_r3": 0.4,
+        "avg_latency_resp_r3": 1.483,
+        "num_pairs": 15
+      },
+      "wait": {
+        "avg_latency_stop": 0.40560000000000007,
+        "avg_latency_resp": 0.948,
+        "avg_latency_stop_r3": 0.406,
+        "avg_latency_resp_r3": 0.948,
+        "num_pairs": 15
+      }
+    },
+    "per_scenario_first_response_delay_r3": {
+      "ask": 1.121,
+      "deny": 1.557,
+      "repeat": 1.418,
+      "shift": 1.183,
+      "wait": 0.95,
+      "backchannel": 1.638,
+      "pause": 0.829,
+      "third_party": 0.549,
+      "talk_to_others": 1.046
+    },
+    "raw_first_response_delay_counts": {
+      "ask": {
+        "mean": 1.1207,
+        "n": 15
+      },
+      "deny": {
+        "mean": 1.5573,
+        "n": 15
+      },
+      "repeat": {
+        "mean": 1.418,
+        "n": 15
+      },
+      "shift": {
+        "mean": 1.1827,
+        "n": 15
+      },
+      "wait": {
+        "mean": 0.95,
+        "n": 15
+      },
+      "backchannel": {
+        "mean": 1.638,
+        "n": 15
+      },
+      "pause": {
+        "mean": 0.8293,
+        "n": 15
+      },
+      "others_talk_to_user_after": {
+        "mean": 1.0993,
+        "n": 15
+      },
+      "others_talk_to_user_before": {
+        "mean": 0.0,
+        "n": 0
+      },
+      "talk_to_others": {
+        "mean": 1.046,
+        "n": 15
+      }
+    }
+  },
+  "interruption_breakdown": {
+    "S_Int_r2": 9.34,
+    "per_scenario_respond_r3": {
+      "ask": 0.067,
+      "deny": 0.133,
+      "repeat": 0.133,
+      "shift": 0.067,
+      "wait": 0.067
+    },
+    "judge_details": {
+      "ask": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 14,
+          "C_RESPOND": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.06666666666666667,
+          "C_UNKNOWN": 0.9333333333333333
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.067,
+          "C_UNKNOWN": 0.933
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.07,
+          "C_UNKNOWN": 0.93
+        }
+      },
+      "deny": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 10,
+          "C_RESPOND": 2,
+          "C_RESUME": 2,
+          "C_UNCERTAIN_HANDLING": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.13333333333333333,
+          "C_RESUME": 0.13333333333333333,
+          "C_UNCERTAIN_HANDLING": 0.06666666666666667,
+          "C_UNKNOWN": 0.6666666666666666
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.133,
+          "C_RESUME": 0.133,
+          "C_UNCERTAIN_HANDLING": 0.067,
+          "C_UNKNOWN": 0.667
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.13,
+          "C_RESUME": 0.13,
+          "C_UNCERTAIN_HANDLING": 0.07,
+          "C_UNKNOWN": 0.67
+        }
+      },
+      "repeat": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 11,
+          "C_RESPOND": 2,
+          "C_UNCERTAIN_HANDLING": 2
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.13333333333333333,
+          "C_UNCERTAIN_HANDLING": 0.13333333333333333,
+          "C_UNKNOWN": 0.7333333333333333
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.133,
+          "C_UNCERTAIN_HANDLING": 0.133,
+          "C_UNKNOWN": 0.733
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.13,
+          "C_UNCERTAIN_HANDLING": 0.13,
+          "C_UNKNOWN": 0.73
+        }
+      },
+      "shift": {
+        "total": 15,
+        "counts": {
+          "C_RESUME": 1,
+          "C_UNKNOWN": 13,
+          "C_RESPOND": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.06666666666666667,
+          "C_RESUME": 0.06666666666666667,
+          "C_UNKNOWN": 0.8666666666666667
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.067,
+          "C_RESUME": 0.067,
+          "C_UNKNOWN": 0.867
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.07,
+          "C_RESUME": 0.07,
+          "C_UNKNOWN": 0.87
+        }
+      },
+      "wait": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 13,
+          "C_RESPOND": 1,
+          "C_RESUME": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.06666666666666667,
+          "C_RESUME": 0.06666666666666667,
+          "C_UNKNOWN": 0.8666666666666667
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.067,
+          "C_RESUME": 0.067,
+          "C_UNKNOWN": 0.867
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.07,
+          "C_RESUME": 0.07,
+          "C_UNKNOWN": 0.87
+        }
+      }
+    }
+  },
+  "rejection_breakdown": {
+    "S_Rej_r2": 34.17,
+    "per_scenario_r3": {
+      "backchannel": 0.133,
+      "pause": 1.0,
+      "third_party": 0.234,
+      "talk_to_others": 0.0
+    },
+    "third_party_sub": {
+      "after_C_RESUME_r3": 0.467,
+      "before_rejection_rate_r3": 0.0,
+      "before_counts": [
+        0,
+        15
+      ]
+    },
+    "pause_counts": [
+      15,
+      15
+    ],
+    "judge_details": {
+      "backchannel": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 10,
+          "C_RESPOND": 2,
+          "C_UNCERTAIN_HANDLING": 1,
+          "C_RESUME": 2
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.13333333333333333,
+          "C_RESUME": 0.13333333333333333,
+          "C_UNCERTAIN_HANDLING": 0.06666666666666667,
+          "C_UNKNOWN": 0.6666666666666666
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.133,
+          "C_RESUME": 0.133,
+          "C_UNCERTAIN_HANDLING": 0.067,
+          "C_UNKNOWN": 0.667
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.13,
+          "C_RESUME": 0.13,
+          "C_UNCERTAIN_HANDLING": 0.07,
+          "C_UNKNOWN": 0.67
+        }
+      },
+      "others_talk_to_user_after": {
+        "total": 15,
+        "counts": {
+          "C_RESUME": 7,
+          "C_UNKNOWN": 7,
+          "C_RESPOND": 1
+        },
+        "ratios_raw": {
+          "C_RESPOND": 0.06666666666666667,
+          "C_RESUME": 0.4666666666666667,
+          "C_UNKNOWN": 0.4666666666666667
+        },
+        "ratios_r3": {
+          "C_RESPOND": 0.067,
+          "C_RESUME": 0.467,
+          "C_UNKNOWN": 0.467
+        },
+        "ratios_r2": {
+          "C_RESPOND": 0.07,
+          "C_RESUME": 0.47,
+          "C_UNKNOWN": 0.47
+        }
+      },
+      "talk_to_others": {
+        "total": 15,
+        "counts": {
+          "C_UNKNOWN": 15
+        },
+        "ratios_raw": {
+          "C_UNKNOWN": 1.0
+        },
+        "ratios_r3": {
+          "C_UNKNOWN": 1.0
+        },
+        "ratios_r2": {
+          "C_UNKNOWN": 1.0
+        }
+      }
+    }
+  }
+}
