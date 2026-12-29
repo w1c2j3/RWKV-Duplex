@@ -7,10 +7,11 @@
   - `all_rwkv/duplex/` + `all_rwkv/scripts/`：双语 + 双人重叠打断全双工大脑（`S_content`）与双声道立体声 5 态仲裁器（`S_ctrl`）训练流水线。
 - **100% 纯 `RWKV-7` 单调时长对齐流匹配声学模型与频谱逆变换 `24 kHz` 声码器（`all_rwkv/talker/`，`All-RWKV v4 Pure`）**：
   - **[talker/pure_rwkv_melflow.py](talker/pure_rwkv_melflow.py)**（`Rwkv7MelFlowTTS` V6，`134.57M` 纯 `RWKV-7` 参数）：
-    - 针对离散 `16` 层 RVQ 自回归（`V5`）在细码本上的相位抖动电音、长句前缀衰减无力感及潜在提前终止（Early-EOS）问题，彻底重构为 **连续 `100-bin Log-Mel (93.75 Hz)` + 单调对齐搜索（C++ OpenMP `MAS` Viterbi 动态规划）+ 累加时长取整（`100%` 音素硬保证 `dur_i >= 1` 帧，物理上 `0%` 提前截断可能）+ 先验中心化最优传输条件流匹配（`Prior-Centered OT-CFM`）**；
-    - 由 **6 层双向纯 `RWKV-7` 音素编码器 + 3 层双向纯 `RWKV-7` 时长预测器 + 12 层 U-Net `AdaLN-Zero` 双向纯 `RWKV-7` 速度场网络** 组成（全模型 `0` 层自注意力、`0` 层交叉注意力、`0` 外借权重），内置 `sanitize_tts_text` 彻底过滤 Emoji 与特殊控制符，配合高信噪比（`DNSMOS >= 3.35`）双语录音棚级语料与 FP32 `EMA (0.9985)` 微调，从首字到末字始终保持饱满清亮的录音棚中英双语声线。
-  - **[talker/pure_rwkv_vocos.py](talker/pure_rwkv_vocos.py)**（`Rwkv7VocosVocoder`，`47.68M` 纯 `RWKV-7` + `ConvNeXt` `iSTFT` 参数）：
-    - 彻底摒弃传统 `1920×` 时域 `ConvTranspose1d` 上采样（根除棋盘格谐波电音伪影），全程在 `93.75 Hz` 帧率运行 **8 层双向纯 `RWKV-7` + `ConvNeXt1d`**，直接预测对数幅度谱与单位圆瞬时相位并通过解析 `torch.istft` 一步合成 `24,000 Hz` 波形（结合稳定化 `MPD + MRD` 对抗精修，验证集 `val_mel_l1` 从 `0.5065` 降至 **`0.2139`**，误差降低 `2.37×`！）；
+    - 采用 **连续 `100-bin Log-Mel (93.75 Hz)` + 单调对齐搜索（C++ OpenMP `MAS` Viterbi 动态规划）+ 累加时长取整（`100%` 音素硬保证 `dur_i >= 1` 帧，物理上 `0%` 提前截断可能）+ 共享先验条件流匹配（`Shared-Prior OT-CFM`）**；
+    - 由 **6 层双向纯 `RWKV-7` 音素编码器 + 3 层双向纯 `RWKV-7` 时长预测器 + 12 层 U-Net `AdaLN-Zero` 双向纯 `RWKV-7` 速度场网络** 组成（`0` 层自注意力、`0` 层交叉注意力、`0` 外借权重）；训练期采用末段加密采样（`t = sin(0.5*pi*u)`）直通 `24 kHz` 原生无损录音棚波形梅尔分片，推理期采用 **FP32 二阶中点（`Midpoint`）求解器 + 反向余弦细分时间网格**，消除末步欧拉跳跃与静音段呼吸底噪。
+  - **[talker/pure_rwkv_vocos.py](talker/pure_rwkv_vocos.py)**（`Rwkv7VocosVocoder` V2，`48.0M` 纯 `RWKV-7` + `ConvNeXt` 相位旋转 `iSTFT` 参数）：
+    - 彻底摒弃时域 `ConvTranspose1d` 上采样与传统 `iSTFT` 声码器的静态相位直出头，采用 **平移等变瞬时角频率旋转积分器（`dphi = omega_bin + pi*tanh(if_head)` 连续累加 + 有界群延迟偏移 `gd_head`，全 FP32 谐波头）+ 解析 `torch.istft`**，从物理结构上根除 `hop=256 (93.75 Hz)` 帧率周期脉冲电音与 `2-12 kHz` 随机相位沙沙底噪；
+    - 配合五尺度（`128..2048`）复数谱损失、反卷绕瞬时频率/群延迟（`Anti-Wrapping IAF/GD`）相位导数损失、重叠相加自洽损失，以及 **三维真复数谱判别器（`Complex MS-STFTD`）+ 扩展多周期判别器（`MPD 2..23`）Hinge-GAN** 在原生 `24 kHz` 无损录音棚波形上训练，实测 `93.75 Hz` 调制峰从 `23.08 dB` 压低至 **`4.39 dB`**（与真人原版录音棚 `6.33 dB` 同级），高频谱平坦度噪声降至真人基线水平；
     - 同时保留 [talker/pure_rwkv_talker.py](talker/pure_rwkv_talker.py)（`Rwkv7PureTalkerV5`）与 [talker/pure_rwkv_vocoder.py](talker/pure_rwkv_vocoder.py)（`Rwkv7CausalVocoder`）向后兼容支持。
 
 > [!IMPORTANT]

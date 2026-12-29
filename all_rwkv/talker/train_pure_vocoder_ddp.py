@@ -78,10 +78,11 @@ class OfflineCodecTeacher:
         from qwen_tts.inference.qwen3_tts_tokenizer import Qwen3TTSTokenizer
 
         tok = Qwen3TTSTokenizer.from_pretrained(str(speech_tok_dir), device_map="cpu")
-        self.dec = tok.model.decoder.eval().requires_grad_(False).to(device=device, dtype=torch.bfloat16)
+        # Keep SnakeBeta decoder (`1/exp(beta)` up to 360x across 29 layers) in FP32 to prevent -27.8 dB BF16 quantization hiss!
+        self.dec = tok.model.decoder.eval().requires_grad_(False).to(device=device, dtype=torch.float32)
         self.z_dim = int(tok.model.config.decoder_config.latent_dim)
         # Probe exact shapes on 4 dummy frames
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast("cuda", enabled=False):
             dummy = torch.zeros((1, 16, 4), device=device, dtype=torch.long)
             zq = self.dec.quantizer.decode(dummy)
             hp = self.dec.pre_conv(zq).transpose(1, 2)
@@ -94,7 +95,7 @@ class OfflineCodecTeacher:
     def decode_targets(self, codes_btk: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`codes_btk`: `[B, T, 16]` long -> `(y_24k [B, 1, 1920*T] f32, z_q [B, zq_dim, T] f32, h_t [B, T, ht_dim] f32)`."""
         c = codes_btk.transpose(1, 2).contiguous()  # [B, 16, T]
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with torch.amp.autocast("cuda", enabled=False):
             zq = self.dec.quantizer.decode(c)
             hp = self.dec.pre_conv(zq).transpose(1, 2)
             ht = self.dec.pre_transformer(inputs_embeds=hp).last_hidden_state

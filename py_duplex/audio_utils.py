@@ -27,18 +27,35 @@ def resample_linear(wav: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     n_dst = max(1, int(round(len(arr) * dst_sr / src_sr)))
     if len(arr) == 1:
         return np.full(n_dst, float(arr[0]), dtype=np.float32)
-    if dst_sr < src_sr and len(arr) >= 64 and n_dst >= 16:
-        # Bandlimited anti-aliased FFT downsampling to prevent Nyquist folding (e.g. 24 kHz -> 16 kHz)
-        mean_dc = float(np.mean(arr))
-        spec = np.fft.rfft(arr - mean_dc)
-        n_freq_dst = n_dst // 2 + 1
-        spec_dst = spec[:n_freq_dst].copy()
-        roll = max(4, int(0.08 * n_freq_dst))
-        if roll < len(spec_dst):
-            t = np.linspace(0.0, np.pi, roll, dtype=np.float32)
-            spec_dst[-roll:] *= 0.5 * (1.0 + np.cos(t))
-        out = np.fft.irfft(spec_dst, n=n_dst) * (float(n_dst) / float(len(arr))) + mean_dc
-        return out.astype(np.float32)
+    if len(arr) >= 64 and n_dst >= 16:
+        # Reflect-padded bandlimited FFT resampling for BOTH downsampling & upsampling (zero Nyquist folding or imaging!)
+        pad_src = min(128, len(arr) - 1)
+        arr_p = np.pad(arr, (pad_src, pad_src), mode="reflect")
+        n_dst_p = max(4, int(round(len(arr_p) * dst_sr / src_sr)))
+        pad_dst = int(round(pad_src * dst_sr / src_sr))
+        mean_dc = float(np.mean(arr_p))
+        spec = np.fft.rfft(arr_p - mean_dc)
+        n_freq_dst = n_dst_p // 2 + 1
+        if dst_sr < src_sr:
+            spec_dst = spec[:n_freq_dst].copy()
+            roll = max(4, int(0.08 * n_freq_dst))
+            if roll < len(spec_dst):
+                t = np.linspace(0.0, np.pi, roll, dtype=np.float32)
+                spec_dst[-roll:] *= 0.5 * (1.0 + np.cos(t))
+        else:
+            spec_taper = spec.copy()
+            roll = max(4, int(0.04 * len(spec_taper)))
+            if roll < len(spec_taper):
+                t = np.linspace(0.0, np.pi, roll, dtype=np.float32)
+                spec_taper[-roll:] *= 0.5 * (1.0 + np.cos(t))
+            spec_dst = np.zeros(n_freq_dst, dtype=spec.dtype)
+            n_copy = min(len(spec_taper), n_freq_dst)
+            spec_dst[:n_copy] = spec_taper[:n_copy]
+        out_p = np.fft.irfft(spec_dst, n=n_dst_p) * (float(n_dst_p) / float(len(arr_p))) + mean_dc
+        out = out_p[pad_dst : pad_dst + n_dst]
+        if len(out) < n_dst:
+            out = np.pad(out, (0, n_dst - len(out)), mode="edge")
+        return out[:n_dst].astype(np.float32)
     x_old = np.arange(len(arr), dtype=np.float64)
     x_new = np.arange(n_dst, dtype=np.float64) * (float(src_sr) / float(dst_sr))
     return np.interp(x_new, x_old, arr).astype(np.float32)
@@ -93,7 +110,15 @@ def trim_silence(wav: np.ndarray, sr: int, thresh: float = 0.012, pad_ms: int = 
 
 def normalize_rms(wav: np.ndarray, target_rms: float = 0.09, peak_lim: float = 0.92) -> np.ndarray:
     clean = np.nan_to_num(np.asarray(wav, dtype=np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
-    rms = float(np.sqrt(np.mean(clean * clean) + 1e-12))
+    if len(clean) >= 960:
+        win = 480
+        n_f = len(clean) // win
+        frames = clean[: n_f * win].reshape(n_f, win)
+        f_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        voiced = f_rms[f_rms > 0.012]
+        rms = float(np.sqrt(np.mean(voiced * voiced) + 1e-12)) if len(voiced) > 0 else float(np.sqrt(np.mean(clean * clean) + 1e-12))
+    else:
+        rms = float(np.sqrt(np.mean(clean * clean) + 1e-12))
     if rms > 1e-5:
         clean = clean * (target_rms / rms)
     peak = float(np.max(np.abs(clean)) + 1e-12)

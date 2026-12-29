@@ -272,7 +272,7 @@ def main() -> int:
                     aid = SPEAKER_IDS[spk] + 1
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         mel_hat = target_m.synthesize_mel(
-                            txt, ec, anime_spk_id=aid, n_steps=12, cfg_scale=1.55, temperature=0.50
+                            txt, ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.22, temperature=0.48
                         )
                         wav = vocos.decode_mel(mel_hat)
                     sf.write(
@@ -345,9 +345,9 @@ def main() -> int:
                     flush=True,
                 )
                 save_sd = (
-                    {k: v.detach().cpu().to(torch.bfloat16) for k, v in ema_sd.items()}
+                    {k: v.detach().cpu().float() for k, v in ema_sd.items()}
                     if ema_sd is not None
-                    else {k: v.detach().cpu().to(torch.bfloat16) for k, v in raw_mod.state_dict().items()}
+                    else {k: v.detach().cpu().float() for k, v in raw_mod.state_dict().items()}
                 )
                 payload = {
                     "arch": "rwkv7_pure_melflow_v6",

@@ -168,6 +168,7 @@ class PureVocosConfig:
     dim: int = 512
     n_layers: int = 8
     head_size: int = 64
+    phase_mode: str = "inst_freq"  # "inst_freq" (V2 zero-93.75Hz-buzz rotating phase) | "direct" (V1 legacy)
 
 
 class Rwkv7VocosVocoder(nn.Module):
@@ -191,8 +192,13 @@ class Rwkv7VocosVocoder(nn.Module):
         ])
         self.out_ln = nn.LayerNorm(cfg.dim)
         n_bins = cfg.n_fft // 2 + 1  # 513
-        self.istft_head = nn.Linear(cfg.dim, n_bins * 2)
+        head_mult = 3 if cfg.phase_mode == "inst_freq" else 2
+        self.istft_head = nn.Linear(cfg.dim, n_bins * head_mult)
         self.register_buffer("istft_window", torch.hann_window(cfg.win_length), persistent=False)
+        omega_bin = (2.0 * math.pi * float(cfg.hop_length) / float(cfg.n_fft)) * torch.arange(
+            n_bins, dtype=torch.float32
+        ).view(1, n_bins, 1)
+        self.register_buffer("omega_bin", omega_bin, persistent=False)
         self.init_parameters()
 
     def init_parameters(self) -> None:
@@ -200,7 +206,7 @@ class Rwkv7VocosVocoder(nn.Module):
         nn.init.zeros_(self.in_conv.bias)
         for blk in self.blocks:
             blk.init_from_scratch(self.cfg.n_layers)
-        nn.init.normal_(self.istft_head.weight, 0.0, 0.01)
+        nn.init.normal_(self.istft_head.weight, 0.0, 0.008)
         nn.init.zeros_(self.istft_head.bias)
 
     def forward(
@@ -209,9 +215,10 @@ class Rwkv7VocosVocoder(nn.Module):
         lengths: Optional[torch.Tensor] = None,
         target_wav_len: Optional[int] = None,
         return_spec: bool = False,
+        return_details: bool = False,
         use_cuda_kernel: bool = True,
     ):
-        """`mel_norm`: `[B, 100, T]` -> `wav [B, 1, N]` in `[-1, 1]` (or `(wav, log_mag_hat)` when `return_spec`)."""
+        """`mel_norm`: `[B, 100, T]` -> `wav [B, 1, N]` (or `(wav, log_mag)` / `(wav, log_mag, phase_ang, dphi, comp)`)."""
         B, _, T = mel_norm.shape
         mask_bt1: Optional[torch.Tensor] = None
         if lengths is not None:
@@ -224,43 +231,76 @@ class Rwkv7VocosVocoder(nn.Module):
         v_b: Optional[torch.Tensor] = None
         for blk in self.blocks:
             x, v_f, v_b = blk(x, v_f, v_b, lengths=lengths, mask_bt1=mask_bt1, use_cuda_kernel=use_cuda_kernel)
-        x = self.out_ln(x)
-        spec_raw = self.istft_head(x).float()  # [B, T, 1026] in FP32 for exact iSTFT
-        n_bins = self.cfg.n_fft // 2 + 1
-        log_mag, phase_ang = spec_raw[..., :n_bins], spec_raw[..., n_bins:]
-        # Official Vocos magnitude ceiling `exp(4.6) ~= 100.0` prevents exponential GAN gradient spikes
-        log_mag = log_mag.clamp(min=-12.0, max=4.6).transpose(1, 2)  # [B, 513, T]
-        phase_ang = phase_ang.transpose(1, 2)  # [B, 513, T]
 
-        mag = torch.exp(log_mag)
-        comp = torch.complex(mag * torch.cos(phase_ang), mag * torch.sin(phase_ang))
-        out_len = target_wav_len if target_wav_len is not None else max(self.cfg.hop_length, (T - 1) * self.cfg.hop_length)
-        win = self.istft_window.to(device=comp.device, dtype=torch.float32)
-        wav = torch.istft(
-            comp,
-            n_fft=self.cfg.n_fft,
-            hop_length=self.cfg.hop_length,
-            win_length=self.cfg.win_length,
-            window=win,
-            center=True,
-            length=out_len,
-        )
-        wav = wav.clamp(-1.0, 1.0).unsqueeze(1)
+        # Execute final LayerNorm, harmonic phase integration, and iSTFT strictly in FP32 (`0` BF16 phase jitter!)
+        n_bins = self.cfg.n_fft // 2 + 1
+        with torch.amp.autocast("cuda", enabled=False):
+            x_f32 = F.layer_norm(
+                x.float(),
+                (self.cfg.dim,),
+                self.out_ln.weight.float(),
+                self.out_ln.bias.float(),
+                self.out_ln.eps,
+            )
+            spec_raw = F.linear(x_f32, self.istft_head.weight.float(), self.istft_head.bias.float())
+            if self.cfg.phase_mode == "inst_freq":
+                log_mag_r = spec_raw[..., :n_bins]
+                if_r = spec_raw[..., n_bins : 2 * n_bins]
+                gd_r = spec_raw[..., 2 * n_bins :]
+                log_mag = log_mag_r.clamp(min=-12.0, max=4.6).transpose(1, 2)  # [B, 513, T]
+                # Shift-equivariant instantaneous phase advance per hop (`0%` static 93.75 Hz hop freeze!)
+                dphi = self.omega_bin.to(device=spec_raw.device, dtype=torch.float32) + math.pi * torch.tanh(
+                    if_r.transpose(1, 2)
+                )
+                phi_cum = (
+                    torch.remainder(torch.cumsum(dphi.double(), dim=-1) + math.pi, 2.0 * math.pi) - math.pi
+                ).float()
+                phi_gd = (0.5 * math.pi) * torch.sin(gd_r.transpose(1, 2))
+                phase_ang = phi_cum + phi_gd
+            else:
+                log_mag_r, phase_r = spec_raw[..., :n_bins], spec_raw[..., n_bins:]
+                log_mag = log_mag_r.clamp(min=-12.0, max=4.6).transpose(1, 2)
+                phase_ang = phase_r.transpose(1, 2)
+                dphi = torch.zeros_like(phase_ang)
+
+            mag = torch.exp(log_mag)
+            comp = torch.complex(mag * torch.cos(phase_ang), mag * torch.sin(phase_ang))
+            out_len = (
+                target_wav_len
+                if target_wav_len is not None
+                else max(self.cfg.hop_length, (T - 1) * self.cfg.hop_length)
+            )
+            win = self.istft_window.to(device=comp.device, dtype=torch.float32)
+            wav = torch.istft(
+                comp,
+                n_fft=self.cfg.n_fft,
+                hop_length=self.cfg.hop_length,
+                win_length=self.cfg.win_length,
+                window=win,
+                center=True,
+                length=out_len,
+            ).unsqueeze(1)
+
+        if return_details:
+            return wav, log_mag, phase_ang, dphi, comp
         if return_spec:
             return wav, log_mag
         return wav
 
     @torch.no_grad()
     def decode_mel(self, mel_norm: torch.Tensor) -> torch.Tensor:
-        """`mel_norm`: `[100, T]` or `[1, 100, T]` -> 1D float32 `24 kHz` waveform `[N]`."""
+        """`mel_norm`: `[100, T]` or `[1, 100, T]` -> 1D float32 `24 kHz` waveform `[N]` with smooth headroom guard."""
         self.eval()
         if mel_norm.ndim == 2:
             mel_norm = mel_norm.unsqueeze(0)
         if mel_norm.shape[-1] <= 1:
             return torch.zeros((0,), device=mel_norm.device, dtype=torch.float32)
-        p = self.istft_head.weight
+        p = self.in_conv.weight
         m = mel_norm.to(device=p.device, dtype=p.dtype)
         wav = self.forward(m, return_spec=False)[0, 0].float()
+        peak = wav.abs().max()
+        if peak > 0.98:
+            wav = wav * (0.98 / peak.clamp_min(1e-6))
         return wav
 
     @classmethod
@@ -273,8 +313,17 @@ class Rwkv7VocosVocoder(nn.Module):
         ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         sd: Dict[str, torch.Tensor] = ck["model"] if "model" in ck else ck
         raw_cfg = dict(ck.get("cfg", {}))
+        head_w = sd.get("istft_head.weight")
+        n_fft = int(raw_cfg.get("n_fft", 1024))
+        n_bins = n_fft // 2 + 1
+        if head_w is not None and "phase_mode" not in raw_cfg:
+            raw_cfg["phase_mode"] = "inst_freq" if head_w.shape[0] == n_bins * 3 else "direct"
         valid_fields = set(PureVocosConfig.__dataclass_fields__.keys())
         cfg = PureVocosConfig(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
         voc = cls(cfg)
         voc.load_state_dict(sd, strict=True)
-        return voc.to(device=device, dtype=dtype).eval()
+        voc = voc.to(device=device, dtype=dtype)
+        # Keep output LayerNorm & harmonic phase head permanently in FP32
+        voc.out_ln.float()
+        voc.istft_head.float()
+        return voc.eval()

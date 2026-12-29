@@ -290,7 +290,7 @@ class AssistantSynth:
             amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
             with amp_ctx:
                 mel_w = self._rwkv_talker.synthesize_mel(
-                    "你好呀，Nice to meet you!", ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.55, temperature=0.50
+                    "你好呀，Nice to meet you!", ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.22, temperature=0.48
                 )
                 if mel_w.shape[-1] > 1:
                     _ = self._pure_vocoder.decode_mel(mel_w)
@@ -338,7 +338,7 @@ class AssistantSynth:
             amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
             with amp_ctx:
                 mel = self._rwkv_talker.synthesize_mel(
-                    clean_txt, ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.55, temperature=0.50
+                    clean_txt, ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.22, temperature=0.48
                 )
                 if mel.shape[-1] <= 1:
                     return np.zeros(0, dtype=np.float32)
@@ -640,7 +640,7 @@ class AssistantSynth:
                     if len(c_raw) == 0:
                         continue
                     out = c_raw.copy()
-                    idx = np.where(np.abs(out) >= 0.004)[0]
+                    idx = np.where(np.abs(out) >= 0.008)[0]
                     if len(idx) > 0:
                         lo = max(0, int(idx[0]) - int(0.025 * SR_AUDIO))
                         hi = min(len(out), int(idx[-1]) + int(0.045 * SR_AUDIO))

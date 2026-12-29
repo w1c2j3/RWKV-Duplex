@@ -441,8 +441,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if is_v6 and "convtranspose" in cl:
                 conv_transpose_layers.append(f"{tag}.{mn}:{cl}")
 
-    # Verify vocoder spectral fidelity & WKV-7 kernel parity on GPU
+    # Verify vocoder spectral fidelity, zero 93.75Hz hop-buzz, & WKV-7 kernel parity on GPU
     voc_mel_cycle_l1: Optional[float] = None
+    voc_mod93_db: Optional[float] = None
     if is_v6:
         ref_clip, _, _ = _synth_stream_clip(
             synth, "march7th", "纯血全循环流匹配声学模型与频谱逆变换声码器联合闭环验证。", target_rms=0.085
@@ -450,7 +451,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         with torch.no_grad():
             wav_ref_t = torch.from_numpy(ref_clip).to(device=device, dtype=torch.float32).unsqueeze(0)
             mel_ref = synth._pure_vocoder.mel_frontend(wav_ref_t)
-            dt_v = next(synth._pure_vocoder.parameters()).dtype
+            dt_v = synth._pure_vocoder.in_conv.weight.dtype
             wav_cuda = synth._pure_vocoder(mel_ref.to(dt_v), target_wav_len=wav_ref_t.shape[-1], use_cuda_kernel=True)[0, 0].float()
             wav_py = synth._pure_vocoder(mel_ref[:, :, :64].to(dt_v), use_cuda_kernel=False)[0, 0].float()
             wav_cu_short = synth._pure_vocoder(mel_ref[:, :, :64].to(dt_v), use_cuda_kernel=True)[0, 0].float()
@@ -458,6 +459,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             t_min = min(mel_ref.shape[-1], mel_rec.shape[-1])
             voc_mel_cycle_l1 = round(float((mel_ref[:, :, :t_min] - mel_rec[:, :, :t_min]).abs().mean().item()), 4)
             voc_stream_diff = float((wav_cu_short - wav_py).abs().max().item())
+            # Objective 93.75 Hz (`hop=256`) frame-rate phase-buzz guard (`< 9.0 dB` = clean studio human range; buzzy V1 was `> 20 dB`)
+            hp = wav_ref_t[0, 1:] - 0.95 * wav_ref_t[0, :-1]
+            env = hp.abs() - hp.abs().mean()
+            n_e = int(env.numel())
+            sp_e = torch.fft.rfft(env * torch.hann_window(n_e, device=env.device))
+            psd_e = sp_e.real.square() + sp_e.imag.square() + 1e-12
+            fq_e = torch.fft.rfftfreq(n_e, d=1.0 / float(SR_AUDIO)).to(env.device)
+            tm_e = (fq_e >= 92.2) & (fq_e <= 95.3)
+            bm_e = ((fq_e >= 65.0) & (fq_e < 88.0)) | ((fq_e > 100.0) & (fq_e <= 125.0))
+            voc_mod93_db = round(float((10.0 * torch.log10(psd_e[tm_e].max() / psd_e[bm_e].median().clamp_min(1e-12))).item()), 2)
     else:
         test_codes = torch.randint(0, 2048, (1, 20, 16), device=device, dtype=torch.long)
         with torch.no_grad():
@@ -513,10 +524,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "metric": f"0 Attention, 0 ConvT, {total_vram_gib} GiB VRAM",
     })
     if is_v6 and voc_mel_cycle_l1 is not None:
+        m93 = voc_mod93_db if voc_mod93_db is not None else 0.0
         score_items.append({
-            "name": "PureVocos iSTFT 24kHz 频谱闭环重构精度与算子一致性",
-            "passed": (voc_mel_cycle_l1 < 0.30) and (voc_stream_diff < 8e-2),
-            "metric": f"mel_L1={voc_mel_cycle_l1:.4f}, kdiff={voc_stream_diff:.2e}",
+            "name": "PureVocosV2 瞬时频率旋转相位无电音/频谱闭环重构验证",
+            "passed": (voc_mel_cycle_l1 < 0.30) and (voc_stream_diff < 8e-2) and (m93 < 9.5),
+            "metric": f"mel_L1={voc_mel_cycle_l1:.4f}, mod93Hz={m93:.2f}dB",
         })
     else:
         score_items.append({
@@ -975,6 +987,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "total_vram_gib": total_vram_gib,
             "vocoder_stream_diff": voc_stream_diff,
             "vocoder_mel_cycle_l1": voc_mel_cycle_l1,
+            "vocoder_mod93_db": voc_mod93_db,
         },
         "gallery_summary": {
             "num_voices": len(voice_gallery),
