@@ -21,11 +21,13 @@ SYS_TXT="${DATA}/runs/duplex_allrwkv_1p5b_v2/march7th_bilingual_sys.txt"
 
 SHARDS="${DATA}/shards/duplex_allrwkv_bilingual_v4"
 OUT="${DATA}/runs/duplex_allrwkv_1p5b_v4"
-REL="${DATA}/runs/duplex_allrwkv_1p5b/release_v2_0p4b"
+REL="${ALL_RWKV_RELEASE_DIR:-${DATA}/runs/duplex_allrwkv_1p5b/release_v4_pure_melflow}"
 
 cd "${WORK}/repo"
 source "${WORK}/.venv/bin/activate"
-mkdir -p "${SHARDS}" "${OUT}"/{stage2_b1,stage2_b2_ortho32,stage3_ctrl} "${REL}" "${WORK}/logs"
+mkdir -p "${SHARDS}" "${OUT}"/{stage2_b1,stage2_b2_ortho8,stage3_ctrl} "${REL}" "${WORK}/logs"
+
+python -c 'from pathlib import Path; from py_duplex.voices import build_persona_system_prompt; p=Path("'"${SYS_TXT}"'"); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(build_persona_system_prompt("march7th"), encoding="utf-8")'
 
 echo "=== [1/5] Unpacking Puff-v2 1.5B W8A16 (.rwkvq) -> Exact BF16 .pth Backbone ==="
 if [ ! -f "${PUFF_BF16}" ]; then
@@ -80,7 +82,7 @@ wait "${P_V2}"
 B1_CSV="${SHARDS}/b1_train_s0.v4cb,${SHARDS}/b1_train_s1.v4cb,${SHARDS}/b1_train_s2.v4cb,${SHARDS}/b1_train_s3.v4cb"
 B2_CSV="${SHARDS}/b2_train_s0.v4cb,${SHARDS}/b2_train_s1.v4cb,${SHARDS}/b2_train_s2.v4cb,${SHARDS}/b2_train_s3.v4cb"
 
-echo "=== [4/5] Parallel GPU 0 (S_content V4 B1 -> B2 Ortho-LoRA r=32 -> W8A16) & GPU 1 (S_ctrl V3 Arbiter) ==="
+echo "=== [4/5] Parallel GPU 0 (S_content V4 B1 -> B2 Ortho-LoRA r=8 -> W8A16) & GPU 1 (S_ctrl V3 Arbiter) ==="
 (
   set -euo pipefail
   export CUDA_VISIBLE_DEVICES=0
@@ -109,23 +111,26 @@ echo "=== [4/5] Parallel GPU 0 (S_content V4 B1 -> B2 Ortho-LoRA r=32 -> W8A16) 
     --init-projector "${OUT}/stage2_b1/content_proj_best.pth" \
     --train-shards "${B2_CSV}" \
     --val-shards "${SHARDS}/b2_val.v4cb" \
-    --out-dir "${OUT}/stage2_b2_ortho32" \
-    --hidden-dim 3072 --stack-k 2 --batch-size 4 --accum-steps 4 --max-seq-len 512 \
-    --epochs 2 --lr 1.6e-4 --nora-rank 32 --adapter-targets all \
+    --out-dir "${OUT}/stage2_b2_ortho8" \
+    --hidden-dim 3072 --stack-k 2 --batch-size 4 --accum-steps 4 --max-seq-len 1024 \
+    --epochs 2 --lr 8.5e-5 --nora-rank 8 --adapter-targets all \
     --lora-init ortho --lr-a-mult 2.0 --adam-eps 1e-10 --nora-fast-bf16
 
-  rm -f "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-merged.pth" "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq"
+  rm -f \
+    "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-merged.pth" \
+    "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq" \
+    "${REL}/content_proj_best.pth" \
+    "${REL}/rwkv7_ear_0p4b_bilingual.safetensors"
   ./build/rwkv-lightning-v1.8.20/rwkv_peft_weight_merge --method nora \
     --model "${PUFF_BF16}" \
-    --adapter "${OUT}/stage2_b2_ortho32/content_nora_best.pth" \
+    --adapter "${OUT}/stage2_b2_ortho8/content_nora_best.pth" \
     --output "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-merged.pth"
   ./build/rwkv-lightning-v1.8.20/rwkv_quantize --format w8a16 \
     "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-merged.pth" \
     "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-w8a16.rwkvq"
-  cp "${OUT}/stage2_b2_ortho32/content_proj_best.pth" "${REL}/content_proj_best.pth"
+  rm -f "${REL}/rwkv7-g1n-1.5b-bilingual-allrwkv-v2-merged.pth"
+  cp "${OUT}/stage2_b2_ortho8/content_proj_best.pth" "${REL}/content_proj_best.pth"
   cp "${EAR_ST}" "${REL}/rwkv7_ear_0p4b_bilingual.safetensors"
-  cp "${DATA}/runs/duplex_allrwkv_1p5b/release/talker_v4_bilingual.pt" "${REL}/talker_v4_bilingual.pt"
-  cp "${DATA}/runs/duplex_allrwkv_1p5b/release/speaker_init_embeds.pt" "${REL}/speaker_init_embeds.pt"
 ) > "${WORK}/logs/v4_gpu0_scontent.log" 2>&1 &
 PID_S2=$!
 
@@ -146,6 +151,7 @@ PID_S2=$!
     --out-dir "${OUT}/stage3_ctrl" \
     --hidden-dim 2048 --miss-rank 0 --epochs 8 --lr 4e-4 \
     --hard-pause-boost 1.5 --asym-tc 0.0 --logit-adj-tau 0.0
+  rm -f "${REL}/ctrl_adapter_best.pth"
   cp "${OUT}/stage3_ctrl/ctrl_adapter_best.pth" "${REL}/ctrl_adapter_best.pth"
 ) > "${WORK}/logs/v4_gpu1_sctrl.log" 2>&1 &
 PID_S3=$!

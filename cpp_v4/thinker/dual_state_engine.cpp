@@ -1098,10 +1098,11 @@ struct DualStateDuplexEngine::Impl {
     wb["indentation"] = "";
     const std::string env = "<tool_response>" + Json::writeString(wb, payload) + "</tool_response>";
     const std::string reminder =
-        "Use the Tool results above to answer directly in March 7th's own natural, varied spoken Chinese "
-        "(do not copy webpage headings or repeat stock openings like '刚帮你查了一下').\n"
+        "Use the Tool results above to answer directly in your active character persona and in the SAME language "
+        "the user just spoke (natural spoken Mandarin for Chinese, natural spoken English for English; do not copy "
+        "webpage headings or repeat stock openings like '刚帮你查了一下').\n"
         "Start with one tone tag ([自然], [轻松], [关切], or [认真]), give 2-3 fluent spoken sentences, "
-        "and never read URLs, Markdown, or raw tool payload aloud. "
+        "and never read URLs, Markdown, parentheses, or raw tool payload aloud. "
         "Call web_fetch or another web_search only if a key fact is still missing.";
     const std::string cont_prompt =
         "\n\nUser: " + clean_chat_text(env + "\n" + reminder) + "\n\nAssistant: <think";

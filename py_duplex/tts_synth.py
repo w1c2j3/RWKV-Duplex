@@ -60,16 +60,27 @@ def _detect_tts_language(text: str) -> str:
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])\s*")
 
 
-def _split_melflow_clauses(clean_txt: str, min_clause_chars: int = 10) -> List[str]:
-    """Splits multi-sentence text into natural prosodic clauses while merging short leading interjections."""
+def _weighted_speech_chars(s: str) -> float:
+    return sum(2.2 if ord(ch) > 127 else 1.0 for ch in s)
+
+
+def _split_melflow_clauses(clean_txt: str, min_clause_chars: int = 24) -> List[str]:
+    """Keeps natural 1-2 sentence conversational replies unified so prosody & breath pauses flow smoothly,
+    splitting multi-sentence paragraphs (`> 72` CJK chars or `> 158` ASCII chars) cleanly at sentence boundaries."""
+    if not _has_speakable_text(clean_txt):
+        return []
+    max_w = 158.4  # ~72 Mandarin Hanzi or ~158 English ASCII chars (~25-30 English words)
+    min_w = float(min_clause_chars) * 2.2
+    if _weighted_speech_chars(clean_txt) <= max_w:
+        return [clean_txt]
     raw_parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(clean_txt) if _has_speakable_text(p)]
     if len(raw_parts) <= 1:
-        return [clean_txt] if _has_speakable_text(clean_txt) else []
+        return [clean_txt]
     merged: List[str] = []
     buf = ""
     for part in raw_parts:
         buf = f"{buf} {part}".strip() if (buf and buf[-1].isascii() and part[0].isascii()) else f"{buf}{part}"
-        if len(buf) >= min_clause_chars:
+        if _weighted_speech_chars(buf) >= min_w:
             merged.append(buf)
             buf = ""
     if buf:
@@ -185,14 +196,14 @@ class AssistantSynth:
         del ck_head
 
         self._rwkv_speaker_ids = dict(SPEAKER_IDS)
-        if arch == "rwkv7_pure_melflow_v6" or "melflow" in ckpt_path.name.lower():
+        if arch in ("rwkv7_pure_melflow_v7", "rwkv7_pure_melflow_v6") or "melflow" in ckpt_path.name.lower():
             from all_rwkv.talker.pure_rwkv_melflow import Rwkv7MelFlowTTS
             from all_rwkv.talker.pure_rwkv_vocos import Rwkv7VocosVocoder
 
             self._is_pure_melflow_v6 = True
             self._is_pure_rwkv_v5 = True
             print(
-                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 MelFlow V6 (`0` Attention, Duration-Aligned) from {ckpt_path} on {device}...",
+                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 MelFlow ({arch or 'V7'}, `0` Attention) from {ckpt_path} on {device}...",
                 flush=True,
             )
             self._rwkv_talker = Rwkv7MelFlowTTS.from_checkpoint(ckpt_path, device=device, dtype=dt)
@@ -289,12 +300,14 @@ class AssistantSynth:
             use_amp = torch.cuda.is_available() and str(self.device).startswith("cuda")
             amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
             with amp_ctx:
-                mel_w = self._rwkv_talker.synthesize_mel(
-                    "你好呀，Nice to meet you!", ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.22, temperature=0.48
+                mel_w, f0_w = self._rwkv_talker.synthesize_mel(
+                    "你好呀，Nice to meet you!", ec, anime_spk_id=aid, return_f0=True
                 )
                 if mel_w.shape[-1] > 1:
-                    _ = self._pure_vocoder.decode_mel(mel_w)
-            ver_tag = "Pure RWKV-7 MelFlow V6 + Pure Vocos iSTFT 24kHz"
+                    _ = self._pure_vocoder.decode_mel(mel_w, f0_hz=f0_w)
+            v_num = getattr(self._rwkv_talker.cfg, "version", 6)
+            p_mode = getattr(self._pure_vocoder.cfg, "phase_mode", "inst_freq")
+            ver_tag = f"Pure RWKV-7 MelFlow V{v_num} + Pure Vocos ({p_mode}) 24kHz"
         else:
             tids = self._rwkv_world_tok.encode("你好呀，Nice to meet you!")[:64]
             pids = text_to_phoneme_ids("你好呀，Nice to meet you!")
@@ -337,12 +350,12 @@ class AssistantSynth:
             use_amp = torch.cuda.is_available() and str(self.device).startswith("cuda")
             amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
             with amp_ctx:
-                mel = self._rwkv_talker.synthesize_mel(
-                    clean_txt, ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.22, temperature=0.48
+                mel, f0_hat = self._rwkv_talker.synthesize_mel(
+                    clean_txt, ec, anime_spk_id=aid, return_f0=True
                 )
                 if mel.shape[-1] <= 1:
                     return np.zeros(0, dtype=np.float32)
-                wav_t = self._pure_vocoder.decode_mel(mel)
+                wav_t = self._pure_vocoder.decode_mel(mel, f0_hz=f0_hat)
             return wav_t.detach().cpu().numpy().astype(np.float32, copy=False)
 
         from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
@@ -629,7 +642,7 @@ class AssistantSynth:
                 if not clauses:
                     return
                 chunk_n = max(1920 * 3, int(self.chunk_size) * 1920)
-                inter_pause = np.zeros(int(0.040 * SR_AUDIO), dtype=np.float32)
+                inter_pause = np.zeros(int(0.140 * SR_AUDIO), dtype=np.float32)
                 raw_parts_v6: List[np.ndarray] = []
                 prev_last_v6: Optional[float] = None
 

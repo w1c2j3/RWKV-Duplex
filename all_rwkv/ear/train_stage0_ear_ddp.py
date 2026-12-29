@@ -433,7 +433,13 @@ def parse_args() -> argparse.Namespace:
     )
     ap.add_argument("--out-dir", type=str, default="checkpoints/stage0_ear_bilingual", help="Output checkpoint dir")
     ap.add_argument("--export-name", type=str, default="rwkv7_ear_bilingual.safetensors")
-    ap.add_argument("--resume", type=str, default="", help="Optional .pt training checkpoint to resume")
+    ap.add_argument("--resume", type=str, default="", help="Optional .pt or .safetensors checkpoint to resume")
+    ap.add_argument(
+        "--vocoder-wav-dirs",
+        type=str,
+        default="",
+        help="Optional comma-separated directories of neural-vocoder .wav files for vocoder-aware distillation",
+    )
 
     ap.add_argument("--batch-size", type=int, default=8, help="Per-GPU batch size")
     ap.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation micro-steps")
@@ -541,15 +547,31 @@ def main() -> int:
     start_step = 0
     best_score = -1e9
     if args.resume and Path(args.resume).is_file():
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
-        raw_sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-        clean_sd = {(k[7:] if k.startswith("module.") else k): v for k, v in raw_sd.items()}
+        res_path = Path(args.resume)
+        if res_path.suffix == ".safetensors":
+            import safetensors.torch
+
+            raw_sd = safetensors.torch.load_file(str(res_path))
+            ckpt = None
+        else:
+            ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+            raw_sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        clean_sd: Dict[str, torch.Tensor] = {}
+        for k, v in raw_sd.items():
+            nk = k[7:] if k.startswith("module.") else k
+            if nk == "ear.arch_version":
+                continue
+            if nk == "ctc.weight":
+                nk = "aux_ctc_head.weight"
+            elif nk == "ctc.bias":
+                nk = "aux_ctc_head.bias"
+            clean_sd[nk] = v
         ear.load_state_dict(clean_sd, strict=False)
-        if not args.reset_schedule:
-            if isinstance(ckpt, dict) and "optimizer" in ckpt:
+        if not args.reset_schedule and isinstance(ckpt, dict):
+            if "optimizer" in ckpt:
                 optimizer.load_state_dict(ckpt["optimizer"])
-            start_step = int(ckpt.get("step", 0)) if isinstance(ckpt, dict) else 0
-            best_score = float(ckpt.get("best_score", -1e9)) if isinstance(ckpt, dict) else -1e9
+            start_step = int(ckpt.get("step", 0))
+            best_score = float(ckpt.get("best_score", -1e9))
         if rank == 0:
             print(
                 f"[stage0_ear] Resumed weights from {args.resume} (reset_schedule={args.reset_schedule}, "
@@ -564,7 +586,8 @@ def main() -> int:
     )
 
     # Dataset discovery + held-out EN/ZH/CS validation splits
-    train_shards, val_shard_map = discover_bilingual_shards(args.data_root)
+    extra_vocoder_dirs = [p.strip() for p in args.vocoder_wav_dirs.split(",") if p.strip()]
+    train_shards, val_shard_map = discover_bilingual_shards(args.data_root, extra_wav_dirs=extra_vocoder_dirs)
     if not train_shards:
         raise RuntimeError(f"No audio shards discovered under --data-root={args.data_root}")
 

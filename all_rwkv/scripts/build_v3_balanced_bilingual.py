@@ -24,12 +24,22 @@ from pathlib import Path
 import random
 import re
 import subprocess
-from typing import Any, Dict, List, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import soundfile as sf
 
 NAS_PREFIX = os.environ.get("ALL_RWKV_LEGACY_PREFIX", "/data/rwkv_speech_all_rwkv/")
 OMNI_RE = re.compile(r"\bomni\b|i am a voice assistant|i'm an ai voice assistant", re.IGNORECASE)
+FAKE_CHECK_RE = re.compile(
+    r"查一下|搜一下|搜索一下|帮你查|先看看今天|Let me search|Let me check|I'll search|I will search",
+    re.IGNORECASE,
+)
+BOT_SLOP_RE = re.compile(
+    r"\bAI assistant\b|\bartificial intelligence\b|\blanguage model\b|\bchatbot\b|\bvoice assistant\b|"
+    r"\bdigital assistant\b|\bvirtual assistant\b|\bFrench-speaking\b|数码好帮手|语音助手|人工智能助手|小助手",
+    re.IGNORECASE,
+)
+TONE_TAG_RE = re.compile(r"^\s*\[(自然|轻松|关切|认真)\]\s*(.*)$", re.DOTALL)
 WAIT_ZH_RE = re.compile(r"(等一下|稍等|等会儿|先别说|先别讲|别说了|停一下|暂停|慢着)")
 REPEAT_ZH_RE = re.compile(r"(再说一遍|没听清|没听全|重复一下|重新说|刚才说什么)")
 WAIT_EN_RE = re.compile(r"\b(wait|hold on|hang on|one second|give me a sec|just a moment|stop talking)\b", re.I)
@@ -270,6 +280,55 @@ def maybe_synth_mandarin_conversational_intents(
     return results
 
 
+def _normalize_teacher_turn(gt: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """Normalizes a `teacher-gen` turn, preserving `<tool_call>` turns and filtering out fake-search / generic-bot replies."""
+    raw = str(gt.get("raw_output", "")).strip()
+    spoken = str(gt.get("spoken_text", "")).strip()
+    if not raw:
+        return None, ""
+    if raw.startswith("<think"):
+        raw = raw[len("<think") :]
+    if "</think>" not in raw:
+        return None, ""
+    is_tc = bool(gt.get("is_tool_call")) or ("<tool_call>" in raw)
+    if is_tc:
+        if "<tool_call>" not in raw:
+            return None, ""
+        if raw.endswith("</tool_call"):
+            raw += ">"
+        elif "</tool_call>" not in raw:
+            raw += "</tool_call>"
+        return raw.rstrip() + "\n\n", ""
+    if not spoken or len(spoken) < 4:
+        return None, ""
+    if FAKE_CHECK_RE.search(spoken) or BOT_SLOP_RE.search(spoken) or OMNI_RE.search(spoken):
+        return None, ""
+    return raw.rstrip() + "\n\n", spoken
+
+
+def _to_confirmed_turn0(base_t: Dict[str, Any], spoken_override: str = "") -> Optional[Dict[str, Any]]:
+    """Formats Turn 0 identically to `DualStateDuplexEngine::replay_confirmed_turn` (`<think></think>[emo]spoken\\n\\n`, `target=''`)."""
+    tgt = str(base_t.get("target", ""))
+    if "<tool_call>" in tgt:
+        return None
+    body = tgt.split("</think>", 1)[1].strip() if "</think>" in tgt else tgt.strip()
+    m = TONE_TAG_RE.match(body)
+    emo = m.group(1) if m else "自然"
+    spoken = spoken_override.strip() or (m.group(2).strip() if m else body)
+    if not spoken or FAKE_CHECK_RE.search(spoken) or BOT_SLOP_RE.search(spoken):
+        return None
+    t0: Dict[str, Any] = {
+        "wav": base_t["wav"],
+        "prefix": "User: ",
+        "mid": f"\n\nAssistant: <think></think>[{emo}]{spoken}\n\n",
+        "target": "",
+    }
+    for k in ("start_s", "end_s", "channel"):
+        if k in base_t:
+            t0[k] = base_t[k]
+    return t0
+
+
 def run_teacher_gen_on_gpus(
     cli_bin: Path,
     model_pth: Path,
@@ -305,8 +364,7 @@ def run_teacher_gen_on_gpus(
             "--model", str(model_pth),
             "--vocab", str(vocab_txt),
             "--sys-prompt-file", str(sys_prompt_file),
-            "--offline-voice-direct",
-            "--max-think-tokens", "72",
+            "--cmix-sparse", "off",
             "--json", str(in_p),
             "--out", str(out_p),
         ]
@@ -326,16 +384,9 @@ def run_teacher_gen_on_gpus(
             orig = by_id.get(obj.get("id"))
             if orig is None or not obj.get("turns"):
                 continue
-            gt = obj["turns"][0]
-            raw = str(gt.get("raw_output", "")).strip()
-            spoken = str(gt.get("spoken_text", "")).strip()
-            if not raw or not spoken or len(spoken) < 4:
+            target, spoken = _normalize_teacher_turn(obj["turns"][0])
+            if target is None:
                 continue
-            if raw.startswith("<think"):
-                raw = raw[len("<think") :]
-            if "</think>" not in raw:
-                continue
-            target = raw.rstrip() + "\n\n"
             turn_entry: Dict[str, Any] = {
                 "wav": orig["wav"],
                 "prefix": "User: ",
@@ -377,6 +428,10 @@ def load_cached_v2_tgen(hot_dir: Path, data_dir: Path) -> List[Dict[str, Any]]:
             key = f"{w}:{r['turns'][0].get('start_s', 0.0)}:{r['turns'][0].get('channel', -1)}"
             if key in seen_w:
                 continue
+            tgt0 = str(r["turns"][0].get("target", ""))
+            body0 = tgt0.split("</think>", 1)[1] if "</think>" in tgt0 else tgt0
+            if "<tool_call>" not in body0 and (FAKE_CHECK_RE.search(body0) or BOT_SLOP_RE.search(body0) or OMNI_RE.search(body0)):
+                continue
             seen_w.add(key)
             r["turns"][0]["wav"] = w
             cached.append(r)
@@ -410,21 +465,15 @@ def load_cached_v2_tgen(hot_dir: Path, data_dir: Path) -> List[Dict[str, Any]]:
                 key = f"{w}:{orig.get('start_s', 0.0)}:{orig.get('channel', -1)}"
                 if key in seen_w:
                     continue
-                gt = obj["turns"][0]
-                raw = str(gt.get("raw_output", "")).strip()
-                spoken = str(gt.get("spoken_text", "")).strip()
-                if not raw or not spoken or len(spoken) < 4:
-                    continue
-                if raw.startswith("<think"):
-                    raw = raw[len("<think") :]
-                if "</think>" not in raw:
+                target, spoken = _normalize_teacher_turn(obj["turns"][0])
+                if target is None:
                     continue
                 seen_w.add(key)
                 te: Dict[str, Any] = {
                     "wav": w,
                     "prefix": "User: ",
                     "mid": "\n\nAssistant: <think",
-                    "target": raw.rstrip() + "\n\n",
+                    "target": target,
                 }
                 if orig.get("start_s", 0.0) > 0.0 or orig.get("end_s", -1.0) > 0.0 or orig.get("channel", -1) >= 0:
                     te["start_s"] = orig.get("start_s", 0.0)
@@ -598,14 +647,16 @@ def main() -> int:
     recovery_zh: List[Dict[str, Any]] = []
     if wait_zh_wavs and zh_tgen_with_spoken:
         for i in range(min(220, len(zh_tgen_with_spoken))):
-            base_t = zh_tgen_with_spoken[i]["turns"][0]
+            t0_conf = _to_confirmed_turn0(zh_tgen_with_spoken[i]["turns"][0], zh_tgen_with_spoken[i].get("spoken_reply", ""))
+            if t0_conf is None:
+                continue
             w_wait = wait_zh_wavs[i % len(wait_zh_wavs)]
             w_rep = WAIT_TARGETS_ZH[i % len(WAIT_TARGETS_ZH)]
             # Both 2-turn (interrupting previous topic -> stop politely) and 1-turn direct wait
             recovery_zh.append({
                 "mode": 1,
                 "turns": [
-                    dict(base_t),
+                    t0_conf,
                     {"wav": w_wait, "prefix": "User: ", "mid": "\n\nAssistant: <think", "target": w_rep},
                 ],
                 "lang": "zh",
@@ -621,14 +672,16 @@ def main() -> int:
     if repeat_zh_wavs and zh_tgen_with_spoken:
         for i in range(min(220, len(zh_tgen_with_spoken))):
             item = zh_tgen_with_spoken[(i + 77) % len(zh_tgen_with_spoken)]
-            base_t = item["turns"][0]
             spoken_prev = item["spoken_reply"]
+            t0_conf = _to_confirmed_turn0(item["turns"][0], spoken_prev)
+            if t0_conf is None:
+                continue
             w_rep_wav = repeat_zh_wavs[i % len(repeat_zh_wavs)]
             rep_target = f">清晰重新复述</think>[自然]好的，我重新说一遍，{spoken_prev}\n\n"
             recovery_zh.append({
                 "mode": 1,
                 "turns": [
-                    dict(base_t),
+                    t0_conf,
                     {"wav": w_rep_wav, "prefix": "User: ", "mid": "\n\nAssistant: <think", "target": rep_target},
                 ],
                 "lang": "zh",
@@ -650,15 +703,22 @@ def main() -> int:
                 ok = True
                 for t in r["turns"]:
                     t["wav"] = rewrite_path(t.get("wav", ""), data)
-                    if (t["wav"] and not Path(t["wav"]).is_file()) or OMNI_RE.search(t.get("target", "")):
+                    tgt = t.get("target", "")
+                    body = tgt.split("</think>", 1)[1] if "</think>" in tgt else tgt
+                    is_tc = "<tool_call>" in body
+                    if (
+                        (t["wav"] and not Path(t["wav"]).is_file())
+                        or OMNI_RE.search(body)
+                        or (not is_tc and (FAKE_CHECK_RE.search(body) or BOT_SLOP_RE.search(body)))
+                    ):
                         ok = False
                         break
                 if not ok:
                     continue
                 if "voiceassistant_400k" in src or "va400k" in src:
-                    va_keep.append(r)
-                else:
-                    other_keep.append(r)
+                    # Drop generic VoiceAssistant-400K chatbot targets ("Hi! I'm an AI assistant...")
+                    continue
+                other_keep.append(r)
         rng.shuffle(va_keep)
         return other_keep + va_keep[:va_cap]
 

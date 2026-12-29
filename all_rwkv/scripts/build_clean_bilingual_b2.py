@@ -18,10 +18,19 @@ from pathlib import Path
 import random
 import re
 import subprocess
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 NAS_PREFIX = os.environ.get("ALL_RWKV_LEGACY_PREFIX", "/data/rwkv_speech_all_rwkv/")
 OMNI_RE = re.compile(r"\bomni\b|i am a voice assistant|i'm an ai voice assistant", re.IGNORECASE)
+FAKE_CHECK_RE = re.compile(
+    r"查一下|搜一下|搜索一下|帮你查|先看看今天|Let me search|Let me check|I'll search|I will search",
+    re.IGNORECASE,
+)
+BOT_SLOP_RE = re.compile(
+    r"\bAI assistant\b|\bartificial intelligence\b|\blanguage model\b|\bchatbot\b|\bvoice assistant\b|"
+    r"\bdigital assistant\b|\bvirtual assistant\b|\bFrench-speaking\b|数码好帮手|语音助手|人工智能助手|小助手",
+    re.IGNORECASE,
+)
 WAIT_REPLIES_ZH = (
     ">用户让我先停下</think>[自然]好的，那我先安静听你说。\n\n",
     ">礼貌暂停播报</think>[自然]好嘞，我先停下不说了，有需要随时叫我。\n\n",
@@ -52,6 +61,32 @@ def load_rewritten_b1(src_jsonl: Path, data_dir: Path) -> List[Dict[str, Any]]:
     return out
 
 
+def _normalize_teacher_target(gt: Dict[str, Any]) -> Optional[str]:
+    """Validates and normalizes a `teacher-gen` turn, keeping real `<tool_call>` turns and rejecting fake searches / bot slop."""
+    raw = str(gt.get("raw_output", "")).strip()
+    if not raw:
+        return None
+    if raw.startswith("<think"):
+        raw = raw[len("<think") :]
+    if "</think>" not in raw:
+        return None
+    is_tc = bool(gt.get("is_tool_call")) or ("<tool_call>" in raw)
+    if is_tc:
+        if "<tool_call>" not in raw:
+            return None
+        if raw.endswith("</tool_call"):
+            raw += ">"
+        elif "</tool_call>" not in raw:
+            raw += "</tool_call>"
+        return raw.rstrip() + "\n\n"
+    spoken = str(gt.get("spoken_text", "")).strip()
+    if not spoken or len(spoken) < 4:
+        return None
+    if FAKE_CHECK_RE.search(spoken) or BOT_SLOP_RE.search(spoken) or OMNI_RE.search(spoken):
+        return None
+    return raw.rstrip() + "\n\n"
+
+
 def run_parallel_teacher_gen(
     cli_bin: Path,
     model_pth: Path,
@@ -59,13 +94,15 @@ def run_parallel_teacher_gen(
     sys_prompt_file: Path,
     candidates: List[Dict[str, Any]],
     work_dir: Path,
-    gpus: Tuple[int, int] = (0, 1),
+    gpus: Sequence[int] = (0, 1),
 ) -> List[Dict[str, Any]]:
     work_dir.mkdir(parents=True, exist_ok=True)
     shards = [candidates[i :: len(gpus)] for i in range(len(gpus))]
     procs: List[Tuple[subprocess.Popen, Path, List[Dict[str, Any]]]] = []
 
     for idx, (gpu_id, items) in enumerate(zip(gpus, shards)):
+        if not items:
+            continue
         in_p = work_dir / f"tgen_in_{idx}.jsonl"
         out_p = work_dir / f"tgen_out_{idx}.jsonl"
         with open(in_p, "w", encoding="utf-8") as f:
@@ -83,8 +120,7 @@ def run_parallel_teacher_gen(
             "--model", str(model_pth),
             "--vocab", str(vocab_txt),
             "--sys-prompt-file", str(sys_prompt_file),
-            "--offline-voice-direct",
-            "--max-think-tokens", "72",
+            "--cmix-sparse", "off",
             "--json", str(in_p),
             "--out", str(out_p),
         ]
@@ -104,16 +140,9 @@ def run_parallel_teacher_gen(
             orig = by_id.get(obj.get("id"))
             if orig is None or not obj.get("turns"):
                 continue
-            gt = obj["turns"][0]
-            raw = str(gt.get("raw_output", "")).strip()
-            spoken = str(gt.get("spoken_text", "")).strip()
-            if not raw or not spoken or len(spoken) < 4:
+            target = _normalize_teacher_target(obj["turns"][0])
+            if target is None:
                 continue
-            if raw.startswith("<think"):
-                raw = raw[len("<think") :]
-            if "</think>" not in raw:
-                continue
-            target = raw.rstrip() + "\n\n"
             turn_entry: Dict[str, Any] = {
                 "wav": orig["wav"],
                 "prefix": "User: ",
@@ -141,12 +170,14 @@ def main() -> int:
     ap.add_argument("--model-pth", type=Path, required=True)
     ap.add_argument("--vocab-txt", type=Path, required=True)
     ap.add_argument("--sys-prompt-file", type=Path, required=True)
+    ap.add_argument("--gpus", type=str, default="0,1", help="Comma-separated GPU IDs for teacher-gen")
     ap.add_argument("--seed", type=int, default=20261227)
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
     hot = args.hot_dir
     data = args.data_dir
+    gpu_ids = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
 
     # 1. Fix all NAS paths in B1 train & val and build stratified 2,400-utt B1 val
     b1_train = load_rewritten_b1(hot / "manifest_b1_train.jsonl", data)
@@ -231,7 +262,7 @@ def main() -> int:
         sys_prompt_file=args.sys_prompt_file,
         candidates=all_tgen_in,
         work_dir=hot / "tgen_work",
-        gpus=(0, 1),
+        gpus=gpu_ids,
     )
 
     val_wavs = {r["wav"] for r in b1_val}
@@ -258,15 +289,22 @@ def main() -> int:
                 ok = True
                 for t in r["turns"]:
                     t["wav"] = rewrite_path(t.get("wav", ""), data)
-                    if not Path(t["wav"]).is_file() or OMNI_RE.search(t.get("target", "")):
+                    tgt = t.get("target", "")
+                    body = tgt.split("</think>", 1)[1] if "</think>" in tgt else tgt
+                    is_tc = "<tool_call>" in body
+                    if (
+                        not Path(t["wav"]).is_file()
+                        or OMNI_RE.search(body)
+                        or (not is_tc and (FAKE_CHECK_RE.search(body) or BOT_SLOP_RE.search(body)))
+                    ):
                         ok = False
                         break
                 if not ok:
                     continue
                 if "voiceassistant_400k" in src or "va400k" in src:
-                    va_keep.append(r)
-                else:
-                    other_keep.append(r)
+                    # Drop generic VoiceAssistant-400K chatbot targets ("Hi! I'm an AI assistant...")
+                    continue
+                other_keep.append(r)
             else:
                 r["wav"] = rewrite_path(r.get("wav", ""), data)
                 if Path(r["wav"]).is_file():

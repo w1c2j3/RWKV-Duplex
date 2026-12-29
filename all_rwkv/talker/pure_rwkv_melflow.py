@@ -1,28 +1,28 @@
-"""100% Pure RWKV-7 Monotonic Duration-Aligned Flow-Matching Mel TTS (`Rwkv7MelFlowTTS`).
+"""100% Pure RWKV-7 Segmental Pitch-Conditioned Flow-Matching Mel TTS (`Rwkv7MelFlowTTS` V7).
 
 Zero Self-Attention, Zero Cross-Attention, Zero Discrete-RVQ Fine-Codebook Jitter,
 Zero Early-EOS Truncation, Zero Borrowed External Weights, Zero `qwen_tts`/`transformers` Imports:
-  1. `sanitize_tts_text`: Strips all emojis, dingbats, Markdown, and non-speakable symbols so
-     no emoji or malformed punctuation can trigger breath gasps or pronunciation glitches.
-  2. `PureRwkvPhonemeBiEncoder` (6L Bidirectional Pure `RWKV-7` + `ConvNeXt1d`, `0` Attention):
-     Encodes bilingual Mandarin Pinyin (with tone sandhi) + English Stressed ARPAbet phonemes.
-  3. Exact Monotonic Alignment Search (`MAS`, compiled C++ OpenMP DP with pure-PyTorch fallback) +
-     `PureRwkvDurationPredictor` (3L Bidirectional Pure `RWKV-7`):
-     Aligns every single phoneme `0 .. L-1` strictly monotonically (`dur_i >= 1`), guaranteeing
-     1:1 frame-to-phoneme conditioning with ZERO long-sentence memory decay and ZERO truncation!
-  4. `PureRwkvFlowUNet` (12L AdaLN-Zero Bidirectional Pure `RWKV-7` + U-Net long skip connections):
-     Optimal-Transport Conditional Flow Matching (`OT-CFM`) from Gaussian source conditioned on
-     `[x_t, mu_aligned, h_aligned, intra_phoneme_pos_feat, spk_embed]` -> crisp `100-bin Log-Mel`
-     at `93.75 Hz` (`24 kHz / hop 256`) in `8` ODE steps (`~16 ms` per sentence on RTX 4090 D).
+  1. `text_to_segmental_phonemes` (V7): True time-occupying acoustic segments `(seg_ids, tone_mods, wb_flags)`
+     with simultaneous Mandarin lexical tone + apical vowel distinction (`[ɿ]` vs `[ʅ]` vs `[i]`),
+     ZERO mid-vowel `T_*` MAS split, ZERO dummy `I_zero` segments, and ZERO `<wb>` English inter-word gaps!
+  2. `PureRwkvDurationPredictor` + `PureRwkvPitchEnergyPredictor` (Bidirectional Pure `RWKV-7`, `0` Attention):
+     Predicts natural phoneme durations (including real breath pauses) and continuous frame-level
+     `log-F0 + Voiced/Unvoiced + Log-Energy` contours with explicit F0 slope/velocity supervision!
+  3. `PureRwkvFramePriorRefiner` (2L Bidirectional Pure `RWKV-7 + ConvNeXt1d`):
+     Produces smooth, coarticulated, pitch-tracking frame-level Mel priors `mu_frame [B, T, 100]`
+     with ZERO phoneme-boundary step-function staircasing!
+  4. `PureRwkvFlowUNet` (12L AdaLN-Zero Bidirectional Pure `RWKV-7` + 2D Axial Frequency-Time `Conv2d(3, 7)`):
+     Standard Gaussian-Source OT-CFM (`x_0 ~ N(0, I)`) with True Full-Conditioning Classifier-Free Guidance
+     and Frequency-Gradient Harmonic Comb Valley Loss (`|∇_f x1_hat - ∇_f y_mel|`).
+  5. Retains full backward compatibility with legacy V6 checkpoints (`cfg.version == 6`).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -30,37 +30,70 @@ import torch.nn.functional as F
 
 from all_rwkv.talker.g2p_bilingual import (
     ID2TOK,
+    N_TONE_STRESS_MODS,
     VOCAB_SIZE as BILINGUAL_PHONEME_VOCAB_SIZE,
     text_to_phoneme_ids,
+    text_to_segmental_phonemes,
 )
 from all_rwkv.talker.pure_rwkv_talker import PureRWKV7ChannelMix, PureRWKV7TimeMix, SPEAKER_IDS
-from all_rwkv.talker.pure_rwkv_vocos import PureBiRWKV7SpectralBlock, flip_valid_lengths
+from all_rwkv.talker.pure_rwkv_vocos import (
+    F0_LOG_MEAN,
+    F0_LOG_STD,
+    PureBiRWKV7SpectralBlock,
+    flip_valid_lengths,
+)
 
 _EMO_PREFIX_RE = re.compile(r"^\s*(?:\[[^\]\n]{1,12}\]|【[^】\n]{1,12}】)\s*")
 _NON_SPEAKABLE_SYM_RE = re.compile(
-    r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe00-\ufe0f\u200b-\u200f\u2028-\u202f`*_#~^|\\<>]+"
+    r"[\U00010000-\U0010ffff\u2600-\u27bf\ufe00-\ufe0f\u200b-\u200f\u2028-\u202f`*_#~^|\\<>\"“”„‟「」『』《》〈〉]+"
 )
 _MULTI_PUNCT_RE = re.compile(r"([。！？!?.,，；;：:…])\1+")
+_LEAD_PUNCT_RE = re.compile(r"^[\s。！？!?.,，、；;：:…]+")
 _CJK_CHECK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+ENERGY_MEAN: float = -3.2
+ENERGY_STD: float = 1.6
+
+
+def _build_tok_mas_kind() -> torch.Tensor:
+    """0 = vowel/syllable nucleus, 1 = consonant, 2 = pause/boundary token."""
+    kinds = torch.zeros((BILINGUAL_PHONEME_VOCAB_SIZE,), dtype=torch.long)
+    pause_toks = {"<pad>", "<bos>", "<eos>", "<sep>", "<wb>", ",", ".", "!", "?", ";", ":", "…", "-", " "}
+    for idx in range(BILINGUAL_PHONEME_VOCAB_SIZE):
+        tk = ID2TOK.get(idx, "")
+        if tk in pause_toks or tk.startswith("<pause") or tk == "<breath>":
+            kinds[idx] = 2
+        elif tk.startswith("I_") or (tk.startswith("E_") and not tk[-1:].isdigit()):
+            kinds[idx] = 1
+        else:
+            kinds[idx] = 0
+    return kinds
 
 
 def sanitize_tts_text(text: str) -> str:
-    """Cleans emojis, Markdown, and non-speakable symbols so every token maps cleanly to speech."""
+    """Cleans emojis, quotes, Markdown, and non-speakable symbols so every token maps cleanly to speech."""
     s = str(text or "").strip()
     while True:
         ns = _EMO_PREFIX_RE.sub("", s)
         if ns == s:
             break
         s = ns
+    s = s.replace("...", "，").replace("……", "，")
     s = s.replace("～", "。").replace("~", ". ").replace("—", "，").replace("–", ", ")
     s = _NON_SPEAKABLE_SYM_RE.sub("", s)
+    s = re.sub(r"(?<![A-Za-z])['‘’]|['‘’](?![A-Za-z])", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     s = _MULTI_PUNCT_RE.sub(r"\1", s)
+    s = re.sub(r"([！？!?。.;；:：])[。.,，、；;：:…]+", r"\1", s)
+    s = re.sub(r"[，,、]+[。！？!?.]", lambda m: m.group(0)[-1], s)
+    s = _LEAD_PUNCT_RE.sub("", s).strip()
     if not s:
         return ""
     if s[-1] not in "。！？!?.":
-        if s[-1] in "，,、；;：:":
-            s = s[:-1]
+        if s[-1] in "，,、；;：:…":
+            s = s[:-1].strip()
+        if not s:
+            return ""
         s = s + ("。" if _CJK_CHECK_RE.search(s) else ".")
     return s
 
@@ -107,7 +140,6 @@ torch::Tensor mas_durations_cpu(
             continue;
         }
         if (T <= L) {
-            // Degenerate ultra-short clip fallback: assign 1 frame to first T-1 phonemes and rest to last
             for (int64_t i = 0; i < std::min(L, T); ++i) out_b[i] = 1;
             continue;
         }
@@ -187,7 +219,6 @@ def monotonic_align_durations(log_p: torch.Tensor, l_lens: torch.Tensor, t_lens:
         durs_cpu = ext.mas_durations_cpu(log_p.detach().float().cpu(), l_lens.detach().cpu(), t_lens.detach().cpu())
         return durs_cpu.to(device=log_p.device, dtype=torch.long)
 
-    # Pure-PyTorch fallback if C++ compiler is unavailable
     lp = log_p.detach().float().cpu()
     B, L_max, T_max = lp.shape
     durs = torch.zeros((B, L_max), dtype=torch.long)
@@ -233,10 +264,7 @@ def expand_durations_to_frames(
     dur: torch.Tensor,
     t_max: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized `O(B * T)` GPU frame expansion (`0` loops, preserves backward grad into `h_ph` and `mu_ph`!).
-
-    Returns `(h_aligned [B, T, D], mu_aligned [B, T, M], pos_feat [B, T, 4], frame_mask [B, T, 1])`.
-    """
+    """Vectorized `O(B * T)` GPU frame expansion (`0` loops, preserves backward grad into `h_ph` and `mu_ph`)."""
     B, L, D = h_ph.shape
     M = mu_ph.shape[-1]
     dev = h_ph.device
@@ -266,7 +294,7 @@ def expand_durations_to_frames(
 
 
 # ---------------------------------------------------------------------------
-# 2. Pure RWKV-7 Duration Predictor & AdaLN-Zero Bidirectional Flow U-Net
+# 2. Pure RWKV-7 Duration, Pitch/Energy, Smooth Frame Prior & 2D Flow U-Net
 # ---------------------------------------------------------------------------
 
 class SinusoidalTimeEmb(nn.Module):
@@ -275,7 +303,6 @@ class SinusoidalTimeEmb(nn.Module):
         self.dim = dim
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
-        """`t`: `[B]` float in `[0, 1]` -> `[B, dim]`."""
         half = self.dim // 2
         freqs = torch.exp(-math.log(10000.0) * torch.arange(half, device=t.device, dtype=torch.float32) / max(1, half - 1))
         args = t.float().unsqueeze(-1) * 1000.0 * freqs.unsqueeze(0)
@@ -298,13 +325,12 @@ class PureRwkvDurationPredictor(nn.Module):
             nn.GELU(),
             nn.Linear(dur_dim // 2, 1),
         )
-        for i, blk in enumerate(self.blocks):
+        for blk in self.blocks:
             blk.init_from_scratch(n_layers)
         nn.init.normal_(self.out_head[2].weight, 0.0, 0.02)
-        nn.init.constant_(self.out_head[2].bias, 1.8)  # ~5 frames initial duration @ 93.75 Hz
+        nn.init.constant_(self.out_head[2].bias, 1.8)
 
     def forward(self, h_cond: torch.Tensor, l_lens: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """`h_cond`: `[B, L, D]` -> `log_dur [B, L]` (`log(1 + dur_frames)`)."""
         B, L, _ = h_cond.shape
         mask_bt1 = None
         if l_lens is not None:
@@ -320,13 +346,101 @@ class PureRwkvDurationPredictor(nn.Module):
         return out
 
 
-class PureRwkvAdaFlowBlock(nn.Module):
-    """AdaLN-Modulated Bidirectional Pure RWKV-7 + ConvNeXt1d Flow Vector-Field Block (`0` Attention)."""
+class PureRwkvPitchEnergyPredictor(nn.Module):
+    """3-Layer Frame-Level Bidirectional Pure RWKV-7 Continuous `log-F0 + UV + Energy` Predictor (`0` Attention)."""
 
-    def __init__(self, layer_id: int, dim: int = 512, head_size: int = 64) -> None:
+    def __init__(self, in_dim: int = 512, pe_dim: int = 384, n_layers: int = 3) -> None:
+        super().__init__()
+        self.in_proj = nn.Linear(in_dim + 4, pe_dim)
+        self.spk_proj = nn.Linear(in_dim, pe_dim)
+        self.blocks = nn.ModuleList([
+            PureBiRWKV7SpectralBlock(i, dim=pe_dim, head_size=64, conv_mult=2)
+            for i in range(n_layers)
+        ])
+        self.out_ln = nn.LayerNorm(pe_dim)
+        self.out_head = nn.Linear(pe_dim, 3)  # [log_f0_norm, uv_logit, energy_norm]
+        for blk in self.blocks:
+            blk.init_from_scratch(n_layers)
+        nn.init.normal_(self.out_head.weight, 0.0, 0.015)
+        nn.init.zeros_(self.out_head.bias)
+
+    def forward(
+        self,
+        h_aligned: torch.Tensor,
+        pos_feat: torch.Tensor,
+        spk_e: torch.Tensor,
+        t_lens: Optional[torch.Tensor] = None,
+        mask_bt1: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x = self.in_proj(torch.cat([h_aligned, pos_feat], dim=-1)) + self.spk_proj(spk_e).unsqueeze(1)
+        vf, vb = None, None
+        for blk in self.blocks:
+            x, vf, vb = blk(x, vf, vb, lengths=t_lens, mask_bt1=mask_bt1)
+        with torch.amp.autocast("cuda", enabled=False):
+            h_f = F.layer_norm(x.float(), (x.shape[-1],), self.out_ln.weight.float(), self.out_ln.bias.float(), self.out_ln.eps)
+            out = F.linear(h_f, self.out_head.weight.float(), self.out_head.bias.float())
+            log_f0_n = out[..., 0].clamp(-4.5, 4.5)
+            uv_logit = out[..., 1].clamp(-12.0, 12.0)
+            energy_n = out[..., 2].clamp(-4.5, 4.5)
+            if mask_bt1 is not None:
+                m2 = mask_bt1.squeeze(-1).float()
+                log_f0_n = log_f0_n * m2
+                energy_n = energy_n * m2
+        return log_f0_n, uv_logit, energy_n
+
+
+class PureRwkvFramePriorRefiner(nn.Module):
+    """2-Layer Smooth Coarticulated Frame-Level Mel Prior Refiner (`0` Attention, eliminates step-function staircasing!)."""
+
+    def __init__(self, in_dim: int = 512, ref_dim: int = 384, n_mels: int = 100, n_layers: int = 2) -> None:
+        super().__init__()
+        self.in_proj = nn.Linear(in_dim + n_mels + 4, ref_dim)
+        self.pe_proj = nn.Linear(in_dim, ref_dim)
+        self.spk_proj = nn.Linear(in_dim, ref_dim)
+        self.blocks = nn.ModuleList([
+            PureBiRWKV7SpectralBlock(i, dim=ref_dim, head_size=64, conv_mult=2)
+            for i in range(n_layers)
+        ])
+        self.out_ln = nn.LayerNorm(ref_dim)
+        self.out_head = nn.Linear(ref_dim, n_mels)
+        for blk in self.blocks:
+            blk.init_from_scratch(n_layers)
+        nn.init.zeros_(self.out_head.weight)
+        nn.init.zeros_(self.out_head.bias)
+
+    def forward(
+        self,
+        mu_step: torch.Tensor,
+        h_aligned: torch.Tensor,
+        pe_emb: torch.Tensor,
+        pos_feat: torch.Tensor,
+        spk_e: torch.Tensor,
+        t_lens: Optional[torch.Tensor] = None,
+        mask_bt1: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        x = (
+            self.in_proj(torch.cat([h_aligned, mu_step, pos_feat], dim=-1))
+            + self.pe_proj(pe_emb)
+            + self.spk_proj(spk_e).unsqueeze(1)
+        )
+        vf, vb = None, None
+        for blk in self.blocks:
+            x, vf, vb = blk(x, vf, vb, lengths=t_lens, mask_bt1=mask_bt1)
+        delta_mu = self.out_head(self.out_ln(x))
+        mu_smooth = mu_step + delta_mu
+        if mask_bt1 is not None:
+            mu_smooth = mu_smooth * mask_bt1
+        return mu_smooth
+
+
+class PureRwkvAdaFlowBlock(nn.Module):
+    """AdaLN-Modulated Bidirectional Pure RWKV-7 + ConvNeXt1d + Optional 2D Spectral-Temporal Conv2d Block."""
+
+    def __init__(self, layer_id: int, dim: int = 512, head_size: int = 64, use_2d_freq_conv: bool = False) -> None:
         super().__init__()
         self.layer_id = layer_id
         self.dim = dim
+        self.use_2d_freq_conv = use_2d_freq_conv
         self.ln1 = nn.LayerNorm(dim, elementwise_affine=False)
         self.att_fwd = PureRWKV7TimeMix(layer_id, dim, head_size=head_size)
         self.att_bwd = PureRWKV7TimeMix(layer_id, dim, head_size=head_size)
@@ -337,10 +451,17 @@ class PureRwkvAdaFlowBlock(nn.Module):
         self.cn_pw2 = nn.Linear(dim * 2, dim)
         self.cn_gamma = nn.Parameter(torch.full((dim,), 0.1))
 
+        if use_2d_freq_conv:
+            # Reshape `[B, T, 512] -> [B, 16, T, 32]` so `k_f=7` slides directly across log-frequency bins!
+            self.f2d_ch = 16
+            self.f2d_bins = dim // self.f2d_ch
+            self.f2d_dw = nn.Conv2d(self.f2d_ch, self.f2d_ch, kernel_size=(3, 7), padding=(1, 3), groups=self.f2d_ch)
+            self.f2d_pw = nn.Conv2d(self.f2d_ch, self.f2d_ch, kernel_size=1)
+            self.f2d_gamma = nn.Parameter(torch.full((dim,), 0.08))
+
         self.ln2 = nn.LayerNorm(dim, elementwise_affine=False)
         self.ffn = PureRWKV7ChannelMix(layer_id, dim, dim * 3)
 
-        # AdaLN-Zero 6-way modulation from `(time_emb + spk_emb)`
         self.ada_lin = nn.Sequential(
             nn.SiLU(),
             nn.Linear(dim, dim * 6),
@@ -356,9 +477,13 @@ class PureRwkvAdaFlowBlock(nn.Module):
         nn.init.zeros_(self.cn_pw1.bias)
         nn.init.normal_(self.cn_pw2.weight, 0.0, 0.01)
         nn.init.zeros_(self.cn_pw2.bias)
+        if self.use_2d_freq_conv:
+            nn.init.normal_(self.f2d_dw.weight, 0.0, 0.02)
+            nn.init.zeros_(self.f2d_dw.bias)
+            nn.init.normal_(self.f2d_pw.weight, 0.0, 0.01)
+            nn.init.zeros_(self.f2d_pw.bias)
         nn.init.zeros_(self.ada_lin[1].weight)
         nn.init.zeros_(self.ada_lin[1].bias)
-        # Initialize residual gates near 1.0 so deep RWKV recurrence flows immediately while shift/scale start at 0
         with torch.no_grad():
             d = self.dim
             self.ada_lin[1].bias[2 * d : 3 * d].fill_(1.0)
@@ -388,6 +513,14 @@ class PureRwkvAdaFlowBlock(nn.Module):
         y = self.dwconv(x.transpose(1, 2)).transpose(1, 2)
         y = self.cn_pw2(F.gelu(self.cn_pw1(self.cn_norm(y))))
         x = x + y * self.cn_gamma.to(y.dtype)
+
+        if self.use_2d_freq_conv:
+            B, T, _ = x.shape
+            z2 = x.view(B, T, self.f2d_ch, self.f2d_bins).permute(0, 2, 1, 3).contiguous()
+            z2 = self.f2d_pw(F.gelu(self.f2d_dw(z2)))
+            z_flat = z2.permute(0, 2, 1, 3).contiguous().view(B, T, self.dim)
+            x = x + z_flat * self.f2d_gamma.to(z_flat.dtype)
+
         if mask_bt1 is not None:
             x = x * mask_bt1
 
@@ -401,22 +534,35 @@ class PureRwkvAdaFlowBlock(nn.Module):
 
 @dataclass
 class PureMelFlowConfig:
+    version: int = 7
     phoneme_vocab_size: int = BILINGUAL_PHONEME_VOCAB_SIZE
+    n_tone_mods: int = N_TONE_STRESS_MODS
+    n_wb_flags: int = 3
     n_mels: int = 100
     n_anime_speakers: int = 8
     enc_dim: int = 512
     enc_layers: int = 6
     dur_dim: int = 384
     dur_layers: int = 3
+    pe_dim: int = 384
+    pe_layers: int = 3
+    prior_ref_dim: int = 384
+    prior_ref_layers: int = 2
     flow_dim: int = 512
-    flow_layers: int = 12  # Must be even for U-Net skip connections
+    flow_layers: int = 12
     head_size: int = 64
     sigma_min: float = 1.0e-4
-    cfg_drop_prob: float = 0.10
+    cfg_drop_prob: float = 0.12
+    use_segmental_g2p: bool = True
+    use_pitch_energy: bool = True
+    use_frame_prior_refiner: bool = True
+    use_2d_freq_conv: bool = True
+    gaussian_source_cfg: bool = False
+    use_grad_ckpt: bool = False
 
 
 class Rwkv7MelFlowTTS(nn.Module):
-    """100% Pure RWKV-7 Monotonic Duration-Aligned Flow-Matching Mel Acoustic Model (`0` Attention, `0` Borrowed)."""
+    """100% Pure RWKV-7 Monotonic Duration & Pitch-Aligned Flow-Matching Mel Acoustic Model (`0` Attention)."""
 
     def __init__(self, cfg: PureMelFlowConfig = PureMelFlowConfig()) -> None:
         super().__init__()
@@ -426,8 +572,11 @@ class Rwkv7MelFlowTTS(nn.Module):
         F_D = cfg.flow_dim
         M = cfg.n_mels
 
-        # 1. Phoneme Embedding + 6L Bidirectional Pure RWKV-7 Encoder
+        # 1. Phoneme + Simultaneous Tone/Stress/Apical + Word-Boundary Encoder
         self.ph_emb = nn.Embedding(cfg.phoneme_vocab_size, D, padding_idx=0)
+        if cfg.use_segmental_g2p:
+            self.tone_emb = nn.Embedding(cfg.n_tone_mods, D)
+            self.wb_emb = nn.Embedding(cfg.n_wb_flags, D)
         self.enc_blocks = nn.ModuleList([
             PureBiRWKV7SpectralBlock(i, dim=D, head_size=cfg.head_size)
             for i in range(cfg.enc_layers)
@@ -444,7 +593,7 @@ class Rwkv7MelFlowTTS(nn.Module):
         )
         self.anime_spk_delta = nn.Embedding(cfg.n_anime_speakers + 1, D, padding_idx=0)
 
-        # 3. Phoneme-Level Mel Prior Head & Duration Predictor
+        # 3. Phoneme-Level MAS Anchor Prior & Duration Predictor
         self.prior_head = nn.Sequential(
             nn.LayerNorm(D),
             nn.Linear(D, D),
@@ -453,7 +602,23 @@ class Rwkv7MelFlowTTS(nn.Module):
         )
         self.dur_predictor = PureRwkvDurationPredictor(in_dim=D, dur_dim=cfg.dur_dim, n_layers=cfg.dur_layers)
 
-        # 4. 12-Layer U-Net Pure RWKV-7 OT-CFM Vector-Field Estimator
+        # 4. V7 Frame-Level Continuous Pitch/UV/Energy Predictor & Smooth Coarticulated Frame Prior Refiner
+        if cfg.use_pitch_energy:
+            self.pe_predictor = PureRwkvPitchEnergyPredictor(in_dim=D, pe_dim=cfg.pe_dim, n_layers=cfg.pe_layers)
+            self.pe_cond_mlp = nn.Sequential(
+                nn.Linear(4, D),
+                nn.SiLU(),
+                nn.Linear(D, D),
+            )
+            self.null_pe = nn.Parameter(torch.randn(1, 1, D) * 0.02)
+            self.flow_pe_proj = nn.Linear(D, F_D)
+
+        if cfg.use_frame_prior_refiner:
+            self.frame_prior_refiner = PureRwkvFramePriorRefiner(
+                in_dim=D, ref_dim=cfg.prior_ref_dim, n_mels=M, n_layers=cfg.prior_ref_layers
+            )
+
+        # 5. 12-Layer 2D-Enhanced U-Net Pure RWKV-7 OT-CFM Vector-Field Estimator
         self.null_h = nn.Parameter(torch.randn(1, 1, D) * 0.02)
         self.null_mu = nn.Parameter(torch.zeros(1, 1, M))
         self.null_spk = nn.Parameter(torch.randn(1, D) * 0.02)
@@ -473,7 +638,7 @@ class Rwkv7MelFlowTTS(nn.Module):
         )
 
         self.flow_blocks = nn.ModuleList([
-            PureRwkvAdaFlowBlock(i, dim=F_D, head_size=cfg.head_size)
+            PureRwkvAdaFlowBlock(i, dim=F_D, head_size=cfg.head_size, use_2d_freq_conv=cfg.use_2d_freq_conv)
             for i in range(cfg.flow_layers)
         ])
         n_half = cfg.flow_layers // 2
@@ -481,6 +646,7 @@ class Rwkv7MelFlowTTS(nn.Module):
         self.flow_out_ln = nn.LayerNorm(F_D, elementwise_affine=False)
         self.flow_out_ada = nn.Sequential(nn.SiLU(), nn.Linear(F_D, F_D * 2))
         self.flow_out_head = nn.Linear(F_D, M)
+        self.register_buffer("tok_mas_kind", _build_tok_mas_kind(), persistent=False)
 
         self.init_parameters()
 
@@ -488,6 +654,9 @@ class Rwkv7MelFlowTTS(nn.Module):
         nn.init.normal_(self.ph_emb.weight, 0.0, 0.02)
         with torch.no_grad():
             self.ph_emb.weight[0].zero_()
+        if self.cfg.use_segmental_g2p:
+            nn.init.normal_(self.tone_emb.weight, 0.0, 0.02)
+            nn.init.normal_(self.wb_emb.weight, 0.0, 0.015)
         for blk in self.enc_blocks:
             blk.init_from_scratch(self.cfg.enc_layers)
         nn.init.zeros_(self.anime_spk_delta.weight)
@@ -511,23 +680,43 @@ class Rwkv7MelFlowTTS(nn.Module):
         return spk_e
 
     def encode_phonemes(
-        self, ph_ids: torch.Tensor, l_lens: torch.Tensor, spk_e: torch.Tensor
+        self,
+        ph_ids: torch.Tensor,
+        l_lens: torch.Tensor,
+        spk_e: torch.Tensor,
+        tone_mods: Optional[torch.Tensor] = None,
+        wb_flags: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns `(h_ph [B, L, D], mu_ph [B, L, M], log_dur_pred [B, L])`."""
         B, L = ph_ids.shape
         ar = torch.arange(L, device=ph_ids.device).unsqueeze(0)
         mask_bt1 = (ar < l_lens.unsqueeze(1)).unsqueeze(-1).to(self.ph_emb.weight.dtype)
 
-        x = self.ph_emb(ph_ids) * mask_bt1
+        x = self.ph_emb(ph_ids)
+        if self.cfg.use_segmental_g2p:
+            tm = tone_mods if tone_mods is not None else torch.zeros_like(ph_ids)
+            wb = wb_flags if wb_flags is not None else torch.zeros_like(ph_ids)
+            x = x + self.tone_emb(tm.clamp(0, self.cfg.n_tone_mods - 1)) + self.wb_emb(wb.clamp(0, self.cfg.n_wb_flags - 1))
+        x = x * mask_bt1
+
         v_f, v_b = None, None
         for blk in self.enc_blocks:
             x, v_f, v_b = blk(x, v_f, v_b, lengths=l_lens, mask_bt1=mask_bt1)
         h_ph = self.enc_ln(x) * mask_bt1
         h_spk = (h_ph + spk_e.unsqueeze(1)) * mask_bt1
         mu_ph = self.prior_head(h_spk) * mask_bt1
-        # Detach h_ph into duration predictor so duration regression never distorts acoustic phoneme features
         log_dur = self.dur_predictor(h_ph.detach() + spk_e.unsqueeze(1), l_lens=l_lens)
         return h_ph, mu_ph, log_dur
+
+    def encode_pitch_energy_features(
+        self, log_f0_norm: torch.Tensor, uv_prob: torch.Tensor, energy_norm: torch.Tensor
+    ) -> torch.Tensor:
+        """Maps `(log_f0_norm, uv_prob, energy_norm)` `[B, T]` -> `pe_emb [B, T, D]`."""
+        dt = self.ph_emb.weight.dtype
+        f0_voiced = log_f0_norm.float() * (uv_prob.float() >= 0.35).float()
+        f0_sin = torch.sin(f0_voiced * math.pi)
+        feat = torch.stack([f0_voiced, uv_prob.float(), energy_norm.float(), f0_sin], dim=-1).to(dt)
+        return self.pe_cond_mlp(feat)
 
     def forward_flow_velocity(
         self,
@@ -537,11 +726,14 @@ class Rwkv7MelFlowTTS(nn.Module):
         h_aligned: torch.Tensor,
         pos_feat: torch.Tensor,
         spk_e: torch.Tensor,
+        pe_emb: Optional[torch.Tensor] = None,
         t_lens: Optional[torch.Tensor] = None,
         mask_bt1: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Predicts OT-CFM vector field `v_theta(x_t, t)` -> `[B, T, 100]`."""
         x = self.flow_in(torch.cat([x_t, mu_aligned, pos_feat], dim=-1)) + self.flow_h_proj(h_aligned)
+        if self.cfg.use_pitch_energy and pe_emb is not None:
+            x = x + self.flow_pe_proj(pe_emb)
         cond_vec = self.time_mlp(self.time_emb(t_scalar).to(x.dtype)) + self.spk_flow_mlp(spk_e)
 
         n_half = self.cfg.flow_layers // 2
@@ -552,7 +744,7 @@ class Rwkv7MelFlowTTS(nn.Module):
             if idx >= n_half:
                 sk = skips.pop()
                 x = self.skip_projs[idx - n_half](torch.cat([x, sk], dim=-1))
-            if self.training and torch.is_grad_enabled():
+            if self.cfg.use_grad_ckpt and self.training and torch.is_grad_enabled():
                 def _run_blk(
                     inp: torch.Tensor,
                     cv: torch.Tensor,
@@ -585,66 +777,143 @@ class Rwkv7MelFlowTTS(nn.Module):
         t_lens: torch.Tensor,
         ecapa_1024: torch.Tensor,
         anime_spk_ids: torch.Tensor,
+        tone_mods: Optional[torch.Tensor] = None,
+        wb_flags: Optional[torch.Tensor] = None,
+        f0_hz_gt: Optional[torch.Tensor] = None,
+        uv_gt: Optional[torch.Tensor] = None,
+        log_energy_gt: Optional[torch.Tensor] = None,
         diag_prior_w: float = 0.05,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """`y_mel`: `[B, T, 100]` normalized Log-Mel (`93.75 Hz`). Computes `L_cfm + 0.5*L_prior + 0.4*L_dur`."""
+        """Computes `L_cfm + L_comb_grad + 0.5*L_prior + 0.4*L_dur + 0.45*L_pitch_energy`."""
         B, L = ph_ids.shape
         T = y_mel.shape[1]
         M = float(self.cfg.n_mels)
+        dt = self.ph_emb.weight.dtype
         spk_e = self.encode_speaker(ecapa_1024, anime_spk_ids)
-        h_ph, mu_ph, log_dur_pred = self.encode_phonemes(ph_ids, l_lens, spk_e)
+        h_ph, mu_ph, log_dur_pred = self.encode_phonemes(
+            ph_ids, l_lens, spk_e, tone_mods=tone_mods, wb_flags=wb_flags
+        )
 
-        # 1. Exact Monotonic Alignment Search (`MAS`) between `mu_ph [B, L, 100]` and `y_mel [B, T, 100]`
+        # 1. Silence-Aware Exact Monotonic Alignment Search (`MAS`) between `mu_ph [B, L, 100]` and `y_mel [B, T, 100]`
         with torch.no_grad():
             mu_f = mu_ph.float()
             ym_f = y_mel.float()
-            mu_sq = 0.5 * (mu_f * mu_f).sum(dim=-1, keepdim=True)      # [B, L, 1]
-            ym_sq = 0.5 * (ym_f * ym_f).sum(dim=-1).unsqueeze(1)       # [B, 1, T]
+            mu_sq = 0.5 * (mu_f * mu_f).sum(dim=-1, keepdim=True)
+            ym_sq = 0.5 * (ym_f * ym_f).sum(dim=-1).unsqueeze(1)
             log_p = (torch.bmm(mu_f, ym_f.transpose(1, 2)) - mu_sq - ym_sq) / M
+
+            # Route true acoustic pause frames (`low mean & low 100-bin peak`, preserving HF sibilants `[s/sh/f/x]`)
+            # cleanly into pause/punctuation tokens instead of letting adjacent consonants swallow 40+ silence frames!
+            e_mel = ym_f.mean(dim=-1)
+            m_max = ym_f.amax(dim=-1)
+            is_sil = (torch.sigmoid((-1.22 - e_mel) * 6.0) * torch.sigmoid((-0.65 - m_max) * 5.0)).unsqueeze(1)  # [B, 1, T]
+            tk_kind = self.tok_mas_kind[ph_ids.clamp(0, self.cfg.phoneme_vocab_size - 1)].unsqueeze(-1)  # [B, L, 1]
+            sil_bias = torch.where(
+                tk_kind == 2,
+                0.45 * is_sil,
+                torch.where(tk_kind == 1, -0.55 * is_sil, -0.25 * is_sil),
+            )
+            log_p = log_p + sil_bias
+
             if diag_prior_w > 0.0:
                 i_rel = torch.arange(L, device=ph_ids.device, dtype=torch.float32).view(1, L, 1) / l_lens.float().clamp(min=2.0).view(B, 1, 1)
                 t_rel = torch.arange(T, device=ph_ids.device, dtype=torch.float32).view(1, 1, T) / t_lens.float().clamp(min=2.0).view(B, 1, 1)
                 log_p = log_p - float(diag_prior_w) * ((i_rel - t_rel) ** 2)
-            dur_gt = monotonic_align_durations(log_p, l_lens, t_lens)  # [B, L]
+            dur_gt = monotonic_align_durations(log_p, l_lens, t_lens)
 
-        # 2. Duration Loss (per-phoneme log1p Huber + total utterance length relative L1)
+        # 2. Duration Loss
         ph_mask = (torch.arange(L, device=ph_ids.device).unsqueeze(0) < l_lens.unsqueeze(1)).float()
         log_dur_gt = torch.log1p(dur_gt.float()) * ph_mask
         loss_dur_tok = F.smooth_l1_loss(log_dur_pred.float() * ph_mask, log_dur_gt, reduction="sum") / ph_mask.sum().clamp(min=1.0)
-        pred_tot = ((torch.exp(log_dur_pred.float().clamp(max=5.5)) - 1.0).clamp(min=0.0) * ph_mask).sum(dim=-1)
+        pred_tot = ((torch.exp(log_dur_pred.float().clamp(max=5.8)) - 1.0).clamp(min=0.0) * ph_mask).sum(dim=-1)
         loss_dur_utt = ((pred_tot - t_lens.float()).abs() / t_lens.float().clamp(min=10.0)).mean()
         loss_dur = loss_dur_tok + 0.35 * loss_dur_utt
 
-        # 3. Frame-Level Monotonic Expansion + Mel Prior Loss
-        h_aligned, mu_aligned, pos_feat, frame_mask = expand_durations_to_frames(h_ph, mu_ph, dur_gt, T)
+        # 3. Frame-Level Expansion + Pitch/UV/Energy Prediction & Smooth Coarticulated Frame Prior
+        h_aligned, mu_step, pos_feat, frame_mask = expand_durations_to_frames(h_ph, mu_ph, dur_gt, T)
         fm_f = frame_mask.float()
+        fm_2d = fm_f.squeeze(-1)
         denom_f = (fm_f.sum() * self.cfg.n_mels).clamp(min=1.0)
-        loss_prior = 0.5 * (((y_mel.float() - mu_aligned.float()) ** 2) * fm_f).sum() / denom_f
+        loss_prior_step = 0.5 * (((y_mel.float() - mu_step.float()) ** 2) * fm_f).sum() / denom_f
 
-        # 4. Prior-Centered Optimal-Transport Conditional Flow Matching (`x_0 = mu_aligned.detach() + z`)
-        # Shared-Prior CFG: `x_0` starts at `mu_src + z`, so keep `cond_mu` shared across both conditional and
-        # unconditional branches while dropping `(cond_h, cond_spk)` (100% mathematically consistent!).
-        mu_src = mu_aligned.detach().float()
+        loss_pe = torch.zeros((), device=ph_ids.device, dtype=torch.float32)
+        pe_emb: Optional[torch.Tensor] = None
+        if self.cfg.use_pitch_energy:
+            log_f0_hat, uv_logit_hat, energy_hat = self.pe_predictor(
+                h_aligned.detach(), pos_feat, spk_e.detach(), t_lens=t_lens, mask_bt1=frame_mask
+            )
+            if f0_hz_gt is not None and uv_gt is not None and log_energy_gt is not None:
+                # Auto-detect utterances carrying authentic raw-24kHz F0/UV/Energy targets (`energy > -8.5`)
+                pe_valid = (log_energy_gt.float().amax(dim=-1, keepdim=True) > -8.5).float()
+                if pe_valid.sum().item() > 0.5:
+                    fm_pe = fm_2d * pe_valid
+                    voiced_m = (uv_gt.float() > 0.5).float() * fm_pe
+                    v_sum = voiced_m.sum().clamp(min=1.0)
+                    log_f0_gt_n = ((torch.log(f0_hz_gt.float().clamp_min(45.0)) - F0_LOG_MEAN) / F0_LOG_STD) * voiced_m
+                    l_f0 = F.smooth_l1_loss(log_f0_hat * voiced_m, log_f0_gt_n, reduction="sum") / v_sum
+                    # Explicit F0 Velocity / Pitch-Contour Slope Loss preserves dramatic 14-16st tones & stress!
+                    if T > 2:
+                        vm_pair = voiced_m[:, 1:] * voiced_m[:, :-1]
+                        df0_hat = (log_f0_hat[:, 1:] - log_f0_hat[:, :-1]) * vm_pair
+                        df0_gt = (log_f0_gt_n[:, 1:] - log_f0_gt_n[:, :-1]) * vm_pair
+                        l_f0_vel = F.smooth_l1_loss(df0_hat, df0_gt, reduction="sum") / vm_pair.sum().clamp(min=1.0)
+                    else:
+                        l_f0_vel = torch.zeros_like(l_f0)
+                    fm_pe_sum = fm_pe.sum().clamp(min=1.0)
+                    l_uv = (F.binary_cross_entropy_with_logits(uv_logit_hat, uv_gt.float(), reduction="none") * fm_pe).sum() / fm_pe_sum
+                    en_gt_n = ((log_energy_gt.float() - ENERGY_MEAN) / ENERGY_STD).clamp(-4.5, 4.5)
+                    l_en = (F.smooth_l1_loss(energy_hat, en_gt_n, reduction="none") * fm_pe).sum() / fm_pe_sum
+                    loss_pe = 1.2 * l_f0 + 1.5 * l_f0_vel + 0.5 * l_uv + 0.5 * l_en
+
+            # STRICTLY ZERO ORACLE TARGET LEAKAGE: Always feed `pe_predictor`'s own detached prediction (`100%` train == eval parity!)
+            pe_emb = self.encode_pitch_energy_features(
+                log_f0_hat.detach(), torch.sigmoid(uv_logit_hat.detach()), energy_hat.detach()
+            ) * frame_mask
+
+        if self.cfg.use_frame_prior_refiner and pe_emb is not None:
+            # Detach `mu_step` entering refiner so `prior_head` remains a pure minimum-MSE Gaussian template for MAS!
+            mu_frame = self.frame_prior_refiner(
+                mu_step.detach(), h_aligned, pe_emb, pos_feat, spk_e, t_lens=t_lens, mask_bt1=frame_mask
+            )
+            l_ref_mse = 0.5 * (((y_mel.float() - mu_frame.float()) ** 2) * fm_f).sum() / denom_f
+            l_ref_l1 = ((y_mel.float() - mu_frame.float()).abs() * fm_f).sum() / denom_f
+            df_mu = (mu_frame.float()[..., 1:] - mu_frame.float()[..., :-1]) * fm_f
+            df_ym = (y_mel.float()[..., 1:] - y_mel.float()[..., :-1]) * fm_f
+            l_ref_comb = (df_mu - df_ym).abs().sum() / denom_f
+            loss_prior = 1.15 * loss_prior_step + 0.85 * (0.5 * l_ref_mse + 0.5 * l_ref_l1 + 0.30 * l_ref_comb)
+        else:
+            mu_frame = mu_step
+            loss_prior = loss_prior_step
+
+        # 4. Phoneme-Locked Prior-Centered Optimal-Transport Conditional Flow Matching
         z = torch.randn_like(y_mel.float())
-        x_0 = (mu_src + z) * fm_f
+        if self.cfg.gaussian_source_cfg:
+            x_0 = z * fm_f
+        else:
+            x_0 = (mu_frame.detach().float() + z) * fm_f
 
         cond_h = h_aligned
-        cond_mu = mu_aligned.detach()
+        cond_mu = mu_frame.detach()
         cond_spk = spk_e
+        cond_pe = pe_emb
         if self.training and self.cfg.cfg_drop_prob > 0.0:
             drop = (torch.rand((B,), device=ph_ids.device) < self.cfg.cfg_drop_prob)
             if drop.any():
                 d3 = drop.view(B, 1, 1)
                 d2 = drop.view(B, 1)
-                cond_h = torch.where(d3, self.null_h.to(h_aligned.dtype).expand_as(h_aligned), cond_h) * frame_mask
-                cond_spk = torch.where(d2, self.null_spk.to(spk_e.dtype).expand_as(spk_e), cond_spk)
+                cond_h = torch.where(d3, self.null_h.to(dt).expand_as(h_aligned), cond_h) * frame_mask
+                cond_spk = torch.where(d2, self.null_spk.to(dt).expand_as(spk_e), cond_spk)
+                if cond_pe is not None:
+                    cond_pe = torch.where(d3, self.null_pe.to(dt).expand_as(cond_pe), cond_pe) * frame_mask
+                if self.cfg.gaussian_source_cfg:
+                    cond_mu = torch.where(d3, self.null_mu.to(dt).expand_as(mu_frame), cond_mu) * frame_mask
 
-        # Late-time biased `t = sin(0.5*pi*u)` concentrates 3.1x more gradient steps on `t -> 1` harmonic comb valleys!
         u_rand = torch.rand((B,), device=ph_ids.device, dtype=torch.float32)
         t_scalar = torch.sin(0.5 * math.pi * u_rand)
         t_b11 = t_scalar.view(B, 1, 1)
         sig = self.cfg.sigma_min
-        x_t = ((1.0 - (1.0 - sig) * t_b11) * x_0 + t_b11 * y_mel.float()).to(h_aligned.dtype) * frame_mask
+        x_t_f32 = ((1.0 - (1.0 - sig) * t_b11) * x_0 + t_b11 * y_mel.float()) * fm_f
+        x_t = x_t_f32.to(dt) * frame_mask
         u_target = (y_mel.float() - (1.0 - sig) * x_0) * fm_f
 
         v_pred = self.forward_flow_velocity(
@@ -654,6 +923,7 @@ class Rwkv7MelFlowTTS(nn.Module):
             h_aligned=cond_h,
             pos_feat=pos_feat,
             spk_e=cond_spk,
+            pe_emb=cond_pe,
             t_lens=t_lens,
             mask_bt1=frame_mask,
         ).float()
@@ -661,15 +931,27 @@ class Rwkv7MelFlowTTS(nn.Module):
         diff = (v_pred - u_target) * fm_f
         loss_cfm_mse = (diff * diff).sum() / denom_f
         loss_cfm_l1 = diff.abs().sum() / denom_f
-        loss_cfm = loss_cfm_mse + 0.25 * loss_cfm_l1
+
+        # Implied `t = 1` Clean Mel Frequency-Gradient Harmonic Comb Sharpness Loss (`|∇_f x1_hat - ∇_f y_mel|`)
+        x1_hat = (x_t_f32 + (1.0 - t_b11) * v_pred) * fm_f
+        df_x1 = x1_hat[..., 1:] - x1_hat[..., :-1]
+        df_gt = (y_mel.float()[..., 1:] - y_mel.float()[..., :-1]) * fm_f
+        w_t = (0.25 + 0.75 * t_b11)
+        loss_comb = ((df_x1 - df_gt).abs() * w_t * fm_f).sum() / denom_f
+
+        loss_cfm = loss_cfm_mse + 0.30 * loss_cfm_l1 + 0.40 * loss_comb
 
         null_anchor = 0.0 * (self.null_h.sum() + self.null_mu.sum() + self.null_spk.sum())
-        total = loss_cfm + 0.50 * loss_prior + 0.40 * loss_dur + null_anchor
+        if self.cfg.use_pitch_energy:
+            null_anchor = null_anchor + 0.0 * self.null_pe.sum()
+
+        total = loss_cfm + 0.55 * loss_prior + 0.45 * loss_dur + 0.45 * loss_pe + null_anchor
         metrics = {
             "loss": float(total.item()),
             "cfm": float(loss_cfm.item()),
             "prior": float(loss_prior.item()),
             "dur": float(loss_dur.item()),
+            "pe": float(loss_pe.item()),
         }
         return total, metrics
 
@@ -681,6 +963,11 @@ class Rwkv7MelFlowTTS(nn.Module):
         t_lens: torch.Tensor,
         ecapa_1024: torch.Tensor,
         anime_spk_ids: torch.Tensor,
+        tone_mods: Optional[torch.Tensor] = None,
+        wb_flags: Optional[torch.Tensor] = None,
+        f0_hz_gt: Optional[torch.Tensor] = None,
+        uv_gt: Optional[torch.Tensor] = None,
+        log_energy_gt: Optional[torch.Tensor] = None,
         diag_prior_w: float = 0.05,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         return self.forward_loss(
@@ -690,6 +977,11 @@ class Rwkv7MelFlowTTS(nn.Module):
             t_lens=t_lens,
             ecapa_1024=ecapa_1024,
             anime_spk_ids=anime_spk_ids,
+            tone_mods=tone_mods,
+            wb_flags=wb_flags,
+            f0_hz_gt=f0_hz_gt,
+            uv_gt=uv_gt,
+            log_energy_gt=log_energy_gt,
             diag_prior_w=diag_prior_w,
         )
 
@@ -699,79 +991,166 @@ class Rwkv7MelFlowTTS(nn.Module):
         text: str,
         ecapa_1024: torch.Tensor,
         anime_spk_id: int = 1,
-        n_steps: int = 8,
-        cfg_scale: float = 1.22,
-        temperature: float = 0.48,
+        n_steps: int = 16,
+        cfg_scale: Optional[float] = None,
+        temperature: Optional[float] = None,
         length_scale: float = 1.0,
         solver: str = "midpoint",
-    ) -> torch.Tensor:
+        return_f0: bool = False,
+    ):
         """Synthesizes `[1, 100, T_mel]` normalized Log-Mel (`93.75 Hz`) from raw text (`0%` truncation!)."""
         self.eval()
-        clean = sanitize_tts_text(text)
-        if not clean:
-            return torch.zeros((1, self.cfg.n_mels, 0), device=self.ph_emb.weight.device, dtype=torch.float32)
-
-        pids = text_to_phoneme_ids(clean)
-        if not pids:
-            return torch.zeros((1, self.cfg.n_mels, 0), device=self.ph_emb.weight.device, dtype=torch.float32)
-
         dev = self.ph_emb.weight.device
         dt = self.ph_emb.weight.dtype
+        clean = sanitize_tts_text(text)
+        if not clean:
+            empty_m = torch.zeros((1, self.cfg.n_mels, 0), device=dev, dtype=torch.float32)
+            return (empty_m, None) if return_f0 else empty_m
+
+        if self.cfg.use_segmental_g2p:
+            pids, tmods, wbfs = text_to_segmental_phonemes(clean)
+        else:
+            pids = text_to_phoneme_ids(clean)
+            tmods, wbfs = None, None
+        if not pids:
+            empty_m = torch.zeros((1, self.cfg.n_mels, 0), device=dev, dtype=torch.float32)
+            return (empty_m, None) if return_f0 else empty_m
+
+        default_cfg = 1.65 if self.cfg.gaussian_source_cfg else (1.30 if self.cfg.use_segmental_g2p else 1.72)
+        default_temp = 0.78 if self.cfg.gaussian_source_cfg else (0.38 if self.cfg.use_segmental_g2p else 0.36)
+        eff_cfg = float(cfg_scale) if cfg_scale is not None else default_cfg
+        eff_temp = float(temperature) if temperature is not None else default_temp
+
         ph_t = torch.tensor([pids], device=dev, dtype=torch.long)
+        tm_t = torch.tensor([tmods], device=dev, dtype=torch.long) if tmods is not None else None
+        wb_t = torch.tensor([wbfs], device=dev, dtype=torch.long) if wbfs is not None else None
         l_len = torch.tensor([len(pids)], device=dev, dtype=torch.long)
         ec_t = ecapa_1024.to(device=dev).view(1, -1)
         aid_t = torch.tensor([anime_spk_id], device=dev, dtype=torch.long)
 
         spk_e = self.encode_speaker(ec_t, aid_t)
-        h_ph, mu_ph, log_dur = self.encode_phonemes(ph_t, l_len, spk_e)
+        h_ph, mu_ph, log_dur = self.encode_phonemes(ph_t, l_len, spk_e, tone_mods=tm_t, wb_flags=wb_t)
 
-        # Cumulative duration rounding with prosodic head/clause-tail guards:
-        # Keep `<bos>` & `<eos>` compact (`1-3` frames) so onset-aligned `<bos>` prior never stretches into breath hiss!
-        dur_raw = (torch.exp(log_dur[0].float().clamp(min=0.5, max=5.2)) - 1.0).clamp(min=1.0)
+        # Natural prosodic & physiological duration decoding (@ 93.75 Hz = 10.67 ms/frame):
+        #   - Prevents 1-frame syllable swallowing on full-tone Mandarin finals (`>= 4.5` frames) & English vowels
+        #   - Keeps neutral-tone Mandarin clitics (`的/了/吗`, `tone_mod in {5, 13, 18}`) crisp (`2.5-6.5` frames, 0 slur!)
+        #   - Allows mid-sentence `, . ! ? ; :` to breathe naturally (`up to 48` frames = ~510 ms)!
+        dur_raw = (torch.exp(log_dur[0].float().clamp(min=0.35, max=5.2)) - 1.0).clamp(min=1.0)
         toks = [ID2TOK.get(i, "") for i in pids]
         n_toks = len(toks)
         punct_set = {"!", "?", ".", ",", ";", ":", "…"}
+
+        # Gentle outlier-only pause-steal rebalancing (@ 93.75 Hz = 10.67 ms/frame):
+        # Rebalances frames when an onset consonant (`I_*` or English `E_*` consonant) stole frames
+        # from an immediately following vowel (`F_*` or stressed `E_*1/2`).
+        for idx in range(n_toks - 1):
+            tk_c = toks[idx]
+            tk_n = toks[idx + 1]
+            if self.cfg.use_segmental_g2p and tk_c.startswith("I_") and tk_n.startswith("F_"):
+                di = float(dur_raw[idx].item())
+                df = float(dur_raw[idx + 1].item())
+                if di > 13.5:
+                    if df < 8.5:
+                        dur_raw[idx + 1] = min(14.0, df + min(di - 9.0, 8.5 - df + 2.5))
+                    dur_raw[idx] = 9.0
+            elif (
+                tk_c.startswith("E_")
+                and not tk_c[-1:].isdigit()
+                and tk_n.startswith("E_")
+                and tk_n[-1:] in ("1", "2")
+            ):
+                dc = float(dur_raw[idx].item())
+                dv = float(dur_raw[idx + 1].item())
+                if dc > 8.0 and dv < 7.5:
+                    give = min(dc - 5.8, 7.5 - dv)
+                    dur_raw[idx + 1] = dv + give
+                    dur_raw[idx] = dc - give
+
+        en_plosives = {"E_P", "E_T", "E_K", "E_B", "E_D", "E_G"}
+        en_sibilants = {"E_S", "E_SH", "E_Z", "E_F", "E_TH"}
         if n_toks > 0 and toks[0] == "<bos>":
-            dur_raw[0] = dur_raw[0].clamp(min=1.0, max=2.0)
+            dur_raw[0] = dur_raw[0].clamp(min=1.0, max=2.5)
         for idx, tk in enumerate(toks):
-            if 1 <= idx <= 2 and (tk.startswith("I_") or (tk.startswith("E_") and not tk[-1:].isdigit())):
-                dur_raw[idx] = dur_raw[idx].clamp(max=16.0)
-            elif tk in punct_set:
+            tm_val = int(tmods[idx]) if (tmods is not None and idx < len(tmods)) else 0
+            next_is_punct = (idx + 1 < n_toks) and (toks[idx + 1] in punct_set or toks[idx + 1] == "<eos>")
+            if tk in punct_set:
                 is_final_punct = idx >= n_toks - 2
-                dur_raw[idx] = dur_raw[idx].clamp(min=2.0, max=(4.0 if is_final_punct else 14.0))
+                if is_final_punct:
+                    dur_raw[idx] = dur_raw[idx].clamp(min=2.0, max=5.0)
+                else:
+                    min_p = 11.0 if tk in {".", "!", "?", ";", "…"} else 6.0
+                    dur_raw[idx] = dur_raw[idx].clamp(min=min_p, max=40.0)
             elif tk == "<eos>":
                 dur_raw[idx] = dur_raw[idx].clamp(min=2.0, max=4.0)
-            if tk in punct_set or tk == "<eos>":
-                for back in range(max(1, idx - 3), idx):
-                    btk = toks[back]
-                    if btk in punct_set or btk.startswith("<"):
-                        break
-                    if btk.startswith("F_") or (btk.startswith("E_") and btk[-1:].isdigit()):
-                        dur_raw[back] = dur_raw[back].clamp(min=6.0)
-                    elif btk.startswith("T_"):
-                        dur_raw[back] = dur_raw[back].clamp(min=5.0)
+            elif tk == "<wb>":
+                # Crisp 10-25 ms word boundary keeps English words/acronyms ("pure RWKV") distinct without robotic gaps!
+                dur_raw[idx] = dur_raw[idx].clamp(min=1.0, max=2.4)
+            elif tk.startswith("E_") and tk[-1:].isdigit():
+                if tk.endswith("0"):  # Unstressed English vowel
+                    dur_raw[idx] = dur_raw[idx].clamp(min=2.8, max=16.0)
+                else:  # Primary/secondary stressed English vowel (never crushed to 1-3 frames!)
+                    dur_raw[idx] = dur_raw[idx].clamp(min=5.5, max=26.0)
+            elif tk in en_plosives:
+                dur_raw[idx] = dur_raw[idx].clamp(min=3.0, max=6.5)
+            elif tk in en_sibilants:
+                dur_raw[idx] = dur_raw[idx].clamp(min=3.2, max=(15.0 if next_is_punct else 12.5))
+            elif tk.startswith("E_"):
+                dur_raw[idx] = dur_raw[idx].clamp(min=2.2, max=(14.0 if next_is_punct else 11.5))
+            elif self.cfg.use_segmental_g2p:
+                if tk.startswith("I_"):
+                    # >= 3.8 frames (40.5 ms >= 1 full 1024-pt STFT Hann window!) prevents stop/lateral smearing (`白天/天气/稳定`)!
+                    dur_raw[idx] = dur_raw[idx].clamp(min=3.8, max=11.0)
+                elif tk.startswith("F_"):
+                    if tm_val == 19:  # Diminutive erhua rhotic coda
+                        dur_raw[idx] = dur_raw[idx].clamp(min=2.2, max=5.5)
+                    elif tm_val in (5, 13, 18):  # Neutral tone (轻声): crisp, never swallowed & never dragged!
+                        dur_raw[idx] = dur_raw[idx].clamp(min=2.8, max=7.2)
+                    else:  # Full lexical tone 1..4 Mandarin rhyme
+                        dur_raw[idx] = dur_raw[idx].clamp(min=5.8, max=28.0)
+
         dur_f = dur_raw * float(length_scale)
         cum_r = torch.round(torch.cumsum(dur_f, dim=0)).long()
         prev_r = torch.cat([torch.zeros(1, device=dev, dtype=torch.long), cum_r[:-1]], dim=0)
-        dur_int = (cum_r - prev_r).clamp(min=1).unsqueeze(0)  # [1, L]
+        dur_int = (cum_r - prev_r).clamp(min=1).unsqueeze(0)
         t_tot = int(dur_int.sum().item())
 
-        h_al, mu_al, pos_f, _ = expand_durations_to_frames(h_ph, mu_ph, dur_int, t_tot)
+        h_al, mu_step, pos_f, frame_m = expand_durations_to_frames(h_ph, mu_ph, dur_int, t_tot)
 
-        # Reverse-cosine (`sin(0.5*pi*u)`) schedule concentrates fine steps (`dt_last ~ 0.019`) on the stiff `t -> 1`
-        # clean Mel manifold instead of jumping `dt = 0.195` across `[0.805, 1.000]`!
+        pe_emb: Optional[torch.Tensor] = None
+        f0_hz_out: Optional[torch.Tensor] = None
+        if self.cfg.use_pitch_energy:
+            log_f0_hat, uv_logit_hat, energy_hat = self.pe_predictor(
+                h_al, pos_f, spk_e, t_lens=None, mask_bt1=frame_m
+            )
+            uv_prob = torch.sigmoid(uv_logit_hat)
+            pe_emb = self.encode_pitch_energy_features(log_f0_hat, uv_prob, energy_hat) * frame_m
+            f0_hz_core = torch.exp(log_f0_hat * F0_LOG_STD + F0_LOG_MEAN).clamp(55.0, 720.0) * (uv_prob >= 0.35).float()
+            f0_hz_out = F.pad(f0_hz_core, (4, 6), value=0.0)
+
+        if self.cfg.use_frame_prior_refiner and pe_emb is not None:
+            mu_al = self.frame_prior_refiner(mu_step, h_al, pe_emb, pos_f, spk_e, t_lens=None, mask_bt1=frame_m)
+        else:
+            mu_al = mu_step
+
         n_ode = max(2, int(n_steps))
         u_cpu = torch.linspace(0.0, 1.0, n_ode + 1, dtype=torch.float32)
         t_cpu = torch.sin(0.5 * math.pi * u_cpu).tolist()
 
-        x_f32 = mu_al.float() + torch.randn((1, t_tot, self.cfg.n_mels), device=dev, dtype=torch.float32) * float(temperature)
-        use_cfg = cfg_scale > 1.01
+        noise_z = torch.randn((1, t_tot, self.cfg.n_mels), device=dev, dtype=torch.float32) * eff_temp
+        x_f32 = noise_z if self.cfg.gaussian_source_cfg else (mu_al.float() + noise_z)
+
+        use_cfg = eff_cfg > 1.01
         if use_cfg:
             h_cat = torch.cat([h_al, self.null_h.to(dt).expand_as(h_al)], dim=0)
-            # Shared-Prior CFG: keep `mu_al` shared across both branches so `x_0 = mu_al + z` has zero prior-mismatch drift!
-            mu_cat = torch.cat([mu_al, mu_al], dim=0)
+            mu_uncond = self.null_mu.to(dt).expand_as(mu_al) if self.cfg.gaussian_source_cfg else mu_al
+            mu_cat = torch.cat([mu_al, mu_uncond], dim=0)
             pos_cat = torch.cat([pos_f, pos_f], dim=0)
             spk_cat = torch.cat([spk_e, self.null_spk.to(dt).expand_as(spk_e)], dim=0)
+            pe_cat = (
+                torch.cat([pe_emb, self.null_pe.to(dt).expand_as(pe_emb)], dim=0)
+                if (self.cfg.use_pitch_energy and pe_emb is not None)
+                else None
+            )
 
         def _eval_vel(x_state_f32: torch.Tensor, t_val: float) -> torch.Tensor:
             x_in = x_state_f32.to(dt)
@@ -785,11 +1164,12 @@ class Rwkv7MelFlowTTS(nn.Module):
                     h_aligned=h_cat,
                     pos_feat=pos_cat,
                     spk_e=spk_cat,
+                    pe_emb=pe_cat,
                     t_lens=None,
                     mask_bt1=None,
                 )
                 v_c, v_u = v_both[0:1].float(), v_both[1:2].float()
-                return v_u + float(cfg_scale) * (v_c - v_u)
+                return v_u + eff_cfg * (v_c - v_u)
             t_vec1 = torch.tensor([t_val], device=dev, dtype=torch.float32)
             return self.forward_flow_velocity(
                 x_t=x_in,
@@ -798,6 +1178,7 @@ class Rwkv7MelFlowTTS(nn.Module):
                 h_aligned=h_al,
                 pos_feat=pos_f,
                 spk_e=spk_e,
+                pe_emb=pe_emb,
                 t_lens=None,
                 mask_bt1=None,
             ).float()
@@ -815,12 +1196,13 @@ class Rwkv7MelFlowTTS(nn.Module):
             else:
                 x_f32 = x_f32 + dt_step * v0
 
-        # Prepend 4 frames (~43 ms) & append 6 frames (~64 ms) of true digital silence (`-1.718`) for clean iSTFT edges
         sil_val = (-11.512925 - (-5.5)) / 3.5
         pad_l = torch.full((1, 4, self.cfg.n_mels), sil_val, device=dev, dtype=torch.float32)
         pad_r = torch.full((1, 6, self.cfg.n_mels), sil_val, device=dev, dtype=torch.float32)
-        x_out = torch.cat([pad_l, x_f32, pad_r], dim=1)
-        return x_out.transpose(1, 2)  # [1, 100, T_mel + 10]
+        x_out = torch.cat([pad_l, x_f32, pad_r], dim=1).transpose(1, 2)  # [1, 100, T_mel + 10]
+        if return_f0:
+            return x_out, f0_hz_out
+        return x_out
 
     @classmethod
     def from_checkpoint(
@@ -832,6 +1214,16 @@ class Rwkv7MelFlowTTS(nn.Module):
         ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         sd: Dict[str, torch.Tensor] = ck["model"] if "model" in ck else ck
         raw_cfg = dict(ck.get("cfg", {}))
+        if "version" not in raw_cfg and "tone_emb.weight" not in sd:
+            # Automatic legacy V6 compatibility detection
+            raw_cfg.update({
+                "version": 6,
+                "use_segmental_g2p": False,
+                "use_pitch_energy": False,
+                "use_frame_prior_refiner": False,
+                "use_2d_freq_conv": False,
+                "gaussian_source_cfg": False,
+            })
         valid_fields = set(PureMelFlowConfig.__dataclass_fields__.keys())
         cfg = PureMelFlowConfig(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
         mod = cls(cfg)

@@ -47,7 +47,8 @@ pure_rwkv_v2/data_raw/
 *.mp3
 *.npz
 
-# Local demo showcase outputs (keep canonical audited timelines tracked)
+# Local demo showcase outputs & temporary audit scratch (keep canonical audited timelines tracked)
+scratch/
 demos/pure_allrwkv_v3_showcase/
 demos/*showcase*.json
 demos/*_live_timeline.json

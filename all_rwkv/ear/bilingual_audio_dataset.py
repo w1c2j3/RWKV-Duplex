@@ -48,7 +48,10 @@ def resolve_data_root(data_root: str | Path) -> Path:
     return root
 
 
-def discover_bilingual_shards(data_root: str | Path) -> Tuple[List[AudioShardSpec], Dict[str, List[AudioShardSpec]]]:
+def discover_bilingual_shards(
+    data_root: str | Path,
+    extra_wav_dirs: Optional[Sequence[str | Path]] = None,
+) -> Tuple[List[AudioShardSpec], Dict[str, List[AudioShardSpec]]]:
     """Discover all downloaded bilingual shards and deterministically partition train vs held-out val (`en`, `zh`, `cs`)."""
     root = resolve_data_root(data_root)
     train_shards: List[AudioShardSpec] = []
@@ -152,6 +155,17 @@ def discover_bilingual_shards(data_root: str | Path) -> Tuple[List[AudioShardSpe
                 tr_hw = hw[:-256] if len(hw) > 512 else hw
                 for p in tr_hw:
                     train_shards.append(AudioShardSpec("wav_file", p, lg, src_tag))
+
+    # 6c. Optional neural-vocoder waveform banks (e.g. MelFlow / Qwen3-TTS multi-speaker single & multi-clause WAVs)
+    if extra_wav_dirs:
+        for raw_dir in extra_wav_dirs:
+            vdir = Path(raw_dir)
+            if not vdir.is_dir():
+                continue
+            for p in _valid_files(vdir, "*.wav"):
+                low_name = p.name.lower()
+                lg = "en" if ("_en" in low_name or low_name.startswith("en_")) else "zh"
+                train_shards.append(AudioShardSpec("wav_file", p, lg, "vocoder_wav"))
 
     # 7. Fallback: standalone folder of .wav / .flac files (e.g., local smoke test)
     if not train_shards and root.is_dir():

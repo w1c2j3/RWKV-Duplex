@@ -25,10 +25,58 @@ import json
 import math
 from pathlib import Path
 import random
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
+
+FAKE_CHECK_RE = re.compile(
+    r"查一下|搜一下|搜索一下|帮你查|先看看今天|Let me search|Let me check|I'll search|I will search",
+    re.IGNORECASE,
+)
+BOT_SLOP_RE = re.compile(
+    r"\bAI assistant\b|\bartificial intelligence\b|\blanguage model\b|\bchatbot\b|\bvoice assistant\b|"
+    r"\bdigital assistant\b|\bvirtual assistant\b|\bFrench-speaking\b|数码好帮手|语音助手|人工智能助手|小助手",
+    re.IGNORECASE,
+)
+TONE_TAG_RE = re.compile(r"^\s*\[(自然|轻松|关切|认真)\]\s*(.*)$", re.DOTALL)
+
+
+def _is_clean_b2_row(r: Dict[str, Any]) -> bool:
+    src = str(r.get("source", ""))
+    if "voiceassistant_400k" in src or "va400k" in src:
+        return False
+    for t in r.get("turns", []):
+        tgt = str(t.get("target", ""))
+        if not tgt:
+            continue
+        body = tgt.split("</think>", 1)[1] if "</think>" in tgt else tgt
+        if "<tool_call>" not in body and (FAKE_CHECK_RE.search(body) or BOT_SLOP_RE.search(body)):
+            return False
+    return True
+
+
+def _to_confirmed_turn0(base_t: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    tgt = str(base_t.get("target", ""))
+    if "<tool_call>" in tgt:
+        return None
+    body = tgt.split("</think>", 1)[1].strip() if "</think>" in tgt else tgt.strip()
+    m = TONE_TAG_RE.match(body)
+    emo = m.group(1) if m else "自然"
+    spoken = m.group(2).strip() if m else body
+    if not spoken or FAKE_CHECK_RE.search(spoken) or BOT_SLOP_RE.search(spoken):
+        return None
+    t0: Dict[str, Any] = {
+        "wav": base_t["wav"],
+        "prefix": "User: ",
+        "mid": f"\n\nAssistant: <think></think>[{emo}]{spoken}\n\n",
+        "target": "",
+    }
+    for k in ("start_s", "end_s", "channel"):
+        if k in base_t:
+            t0[k] = base_t[k]
+    return t0
 
 
 def _load_mono_16k(path: str, start_s: float = 0.0, end_s: float = -1.0, channel: int = -1) -> Optional[np.ndarray]:
@@ -149,8 +197,8 @@ def main() -> int:
 
     b1_train_v3 = [json.loads(l) for l in (hot / "manifest_b1_train_v3.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     b1_val_v3 = [json.loads(l) for l in (hot / "manifest_b1_val_v3.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    b2_train_v3 = [json.loads(l) for l in (hot / "manifest_b2_train_v3.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    b2_val_v3 = [json.loads(l) for l in (hot / "manifest_b2_val_v3.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    b2_train_v3 = [r for r in (json.loads(l) for l in (hot / "manifest_b2_train_v3.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()) if _is_clean_b2_row(r)]
+    b2_val_v3 = [r for r in (json.loads(l) for l in (hot / "manifest_b2_val_v3.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()) if _is_clean_b2_row(r)]
 
     # Preload diverse interferer pool (256 train WAVs + 64 val WAVs, strictly split-disjoint!)
     tr_pool_cands = list(b1_train_v3)
@@ -265,7 +313,9 @@ def main() -> int:
 
     def _synth_b2_barge(item: Tuple[int, Dict[str, Any], Dict[str, Any], str]) -> Optional[Dict[str, Any]]:
         idx, r1, r2, lg = item
-        t1 = dict(r1["turns"][0])
+        t1 = _to_confirmed_turn0(r1["turns"][0])
+        if t1 is None:
+            return None
         t2_orig = r2["turns"][0]
         dst = out_wav_dir / f"b2_barge_{idx:05d}.wav"
         if not dst.is_file():

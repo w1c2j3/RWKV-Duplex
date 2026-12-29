@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""4-GPU DDP Trainer for 100% Pure RWKV-7 Monotonic Duration-Aligned Flow-Matching TTS (`Rwkv7MelFlowTTS`).
+"""Multi-GPU DDP Trainer for 100% Pure RWKV-7 Segmental Pitch-Conditioned Flow-Matching TTS (`Rwkv7MelFlowTTS` V7).
 
 Zero `qwen_tts`/`transformers` imports, Zero Self-Attention, Zero Cross-Attention, Zero Borrowed Weights:
-  - Phase 1 (`1 .. --s1-steps`): Bilingual Foundation + Studio Mix (`25%` Studio Anime8 + `75%` High-DNSMOS
-    Emilia Mandarin & LibriTTS-R English) with smooth diagonal MAS warmup (`0.55 -> 0.02`).
-  - Phase 2 (`--s1-steps + 1 .. --s1-steps + --s2-steps`): High-Weight 8-Character Bilingual Studio Fine-Tuning
-    (`78%` Studio Anime8 ZH/EN/CS + `22%` Bilingual Replay) for vivid, energetic character voices.
-  - Length-bucketed mini-batching (`< 8%` padding waste) + end-to-end `.wav` synthesis via `Rwkv7VocosVocoder`
-    at every validation checkpoint (`out_dir/val_wavs/stepXXXXXX_<spk>_<lang>.wav`) for direct ear inspection!
+  - Trains `Rwkv7MelFlowTTS` V7 (`seg_ids + tone_mods + wb_flags`, Frame-Level `Pitch/UV/Energy` Predictor,
+    Smooth Coarticulated Frame Prior Refiner, 12L 2D-Enhanced Pure RWKV-7 Flow U-Net, Standard Gaussian-Source
+    True Full-Conditioning CFG, and Frequency-Gradient Harmonic Comb Sharpness Loss) on 100% 8-Character
+    Bilingual Studio Shards (`anime8_curated` Raw 24 kHz + `Qwen3-TTS-Anime8` 24 kHz Studio Distillation).
+  - Length-bucketed mini-batching (`< 8%` padding waste) + end-to-end `.wav` synthesis via `Rwkv7VocosVocoder` V3
+    at every validation checkpoint (`out_dir/val_wavs/stepXXXXXX_<spk>_<lang>.wav`) for direct ear audition!
 """
 from __future__ import annotations
 
@@ -31,8 +31,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids, text_to_segmental_phonemes
 from all_rwkv.talker.pure_data_optim import load_ecapa_bank
-from all_rwkv.talker.pure_rwkv_melflow import PureMelFlowConfig, Rwkv7MelFlowTTS, _get_mas_ext
+from all_rwkv.talker.pure_rwkv_melflow import PureMelFlowConfig, Rwkv7MelFlowTTS, _get_mas_ext, sanitize_tts_text
 from all_rwkv.talker.pure_rwkv_talker import SPEAKER_IDS
 from all_rwkv.talker.pure_rwkv_vocos import Rwkv7VocosVocoder
 from all_rwkv.talker.wkv7_cuda_talker import get_wkv7_cuda_ext
@@ -50,86 +51,149 @@ AUDITION_PROMPTS: Tuple[Tuple[str, str, str], ...] = (
 )
 
 
-class PackedMelPool:
-    """In-memory length-bucketed `100-bin` Mel + Phoneme pool (`studio` & `found` domains)."""
+class PackedSegmentalMelPool:
+    """In-memory length-bucketed Segmental/Flat Phoneme + `100-bin` Mel + `F0/UV/Energy` pool."""
 
-    def __init__(self, shards_dir: Path) -> None:
+    def __init__(self, shards_dir: Path, use_segmental: bool = True, raw_only: bool = False) -> None:
+        self.use_segmental = use_segmental
         self.shards: List[Dict[str, Any]] = []
-        self.studio_idx: List[Tuple[int, int, int]] = []  # (shard_id, local_i, t_mel)
-        self.found_idx: List[Tuple[int, int, int]] = []
+        self.studio_idx: List[Tuple[int, int, int]] = []
+        self.found_raw_idx: List[Tuple[int, int, int]] = []
+        self.found_codec_idx: List[Tuple[int, int, int]] = []
         self.val_items: List[Tuple[int, int]] = []
 
         for sp in sorted(shards_dir.glob("*.pt")):
+            if raw_only and sp.name.startswith("found_codec_"):
+                continue
             d = torch.load(str(sp), map_location="cpu", weights_only=False)
+            if "mel_offsets" not in d or "mel_flat" not in d:
+                continue
+            n = int(d["n_utts"])
+            if "texts" in d and len(d["texts"]) == n:
+                if use_segmental and int(d.get("subversion", 0)) < 71:
+                    new_seg, new_tm, new_wb = [], [], []
+                    for raw_t in d["texts"]:
+                        st = sanitize_tts_text(str(raw_t))
+                        s_i, tm_i, wb_i = text_to_segmental_phonemes(st if st else str(raw_t))
+                        new_seg.append(s_i)
+                        new_tm.append(tm_i)
+                        new_wb.append(wb_i)
+                    d["seg_ids"] = new_seg
+                    d["tone_mods"] = new_tm
+                    d["wb_flags"] = new_wb
+                    d["subversion"] = 71
+                elif not use_segmental:
+                    new_ph = []
+                    for raw_t in d["texts"]:
+                        st = sanitize_tts_text(str(raw_t))
+                        new_ph.append(text_to_phoneme_ids(st if st else str(raw_t)))
+                    d["ph_ids"] = new_ph
+
             sid = len(self.shards)
             self.shards.append(d)
             offs = d["mel_offsets"]
-            n = int(d["n_utts"])
-            is_stu = sp.name.startswith("studio_")
+            is_stu = sp.name.startswith("studio_") or sp.name.startswith("qwen_studio_")
+            is_codec = sp.name.startswith("found_codec_")
+            tok_list = (d.get("seg_ids") or d["ph_ids"]) if use_segmental else d["ph_ids"]
             for i in range(n):
                 t_len = int(offs[i + 1] - offs[i])
-                l_len = len(d["ph_ids"][i])
-                if t_len < l_len + 2 or t_len > 950 or l_len < 4:
+                l_len = len(tok_list[i])
+                if t_len < l_len + 2 or t_len > 1050 or l_len < 4:
                     continue
-                if is_stu and len(self.val_items) < 24 and (i % 60 == 0):
+                if is_stu and len(self.val_items) < 32 and (i % 95 == 0):
                     self.val_items.append((sid, i))
                 else:
                     entry = (sid, i, t_len)
                     if is_stu:
                         self.studio_idx.append(entry)
+                    elif is_codec:
+                        self.found_codec_idx.append(entry)
                     else:
-                        self.found_idx.append(entry)
+                        self.found_raw_idx.append(entry)
 
     def sample_bucketed_batch(
         self,
         batch_size: int,
         studio_prob: float,
+        codec_prob: float,
         rng: random.Random,
         device: torch.device,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Sample 8x pool and pick a contiguous length-matched slice of `batch_size` for <8% padding waste!
+    ):
         pool_n = batch_size * 8
         cands: List[Tuple[int, int, int]] = []
         for _ in range(pool_n):
-            use_stu = (rng.random() < studio_prob and len(self.studio_idx) > 0) or (len(self.found_idx) == 0)
-            src = self.studio_idx if use_stu else self.found_idx
+            r_u = rng.random()
+            if r_u < studio_prob and len(self.studio_idx) > 0:
+                src = self.studio_idx
+            elif r_u < (studio_prob + codec_prob) and len(self.found_codec_idx) > 0:
+                src = self.found_codec_idx
+            elif len(self.found_raw_idx) > 0:
+                src = self.found_raw_idx
+            elif len(self.studio_idx) > 0:
+                src = self.studio_idx
+            else:
+                src = self.found_codec_idx
             cands.append(rng.choice(src))
         cands.sort(key=lambda x: x[2])
-        start = rng.randint(0, len(cands) - batch_size)
+        start = rng.randint(0, max(0, len(cands) - batch_size))
         picked = cands[start : start + batch_size]
         max_t = max(x[2] for x in picked)
-        b_cap = max(8, min(batch_size, 14000 // max(1, max_t)))
+        b_cap = max(6, min(batch_size, 10200 // max(1, max_t)))
         picked = picked[:b_cap]
         return self.collate_entries([(s, i) for s, i, _ in picked], device=device)
 
-    def collate_entries(
-        self, pairs: List[Tuple[int, int]], device: torch.device
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def collate_entries(self, pairs: List[Tuple[int, int]], device: torch.device):
         B = len(pairs)
-        l_lens_l = [len(self.shards[s]["ph_ids"][i]) for s, i in pairs]
-        t_lens_l = [int(self.shards[s]["mel_offsets"][i + 1] - self.shards[s]["mel_offsets"][i]) for s, i in pairs]
+        l_lens_l = []
+        t_lens_l = []
+        for s, i in pairs:
+            d = self.shards[s]
+            s_ids = ((d.get("seg_ids") or d["ph_ids"]) if self.use_segmental else d["ph_ids"])[i]
+            l_lens_l.append(len(s_ids))
+            t_lens_l.append(int(d["mel_offsets"][i + 1] - d["mel_offsets"][i]))
         L_max = max(l_lens_l)
         T_max = max(t_lens_l)
 
         ph_pad = torch.zeros((B, L_max), dtype=torch.long)
+        tm_pad = torch.zeros((B, L_max), dtype=torch.long)
+        wb_pad = torch.zeros((B, L_max), dtype=torch.long)
         mel_pad = torch.zeros((B, T_max, 100), dtype=torch.float32)
+        f0_pad = torch.zeros((B, T_max), dtype=torch.float32)
+        uv_pad = torch.zeros((B, T_max), dtype=torch.float32)
+        en_pad = torch.full((B, T_max), -9.0, dtype=torch.float32)
         ec_pad = torch.zeros((B, 1024), dtype=torch.float32)
         aid_pad = torch.zeros((B,), dtype=torch.long)
 
         for bi, (s, i) in enumerate(pairs):
             d = self.shards[s]
-            pids = d["ph_ids"][i]
-            ph_pad[bi, : len(pids)] = torch.tensor(pids, dtype=torch.long)
+            s_ids = ((d.get("seg_ids") or d["ph_ids"]) if self.use_segmental else d["ph_ids"])[i]
+            L_i = len(s_ids)
+            ph_pad[bi, :L_i] = torch.tensor(s_ids, dtype=torch.long)
+            if self.use_segmental and "tone_mods" in d:
+                tm_pad[bi, :L_i] = torch.tensor(d["tone_mods"][i], dtype=torch.long)
+            if self.use_segmental and "wb_flags" in d:
+                wb_pad[bi, :L_i] = torch.tensor(d["wb_flags"][i], dtype=torch.long)
+
             m0 = int(d["mel_offsets"][i])
             m1 = int(d["mel_offsets"][i + 1])
-            mel_pad[bi, : m1 - m0, :] = d["mel_flat"][m0:m1].float()
+            T_i = m1 - m0
+            mel_pad[bi, :T_i, :] = d["mel_flat"][m0:m1].float()
+            if "f0_flat" in d:
+                f0_pad[bi, :T_i] = d["f0_flat"][m0:m1].float()
+                uv_pad[bi, :T_i] = d["uv_flat"][m0:m1].float()
+                en_pad[bi, :T_i] = d["energy_flat"][m0:m1].float()
             ec_pad[bi] = d["ecapa"][i].float()
             aid_pad[bi] = int(d["anime_ids"][i])
 
         return (
             ph_pad.to(device=device, non_blocking=True),
+            tm_pad.to(device=device, non_blocking=True),
+            wb_pad.to(device=device, non_blocking=True),
             torch.tensor(l_lens_l, dtype=torch.long, device=device),
             mel_pad.to(device=device, non_blocking=True),
+            f0_pad.to(device=device, non_blocking=True),
+            uv_pad.to(device=device, non_blocking=True),
+            en_pad.to(device=device, non_blocking=True),
             torch.tensor(t_lens_l, dtype=torch.long, device=device),
             ec_pad.to(device=device, non_blocking=True),
             aid_pad.to(device=device, non_blocking=True),
@@ -150,13 +214,14 @@ def main() -> int:
     ap.add_argument("--vocos-ckpt", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--resume", type=Path, default=None)
-    ap.add_argument("--batch-size", type=int, default=28)
+    ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--s1-steps", type=int, default=16000)
     ap.add_argument("--s2-steps", type=int, default=8000)
-    ap.add_argument("--lr-s1", type=float, default=3.5e-4)
-    ap.add_argument("--lr-s2", type=float, default=1.5e-4)
-    ap.add_argument("--ema-decay", type=float, default=0.9985)
+    ap.add_argument("--lr-s1", type=float, default=4.0e-4)
+    ap.add_argument("--lr-s2", type=float, default=1.6e-4)
+    ap.add_argument("--ema-decay", type=float, default=0.998)
     ap.add_argument("--reset-step", action="store_true")
+    ap.add_argument("--raw-only", action="store_true")
     ap.add_argument("--val-every", type=int, default=2000)
     ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--seed", type=int, default=20261229)
@@ -191,15 +256,33 @@ def main() -> int:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         (args.out_dir / "val_wavs").mkdir(parents=True, exist_ok=True)
 
-    pool = PackedMelPool(args.shards_dir)
+    resumed_ck: Optional[Dict[str, Any]] = None
+    cfg = PureMelFlowConfig()
+    if args.resume and args.resume.is_file():
+        resumed_ck = torch.load(str(args.resume), map_location="cpu", weights_only=False)
+        sd_r = resumed_ck["model"] if "model" in resumed_ck else resumed_ck
+        raw_cfg = dict(resumed_ck.get("cfg", {}))
+        if "version" not in raw_cfg and "tone_emb.weight" not in sd_r:
+            raw_cfg.update({
+                "version": 6,
+                "use_segmental_g2p": False,
+                "use_pitch_energy": False,
+                "use_frame_prior_refiner": False,
+                "use_2d_freq_conv": False,
+                "gaussian_source_cfg": False,
+            })
+        valid_f = set(PureMelFlowConfig.__dataclass_fields__.keys())
+        cfg = PureMelFlowConfig(**{k: v for k, v in raw_cfg.items() if k in valid_f})
+
+    pool = PackedSegmentalMelPool(args.shards_dir, use_segmental=cfg.use_segmental_g2p, raw_only=args.raw_only)
     ecapa_bank = load_ecapa_bank(args.ecapa_pt)
     if rank == 0:
         print(
-            f"[PureMelFlow DDP] world={world} | studio={len(pool.studio_idx)}, found={len(pool.found_idx)}, val={len(pool.val_items)}",
+            f"[PureMelFlow V{cfg.version} DDP] world={world} | studio={len(pool.studio_idx)}, found_raw={len(pool.found_raw_idx)}, "
+            f"found_codec={len(pool.found_codec_idx)}, val={len(pool.val_items)}",
             flush=True,
         )
 
-    cfg = PureMelFlowConfig()
     model = Rwkv7MelFlowTTS(cfg).to(device=device)
     vocos: Optional[Rwkv7VocosVocoder] = None
     if rank == 0 and args.vocos_ckpt.is_file():
@@ -207,21 +290,25 @@ def main() -> int:
 
     start_step = 0
     best_val = 1e9
-    if args.resume and args.resume.is_file():
-        ck = torch.load(str(args.resume), map_location="cpu", weights_only=False)
-        model.load_state_dict(ck["model"], strict=True)
-        start_step = 0 if args.reset_step else int(ck.get("step", 0))
-        best_val = 1e9 if args.reset_step else float(ck.get("best_val", 1e9))
+    is_resumed = resumed_ck is not None
+    if resumed_ck is not None:
+        sd_r = resumed_ck["model"] if "model" in resumed_ck else resumed_ck
+        model.load_state_dict(sd_r, strict=True)
+        start_step = 0 if args.reset_step else int(resumed_ck.get("step", 0))
+        best_val = 1e9 if args.reset_step else float(resumed_ck.get("best_val", 1e9))
+        del resumed_ck
 
     if rank == 0:
         n_params = sum(p.numel() for p in model.parameters()) / 1e6
-        print(f"[PureMelFlow] Student params = {n_params:.2f}M (`0` Attention, `0` Borrowed, `0` Early-EOS!)", flush=True)
+        print(
+            f"[PureMelFlowV7] Student params = {n_params:.2f}M (Segmental G2P + F0/Energy + Smooth Prior + 2D Flow, 0 Attention!)",
+            flush=True,
+        )
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr_s1, betas=(0.9, 0.98), weight_decay=1e-2)
     mod_ddp = DDP(model, device_ids=[local_rank], broadcast_buffers=False) if ddp else model
     raw_mod: Rwkv7MelFlowTTS = mod_ddp.module if ddp else mod_ddp  # type: ignore[assignment]
 
-    # FP32 Exponential Moving Average (`EMA`) on rank 0 for silky-smooth OT-CFM inference trajectories
     ema_sd: Optional[Dict[str, torch.Tensor]] = None
     eval_mod: Optional[Rwkv7MelFlowTTS] = None
     if rank == 0:
@@ -242,7 +329,7 @@ def main() -> int:
         else:
             raw_mod.eval()
 
-        sums = {"loss": 0.0, "cfm": 0.0, "prior": 0.0, "dur": 0.0}
+        sums = {"loss": 0.0, "cfm": 0.0, "prior": 0.0, "dur": 0.0, "pe": 0.0}
         cnt = 0
         with torch.random.fork_rng(devices=[device]):
             torch.manual_seed(424242)
@@ -251,9 +338,15 @@ def main() -> int:
                 chunk = pool.val_items[b0 : b0 + 8]
                 if not chunk:
                     continue
-                ph_b, ll_b, ym_b, tl_b, ec_b, aid_b = pool.collate_entries(chunk, device=device)
+                ph_b, tm_b, wb_b, ll_b, ym_b, f0_b, uv_b, en_b, tl_b, ec_b, aid_b = pool.collate_entries(
+                    chunk, device=device
+                )
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    _, m = target_m.forward_loss(ph_b, ll_b, ym_b, tl_b, ec_b, aid_b, diag_prior_w=0.02)
+                    _, m = target_m.forward_loss(
+                        ph_b, ll_b, ym_b, tl_b, ec_b, aid_b,
+                        tone_mods=tm_b, wb_flags=wb_b, f0_hz_gt=f0_b, uv_gt=uv_b, log_energy_gt=en_b,
+                        diag_prior_w=0.02,
+                    )
                 for k in sums:
                     sums[k] += m[k]
                 cnt += 1
@@ -271,10 +364,10 @@ def main() -> int:
                         ec[SPEAKER_IDS[spk]] = 1.0
                     aid = SPEAKER_IDS[spk] + 1
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        mel_hat = target_m.synthesize_mel(
-                            txt, ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.22, temperature=0.48
+                        mel_hat, f0_hat = target_m.synthesize_mel(
+                            txt, ec, anime_spk_id=aid, n_steps=16, return_f0=True
                         )
-                        wav = vocos.decode_mel(mel_hat)
+                        wav = vocos.decode_mel(mel_hat, f0_hz=f0_hat)
                     sf.write(
                         str(args.out_dir / "val_wavs" / f"step{cur_step:06d}_{spk}_{lang}.wav"),
                         wav.cpu().numpy(),
@@ -286,37 +379,47 @@ def main() -> int:
     for step in range(start_step + 1, tot_steps + 1):
         in_s2 = step > args.s1_steps
         if not in_s2:
-            lr_cur = args.lr_s1 * phase_lr(step - 1, args.s1_steps, warmup=400)
-            stu_prob = 0.25
+            lr_cur = args.lr_s1 * phase_lr(step - 1, args.s1_steps, warmup=450)
+            has_raw = len(pool.found_raw_idx) > 0
+            has_cod = len(pool.found_codec_idx) > 0
+            if has_raw and has_cod:
+                stu_prob, cod_prob = 0.54, 0.22
+            elif has_raw:
+                stu_prob, cod_prob = 0.72, 0.0
+            elif has_cod:
+                stu_prob, cod_prob = 0.75, 0.25
+            else:
+                stu_prob, cod_prob = 1.0, 0.0
         else:
             lr_cur = args.lr_s2 * phase_lr(step - args.s1_steps - 1, args.s2_steps, warmup=250)
-            stu_prob = 0.78
+            # Stage 2 strictly drops 12Hz-codec foundation (`cod_prob = 0.0`) so harmonics are 100% raw-24kHz clean!
+            stu_prob = 0.88 if len(pool.found_raw_idx) > 0 else 1.0
+            cod_prob = 0.0
             if step == args.s1_steps + 1:
-                best_val = 1e9  # Track best Stage-2 studio checkpoint independently
+                best_val = 1e9
 
         for pg in opt.param_groups:
             pg["lr"] = lr_cur
 
-        # Smooth diagonal MAS alignment guide over first 3,500 Stage-1 steps (`0.55 -> 0.02`)
-        diag_w = 0.02 if in_s2 else max(0.02, 0.55 * (1.0 - min(1.0, float(step - 1) / 3500.0)))
+        anneal_steps = min(3000.0, max(600.0, float(args.s1_steps) * 0.35))
+        diag_w = 0.020 if (in_s2 or is_resumed) else max(0.025, 0.45 * (1.0 - min(1.0, float(step - 1) / anneal_steps)))
 
-        ph_b, ll_b, ym_b, tl_b, ec_b, aid_b = pool.sample_bucketed_batch(
-            args.batch_size, studio_prob=stu_prob, rng=rng, device=device
+        ph_b, tm_b, wb_b, ll_b, ym_b, f0_b, uv_b, en_b, tl_b, ec_b, aid_b = pool.sample_bucketed_batch(
+            args.batch_size, studio_prob=stu_prob, codec_prob=cod_prob, rng=rng, device=device
         )
 
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            loss, m = raw_mod.forward_loss(ph_b, ll_b, ym_b, tl_b, ec_b, aid_b, diag_prior_w=diag_w) if not ddp else mod_ddp(
-                ph_b, ll_b, ym_b, tl_b, ec_b, aid_b, diag_w
-            )
+            loss, m = mod_ddp(ph_b, ll_b, ym_b, tl_b, ec_b, aid_b, tm_b, wb_b, f0_b, uv_b, en_b, diag_w)
         if not torch.isfinite(loss):
             opt.zero_grad(set_to_none=True)
             continue
         loss.backward()
         gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.5).item())
         opt.step()
+
         if rank == 0 and ema_sd is not None:
-            d_ema = float(args.ema_decay)
+            d_ema = float(args.ema_decay) if is_resumed else min(float(args.ema_decay), float(step) / float(step + 15))
             with torch.no_grad():
                 for k_e, v_cur in raw_mod.state_dict().items():
                     ema_sd[k_e].mul_(d_ema).add_(v_cur.detach().float(), alpha=1.0 - d_ema)
@@ -325,11 +428,11 @@ def main() -> int:
             el = time.time() - t0
             it_s = (step - start_step) / max(1e-3, el)
             eta_m = (tot_steps - step) / max(1e-3, it_s) / 60.0
-            st_tag = "S2-Studio" if in_s2 else "S1-Found"
+            st_tag = "S2-Polish" if in_s2 else "S1-Studio"
             print(
-                f"[PureMelFlow {st_tag} {step:5d}/{tot_steps}] "
-                f"loss={m['loss']:.4f} cfm={m['cfm']:.4f} prior={m['prior']:.4f} dur={m['dur']:.4f} "
-                f"diag={diag_w:.2f} lr={lr_cur:.2e} gnorm={gnorm:.2f} | {it_s:.2f} it/s ETA {eta_m:.1f}m",
+                f"[PureMelFlowV7 {st_tag} {step:5d}/{tot_steps}] "
+                f"loss={m['loss']:.4f} cfm={m['cfm']:.4f} prior={m['prior']:.4f} dur={m['dur']:.4f} pe={m['pe']:.4f} "
+                f"diag={diag_w:.3f} lr={lr_cur:.2e} gnorm={gnorm:.2f} | {it_s:.2f} it/s ETA {eta_m:.1f}m",
                 flush=True,
             )
 
@@ -340,8 +443,8 @@ def main() -> int:
                 if is_best:
                     best_val = vm["loss"]
                 print(
-                    f"  --> [VAL step {step}] loss={vm['loss']:.4f} (cfm={vm['cfm']:.4f}, prior={vm['prior']:.4f}, dur={vm['dur']:.4f}) "
-                    f"best={best_val:.4f} {'*BEST*' if is_best else ''}",
+                    f"  --> [VAL step {step}] loss={vm['loss']:.4f} (cfm={vm['cfm']:.4f}, prior={vm['prior']:.4f}, "
+                    f"dur={vm['dur']:.4f}, pe={vm['pe']:.4f}) best={best_val:.4f} {'*BEST*' if is_best else ''}",
                     flush=True,
                 )
                 save_sd = (
@@ -350,7 +453,7 @@ def main() -> int:
                     else {k: v.detach().cpu().float() for k, v in raw_mod.state_dict().items()}
                 )
                 payload = {
-                    "arch": "rwkv7_pure_melflow_v6",
+                    "arch": "rwkv7_pure_melflow_v6" if cfg.version == 6 else "rwkv7_pure_melflow_v7",
                     "step": step,
                     "stage": 2 if in_s2 else 1,
                     "val_metrics": vm,

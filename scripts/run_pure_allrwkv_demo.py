@@ -158,9 +158,29 @@ def _synth_stream_clip(synth: AssistantSynth, voice_id: str, text: str, target_r
     if full_raw is None or len(full_raw) == 0:
         full_raw = np.zeros(int(0.5 * SR_AUDIO), dtype=np.float32)
     raw_dur_s = max(0.05, len(full_raw) / SR_AUDIO)
-    w = trim_silence(full_raw, SR_AUDIO, thresh=0.008, pad_ms=35)
+    w = trim_silence(full_raw, SR_AUDIO, thresh=0.007, pad_ms=120)
     w = normalize_rms(w, target_rms=target_rms)
     return w, round(ttfa_ms or (tot_s * 1000.0), 1), round(tot_s / raw_dur_s, 3)
+
+
+def _resample_24k_to_16k_clean(wav_24k: np.ndarray) -> np.ndarray:
+    """Polyphase anti-aliased `24 kHz -> 16 kHz` decimation (`0` `8-12 kHz` harmonic fold-over into `4-8 kHz` sibilants!)."""
+    if len(wav_24k) == 0:
+        return np.zeros(0, dtype=np.float32)
+    try:
+        from scipy.signal import resample_poly
+
+        return resample_poly(np.asarray(wav_24k, dtype=np.float32), 2, 3).astype(np.float32, copy=False)
+    except Exception:
+        return resample_linear(wav_24k, SR_AUDIO, SR_CTRL)
+
+
+def _room_tone(n_samples: int, seed_offset: int = 0) -> np.ndarray:
+    """`-78 dBFS` (`1.25e-4`) dithered room tone so Kaldi LFR log-Mel never hits artificial digital-zero `-15.94` spikes."""
+    if n_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    rng_np = np.random.default_rng(20261229 + seed_offset)
+    return (rng_np.standard_normal(n_samples) * 1.25e-4).astype(np.float32)
 
 
 def _synth_clean_utterance(
@@ -480,7 +500,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         voc_stream_diff = float((wav_full - wav_stream).abs().max().item())
 
-    # Start C++ Pure RWKV-7 Causal Ear (0.4B) + Five-State RWKV-7 1.5B Engine
+    # Start C++ Pure RWKV-7 Causal Ear (0.4B) + Five-State RWKV-7 1.5B Engine (exact live tool-enabled server mode!)
     cfg = DuplexConfig(
         profile="1.5b-bilingual-allrwkv",
         gpu_id=args.gpu_id,
@@ -489,25 +509,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         tts_backend="rwkv_pure",
     )
     cmd = resolve_engine_command(cfg)
-    for extra_flag in ("--offline-voice-direct",):
-        if extra_flag not in cmd:
-            cmd.append(extra_flag)
-    if "--max-think-tokens" not in cmd:
-        cmd.extend(["--max-think-tokens", "120"])
     eng = V4Client(cmd, args.gpu_id)
     # Note: duplex_v4_cli's `vram_used_mib` queries device-wide `cudaMemGetInfo`, which already includes TTS!
     total_vram_gib = round(float(eng.ready_info.get("vram_used_mib", 0.0)) / 1024.0, 2)
     eng_vram_gib = round(max(0.1, total_vram_gib - tts_vram_gib), 2)
-    cn_prompt_p = ROOT / "benchmarks/humdial_fdbench/prompt_duplex_cn_v2.txt"
-    en_prompt_p = ROOT / "benchmarks/full_duplex_bench_en/prompt_duplex_en_v1.txt"
-    cn_prompt = cn_prompt_p.read_text(encoding="utf-8").strip() if cn_prompt_p.is_file() else build_persona_system_prompt("march7th")
-    en_prompt_raw = en_prompt_p.read_text(encoding="utf-8").strip() if en_prompt_p.is_file() else build_persona_system_prompt("furina")
-    furina_en_prompt = (
-        en_prompt_raw.replace("March 7th (三月七)", "Furina")
-        .replace("March 7th / 三月七", "Furina")
-        .replace("March 7th", "Furina")
-        .replace("三月七", "Furina")
-    )
+    cn_prompt = build_persona_system_prompt("march7th")
+    furina_en_prompt = build_persona_system_prompt("furina")
     eng.call({"cmd": "set_system_prompt", "system_prompt": cn_prompt})
     dsh_tools = DshLiveToolExecutor()
 
@@ -654,10 +661,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         nonlocal t_cur
         if record_user and len(wav_24k) > 0:
             rec.add_user(t_cur, wav_24k)
-        pcm_16k = resample_linear(wav_24k, SR_AUDIO, SR_CTRL)
+        pcm_16k = _resample_24k_to_16k_clean(wav_24k)
         rem = len(pcm_16k) % CHUNK_16K
         if rem:
-            pcm_16k = np.concatenate([pcm_16k, np.zeros(CHUNK_16K - rem, dtype=np.float32)])
+            pcm_16k = np.concatenate([pcm_16k, _room_tone(CHUNK_16K - rem, 11)])
         streamed: List[np.ndarray] = []
         steps: List[Dict[str, Any]] = []
         for pos in range(0, len(pcm_16k), CHUNK_16K):
@@ -677,9 +684,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return None, (np.concatenate(streamed) if streamed else np.zeros(0, dtype=np.float32)), steps
 
     def run_brain_turn(pcm_16k: np.ndarray) -> Tuple[Dict[str, Any], bool]:
-        clean_16k = trim_silence(pcm_16k, SR_CTRL, thresh=0.005, pad_ms=180)
+        clean_16k = trim_silence(pcm_16k, SR_CTRL, thresh=0.005, pad_ms=220)
         if len(clean_16k) < CHUNK_16K:
             clean_16k = pcm_16k
+        clean_16k = np.concatenate([
+            _room_tone(int(0.22 * SR_CTRL), 21),
+            clean_16k,
+            _room_tone(int(0.32 * SR_CTRL), 22),
+        ])
         turn = eng.call({
             "cmd": "begin_turn_audio",
             "pcm_i16_b64": pcm_f32_to_i16_b64(clean_16k),
@@ -721,11 +733,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if record_user and len(user_wav_24k) > 0:
             rec.add_user(t_cur, user_wav_24k)
 
-        padded_24k = np.concatenate([user_wav_24k, np.zeros(int(1.8 * SR_AUDIO), dtype=np.float32)])
-        pcm_16k = resample_linear(padded_24k, SR_AUDIO, SR_CTRL)
+        padded_24k = np.concatenate([user_wav_24k, _room_tone(int(1.8 * SR_AUDIO), 31)])
+        pcm_16k = _resample_24k_to_16k_clean(padded_24k)
         rem = len(pcm_16k) % CHUNK_16K
         if rem:
-            pcm_16k = np.concatenate([pcm_16k, np.zeros(CHUNK_16K - rem, dtype=np.float32)])
+            pcm_16k = np.concatenate([pcm_16k, _room_tone(CHUNK_16K - rem, 32)])
 
         speech_16k_len = int(round(len(user_wav_24k) * SR_CTRL / SR_AUDIO))
         acc: List[np.ndarray] = []
@@ -799,9 +811,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     segs1 = turn1.get("segments") or [{"text": turn1.get("spoken_text", "明天成都天气挺舒服的，出门记得带把晴雨伞哟！"), "emotion": "开心"}]
     wavs1 = synth.synth_turn_segments(segs1)
 
+    t1_txt = turn1.get("spoken_text", "").strip()
     score_items.append({
-        "name": "非 VAD 句中思考停顿零抢话（含预生成静默回滚）",
-        "passed": zero_premature_cutin and len(turn1.get("spoken_text", "").strip()) > 0,
+        "name": "非 VAD 句中思考停顿零抢话 + 零 ASR 实时联网天气查询",
+        "passed": zero_premature_cutin and len(t1_txt) > 0 and used_tool1 and ("查一下" not in t1_txt),
         "metric": f"0 cut-in, cancels={spec_cancels1}, parity={spec_parity1:.6f}, tool={used_tool1}",
     })
 
@@ -905,7 +918,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             eng.call({"cmd": "confirm_played", "turn_id": t2p_id, "seg_idx": seg_i})
     eng.call({"cmd": "finalize", "aborted": False})
 
-    barge_ok = (rollback_parity == 0.0) and len(spoken_cq.strip()) > 0
+    barge_ok = (
+        (rollback_parity == 0.0)
+        and len(spoken_cq.strip()) > 0
+        and ("重庆" in spoken_cq)
+        and ("从轻" not in spoken_cq)
+        and (spoken_cq.strip() != t1_txt)
+    )
     score_items.append({
         "name": "中途硬打断 20ms 停播与 S_confirmed 记忆精确回滚",
         "passed": barge_ok,
@@ -940,7 +959,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ascii_letters = sum(1 for c in spoken_en if c.isascii() and c.isalpha())
     has_cjk = any("\u4e00" <= c <= "\u9fff" for c in spoken_en)
-    en_ok = ascii_letters >= 35 and (not has_cjk) and any(len(w) > 0 for w in wavs3_en)
+    en_low = spoken_en.lower()
+    en_ok = (
+        ascii_letters >= 35
+        and (not has_cjk)
+        and ("ai assistant" not in en_low)
+        and ("french-speaking" not in en_low)
+        and any(len(w) > 0 for w in wavs3_en)
+    )
     score_items.append({
         "name": "运行时热切换角色人设 (S_sys) + 英语口语全双工生成",
         "passed": en_ok,
@@ -963,13 +989,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     dur_sec = rec.export(stereo_wav, mix_wav)
 
     n_pass = sum(1 for it in score_items if it["passed"])
+    v_num = getattr(getattr(synth._rwkv_talker, "cfg", None), "version", 6) if is_v6 else 5
     arch_str = (
-        "All-RWKV v4 Pure (RwkvCausalEar-0.4B + RWKV-7-1.5B + Rwkv7MelFlowTTS-V6 + Rwkv7VocosVocoder-24kHz)"
+        f"All-RWKV v4 Pure (RwkvCausalEar-0.4B + RWKV-7-1.5B + Rwkv7MelFlowTTS-V{v_num} + Rwkv7VocosVocoder-24kHz)"
         if is_v6
         else "All-RWKV v3 Pure (RwkvCausalEar-0.4B + RWKV-7-1.5B + Rwkv7PureTalkerV5 + Rwkv7CausalVocoder)"
     )
     tts_chain_lbl = (
-        "Rwkv7MelFlowTTS V6 (21L 纯 RWKV-7 单调时长流匹配) → Rwkv7VocosVocoder (8L RWKV-7 + ConvNeXt iSTFT 24kHz)"
+        (
+            "Rwkv7MelFlowTTS V7 (26L 纯 RWKV-7 音段级音高能量先验锚定流匹配) → Rwkv7VocosVocoder (8L RWKV-7 + ConvNeXt iSTFT 24kHz)"
+            if v_num >= 7
+            else "Rwkv7MelFlowTTS V6 (21L 纯 RWKV-7 单调时长流匹配) → Rwkv7VocosVocoder (8L RWKV-7 + ConvNeXt iSTFT 24kHz)"
+        )
         if is_v6
         else "Rwkv7PureTalkerV5 (34L 纯 RWKV-7) → Rwkv7CausalVocoder (12L RWKV-7 + 因果 SnakeBeta 24kHz)"
     )

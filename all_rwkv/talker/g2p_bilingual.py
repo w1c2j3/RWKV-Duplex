@@ -144,8 +144,8 @@ LETTER_ARPABET: Dict[str, Tuple[str, ...]] = {
 EXPLICIT_ACRONYMS = {
     "AI", "API", "AR", "ARM", "ASR", "AEC", "AMD", "BF", "BPE", "CER", "CFG", "CLI", "CNN", "CPU",
     "CSS", "CTC", "DB", "DDP", "DNS", "DSH", "EN", "EOS", "BOS", "F0", "FP", "FPS", "GB", "GIB",
-    "GPU", "GTX", "GUI", "HR", "HTML", "HTTP", "HTTPS", "HZ", "KHZ", "ID", "IDE", "IO", "IP",
-    "IPC", "KL", "LAN", "LFR", "LLM", "LORA", "MLP", "MB", "MIB", "MP", "MSE", "NPU", "NVCC",
+    "GPU", "GPT", "GTX", "GUI", "HR", "HTML", "HTTP", "HTTPS", "HZ", "KHZ", "MHZ", "GHZ", "ID", "IDE", "IO", "IP",
+    "IPC", "KIB", "KL", "LAN", "LFR", "LLM", "LORA", "MLP", "MB", "MIB", "MP", "MSE", "NPU", "NVCC",
     "NVME", "OOD", "OS", "PC", "PCM", "PDF", "PID", "PR", "QA", "QC", "QKV", "QNN", "RGB", "RL",
     "RMS", "RNN", "RTF", "RTX", "RVQ", "SDK", "SDPA", "SFT", "SM", "SQL", "SR", "SSD", "SSH",
     "SSL", "SSRF", "TCP", "TPU", "TTFA", "TTS", "TV", "UDP", "UI", "UK", "URL", "US", "USA",
@@ -185,10 +185,23 @@ _CORE_ARPABET_RAW: Dict[str, str] = {
     "decibels": "D EH1 S AH0 B AH0 L Z",
     "gigabyte": "G IH1 G AH0 B AY2 T",
     "gigabytes": "G IH1 G AH0 B AY2 T S",
+    "gib": "G IH1 G AH0 B AY2 T S",
     "megabyte": "M EH1 G AH0 B AY2 T",
     "megabytes": "M EH1 G AH0 B AY2 T S",
+    "mib": "M EH1 G AH0 B AY2 T S",
+    "kilobytes": "K IH1 L AH0 B AY2 T S",
+    "kib": "K IH1 L AH0 B AY2 T S",
     "blackwell": "B L AE1 K W EH2 L",
     "furina": "F UH0 R IY1 N AH0",
+    "fontaine": "F AA0 N T EY1 N",
+    "epiclese": "EH1 P IH0 K L IY2 Z",
+    "liyue": "L IY1 Y W EH2",
+    "chengdu": "CH AH1 NG D UW1",
+    "chongqing": "CH AO1 NG CH IH1 NG",
+    "deepseek": "D IY1 P S IY2 K",
+    "pytorch": "P AY1 T AO2 R CH",
+    "github": "G IH1 T HH AH2 B",
+    "openai": "OW2 P AH0 N EY1 AY1",
     "kafka": "K AA1 F K AH0",
     "zhongli": "JH OW1 NG L IY1",
     "aventurine": "AH0 V EH1 N CH ER0 IH0 N",
@@ -197,6 +210,18 @@ _CORE_ARPABET_RAW: Dict[str, str] = {
     "mandarin": "M AE1 N D ER0 IH0 N",
     "english": "IH1 NG G L IH0 SH",
     "chinese": "CH AY0 N IY1 Z",
+    "dan": "D AE1 N",
+    "heng": "HH EH1 NG",
+    "opera": "AA1 P ER0 AH0",
+    "hydro": "HH AY1 D R OW0",
+    "archon": "AA1 R K AA2 N",
+    "express": "IH0 K S P R EH1 S",
+    "astral": "AE1 S T R AH0 L",
+    "recurrence": "R IH0 K ER1 AH0 N S",
+    "prosody": "P R AA1 S AH0 D IY0",
+    "drizzle": "D R IH1 Z AH0 L",
+    "celsius": "S EH1 L S IY0 AH0 S",
+    "degrees": "D IH0 G R IY1 Z",
     # Numbers & Ordinals
     "zero": "Z IH1 R OW0", "oh": "OW1", "one": "W AH1 N", "two": "T UW1", "three": "TH R IY1",
     "four": "F AO1 R", "five": "F AY1 V", "six": "S IH1 K S", "seven": "S EH1 V AH0 N",
@@ -700,29 +725,50 @@ def english_word_to_arpabet_tokens(word: str, all_caps_context: bool = False) ->
             return ["E_AH0"]
         return _sanitize_arpabet_seq(LETTER_ARPABET[w.upper()])
 
-    # 2. Acronym / initialism check FIRST (guarantees GPU -> E_JH E_IY1 E_P E_IY1 E_Y E_UW1 everywhere!)
+    # 2. Acronym / initialism check FIRST (guarantees GPU -> E_JH E_IY1 <wb> E_P E_IY1 <wb> E_Y E_UW1 everywhere!)
     is_ac, letters, plural_s = _is_acronym_token(w, all_caps_context=all_caps_context)
     if is_ac:
-        phs: List[str] = []
-        for ch in letters:
-            phs.extend(LETTER_ARPABET.get(ch, ()))
-        if plural_s and phs:
-            phs.append("S" if phs[-1] in ("P", "T", "K", "F", "TH") else "Z")
-        return _sanitize_arpabet_seq(phs)
+        out_ac_toks: List[str] = []
+        for idx_l, ch in enumerate(letters):
+            l_seq = list(LETTER_ARPABET.get(ch, ()))
+            if idx_l == len(letters) - 1 and plural_s and l_seq:
+                l_seq.append("S" if l_seq[-1] in ("P", "T", "K", "F", "TH") else "Z")
+            san_l = _sanitize_arpabet_seq(l_seq)
+            if san_l:
+                if out_ac_toks:
+                    out_ac_toks.append("<wb>")
+                out_ac_toks.extend(san_l)
+        return out_ac_toks
 
     low = w.lower()
 
     # 3. Domain overrides that standard CMUdict lacks (`qwen`, `cuda`, `wifi`, `rwkv`, etc.)
-    if low in ("cuda", "qwen", "wifi", "wi-fi", "vram", "onnx", "muon", "pinyin", "arpabet",
-               "furina", "zhongli", "aventurine", "silverwolf", "uh-huh", "gotcha"):
+    if low in (
+        "cuda", "qwen", "wifi", "wi-fi", "vram", "onnx", "muon", "pinyin", "arpabet",
+        "furina", "fontaine", "epiclese", "liyue", "chengdu", "chongqing", "deepseek",
+        "pytorch", "github", "openai", "gib", "mib", "kib",
+        "zhongli", "aventurine", "silverwolf", "uh-huh", "gotcha",
+    ):
         return _sanitize_arpabet_seq(CORE_ARPABET[low])
 
-    # 4. Hyphenated compound English word (e.g. 'code-switching', 'zero-shot', 'full-duplex')
+    # 3b. Mixed-case initialisms like `ChatGPT`, `macOS`, `iOS`, `OpenAI`
+    if low == "chatgpt":
+        return ["E_CH", "E_AE1", "E_T", "<wb>", "E_JH", "E_IY1", "<wb>", "E_P", "E_IY1", "<wb>", "E_T", "E_IY1"]
+    if low == "ios":
+        return ["E_AY1", "<wb>", "E_OW1", "<wb>", "E_EH1", "E_S"]
+    if low == "macos":
+        return ["E_M", "E_AE1", "E_K", "<wb>", "E_OW1", "<wb>", "E_EH1", "E_S"]
+
+    # 4. Hyphenated compound English word (e.g. 'code-switching', 'zero-shot', 'French-speaking')
     if "-" in low:
         parts = [p for p in w.split("-") if p]
         out_h: List[str] = []
-        for p in parts:
-            out_h.extend(english_word_to_arpabet_tokens(p, all_caps_context=all_caps_context))
+        for idx_p, p in enumerate(parts):
+            sub_t = english_word_to_arpabet_tokens(p, all_caps_context=all_caps_context)
+            if sub_t:
+                if out_h and out_h[-1] != "<wb>":
+                    out_h.append("<wb>")
+                out_h.extend(sub_t)
         return out_h
 
     # 5. Primary `g2p_en` backend when installed
@@ -939,34 +985,42 @@ def _detect_number_is_english(text: str, start: int, end: int, has_any_cjk: bool
     return False
 
 
-_ORDINAL_RE = re.compile(r"\b(\d+)(st|nd|rd|th)\b", re.IGNORECASE)
+_ORDINAL_RE = re.compile(r"(?<![A-Za-z0-9])(\d+)(st|nd|rd|th)(?![A-Za-z0-9])", re.IGNORECASE)
+_ALNUM_CHAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,8})-?(\d+)([A-Za-z]{1,6}\d+)(?![A-Za-z0-9])"
+)
 _ALNUM_SPLIT_RE = re.compile(
-    r"\b([A-Za-z]{1,6})(\d+(?:\.\d+)?)([A-Za-z]{1,4})?\b"
+    r"(?<![A-Za-z0-9])([A-Za-z]{1,8})-?(\d+(?:\.\d+)?)([A-Za-z]{1,6})?(?![A-Za-z0-9])"
 )
 _NUM_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(-?)(\d+(?:\.\d+)?)(%|kHz|khz|MHz|GHz|Hz|hz|ms|dB|db|GiB|GB|MiB|MB|KB|B(?![a-z]))?"
+    r"(?<![A-Za-z0-9])(-?)(\d+(?:\.\d+)?)(?:\s*(%|kHz|khz|MHz|GHz|Hz|hz|ms|dB|db|GiB|GB|MiB|MB|KiB|KB|B(?![a-zA-Z])))?"
 )
+_BRACKET_NOISE_RE = re.compile(r"\[(?:UNK|unk|PAD|pad|笑|哭|叹气|咳嗽|吸气|换气)\]")
 
 
 def normalize_bilingual_text(text: str) -> str:
     """Normalizes emotion prefix tags, alphanumeric tech tokens, context-aware numbers, and punctuation."""
     text = _EMO_PREFIX_RE.sub("", text.strip())
+    text = _BRACKET_NOISE_RE.sub(" ", text)
     if not text:
         return ""
 
     # 1. English ordinals ('7th' -> 'seventh', '1st' -> 'first', '12th' -> 'twelfth')
-    text = _ORDINAL_RE.sub(lambda m: _ordinal_to_en(m.group(1)), text)
+    text = _ORDINAL_RE.sub(lambda m: " " + _ordinal_to_en(m.group(1)) + " ", text)
 
-    # 2. Alphanumeric tech tokens like 'W8A16' -> 'W 8 A 16', 'G2P' -> 'G 2 P', 'V4' -> 'V 4', 'BF16' -> 'BF 16'
+    # 2. Alphanumeric tech tokens like 'W8A16' -> 'W 8 A 16', 'RTX5090' -> 'RTX 5090', 'RWKV-7' -> 'RWKV 7'
     def _split_alnum(m: re.Match) -> str:
         p1, num, p2 = m.group(1), m.group(2), m.group(3) or ""
+        if (num + p2).lower() in _UNIT_EN_EXPANSION:
+            return m.group(0)
         if p2:
-            # Handle chained patterns like 'W8A16' recursively
+            if p2.lower() in _UNIT_EN_EXPANSION or p2 == "B":
+                return f" {p1} {num}{p2} "
             rest = _ALNUM_SPLIT_RE.sub(lambda m2: f"{m2.group(1)} {m2.group(2)} {m2.group(3) or ''}".strip(), p2)
-            return f"{p1} {num} {rest}".strip()
-        return f"{p1} {num}"
+            return f" {p1} {num} {rest} "
+        return f" {p1} {num} "
 
-    text = re.sub(r"\b([A-Za-z]{1,6})(\d+)([A-Za-z]{1,4}\d+)\b", lambda m: f"{m.group(1)} {m.group(2)} {m.group(3)}", text)
+    text = _ALNUM_CHAIN_RE.sub(lambda m: f" {m.group(1)} {m.group(2)} {m.group(3)} ", text)
     text = _ALNUM_SPLIT_RE.sub(_split_alnum, text)
 
     has_cjk = any(_is_cjk(c) for c in text)
@@ -1031,11 +1085,13 @@ def normalize_bilingual_text(text: str) -> str:
     punct_map = {
         "，": ",", "、": ",", "。": ".", "！": "!", "？": "?",
         "；": ";", "：": ":", "……": "…", "—": ",", "–": ",",
-        "“": "", "”": "", "\"": "", "（": ",", "）": ",", "(": ",", ")": ",",
+        "“": "", "”": "", "\"": "", "《": "", "》": "", "「": "", "」": "", "『": "", "』": "",
+        "（": " ", "）": " ", "(": " ", ")": " ",
     }
     for k, v in punct_map.items():
         text = text.replace(k, v)
     text = re.sub(r"(?<![A-Za-z])-|-(?![A-Za-z])", ",", text)
+    text = re.sub(r",\s*,+", ",", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -1087,12 +1143,43 @@ def _apply_mandarin_sandhi(span: str, fins: List[List[str]]) -> List[List[str]]:
     return [[ft] for ft in out]
 
 
+_LEXICAL_ER_WORDS = {
+    "儿子", "儿童", "儿女", "儿歌", "儿科", "儿戏", "儿孙", "儿媳",
+    "女儿", "婴儿", "少儿", "幼儿", "孤儿", "胎儿", "新生儿", "宠儿", "健儿", "男儿",
+}
+
+
+def _detect_erhua_mask(span: str) -> List[bool]:
+    """Marks diminutive suffix `儿` (`哪儿`, `玩儿`, `一点儿`, `一会儿`) vs lexical Tone-2 `儿` (`儿子`, `女儿`)."""
+    n = len(span)
+    is_dim = [False] * n
+    if "儿" not in span or n < 2:
+        return is_dim
+    pos = 0
+    for word in _mmseg.cut(span):
+        wlen = len(word)
+        if "儿" in word and word not in _LEXICAL_ER_WORDS:
+            for k in range(pos, min(n, pos + wlen)):
+                if span[k] == "儿" and k > 0:
+                    is_dim[k] = True
+        pos += wlen
+    for k in range(1, n):
+        if span[k] == "儿" and not is_dim[k]:
+            pair_l = span[k - 1 : k + 1]
+            pair_r = span[k : min(n, k + 2)]
+            if pair_l not in _LEXICAL_ER_WORDS and pair_r not in _LEXICAL_ER_WORDS:
+                if span[k - 1] in "哪这那玩点会块天事门花孩味劲弯边头伴歌画串空道面":
+                    is_dim[k] = True
+    return is_dim
+
+
 def mandarin_span_to_tokens(span: str) -> List[str]:
     """Converts a contiguous CJK span into flat `[I_*, F_*, T_*]` Mandarin Pinyin triples."""
     inits = _pypinyin(span, style=Style.INITIALS, strict=False)
     fins = _apply_mandarin_sandhi(span, _pypinyin(span, style=Style.FINALS_TONE3, strict=False))
+    erhua_dim = _detect_erhua_mask(span)
     toks: List[str] = []
-    for ini_l, fin_l in zip(inits, fins):
+    for idx_c, (ini_l, fin_l) in enumerate(zip(inits, fins)):
         ini = ini_l[0] if ini_l else ""
         fin_t = fin_l[0] if fin_l else ""
         tone = "5"
@@ -1102,13 +1189,21 @@ def mandarin_span_to_tokens(span: str) -> List[str]:
         else:
             fin = fin_t
         fin = fin.replace("ü", "v")
-        # Fix 228 'ue' characters (月/绝/确/学/雪/约) + palatal 'uan'/'un' (冤/选/云/军)
+        # Fix ALL palatal `j/q/x/y` + `u/ue/uan/un` and `y` + `e/an` orthographic Pinyin finals:
         if fin == "ue":
             fin = "ve"
+        elif ini in ("j", "q", "x", "y") and fin == "u":
+            fin = "v"
         elif ini in ("j", "q", "x", "y") and fin == "uan":
             fin = "van"
         elif ini in ("j", "q", "x", "y") and fin == "un":
             fin = "vn"
+        elif ini == "y" and fin == "e":
+            fin = "ie"
+        elif ini == "y" and fin == "an":
+            fin = "ian"
+        if idx_c < len(erhua_dim) and erhua_dim[idx_c]:
+            tone = "5"
         ini_tok = f"I_{ini}" if (ini and f"I_{ini}" in TOK2ID) else "I_zero"
         fin_tok = f"F_{fin}" if f"F_{fin}" in TOK2ID else "F_other"
         tone_tok = f"T_{tone}"
@@ -1192,6 +1287,141 @@ def text_to_phoneme_tokens(text: str) -> List[str]:
 def text_to_phoneme_ids(text: str) -> List[int]:
     """Converts bilingual Mandarin/English/Code-Switching text to phoneme IDs `[BOS_ID, ..., EOS_ID]`."""
     return [TOK2ID.get(t, TOK2ID["<unk>"]) for t in text_to_phoneme_tokens(text)]
+
+
+# ---------------------------------------------------------------------------
+# 7. True Segmental Acoustic Units for Monotonic Duration-Aligned Flow TTS (`V7`)
+# ---------------------------------------------------------------------------
+# Eliminates ALL three MAS alignment defects while preserving `VOCAB_SIZE == 212`:
+#   1. Fuses Mandarin lexical tone `T_1..T_5` simultaneously onto `[I_*, F_*]` (0 mid-vowel `T_*` split!).
+#   2. Drops dummy `I_zero` segments on vowel-initial Mandarin syllables (`啊`, `爱`, `嗯`) & fuses diminutive `儿` (`erhua`).
+#   3. Absorbs `<wb>` into `wb_flags` on word-initial English phonemes (0 fake `<wb>` gaps breaking English liaison!)
+#      and separates dental apical `[ɿ]` (`z/c/s + i`) & retroflex apical `[ʅ]` (`zh/ch/sh/r + i`) from palatal `[i]`.
+
+N_TONE_STRESS_MODS: int = 20
+_DENTAL_APICAL_INITS = {"I_z", "I_c", "I_s"}
+_RETRO_APICAL_INITS = {"I_zh", "I_ch", "I_sh", "I_r"}
+
+
+def flat_tokens_to_segmental(toks: Sequence[str]) -> Tuple[List[int], List[int], List[int]]:
+    """Converts `text_to_phoneme_tokens` output into `(seg_ids, tone_mod_ids, wb_flags)` of equal length `L_seg`."""
+    seg_ids: List[int] = []
+    tone_mods: List[int] = []
+    wb_flags: List[int] = []
+
+    pending_wb = 2  # 2 = phrase/utterance onset, 1 = word/syllable onset, 0 = continuation
+    n = len(toks)
+    i = 0
+    while i < n:
+        tk = toks[i]
+        if tk == "<wb>":
+            if pending_wb == 0:
+                pending_wb = 1
+            i += 1
+            continue
+
+        # Mandarin syllable triple `[I_*, F_*, T_*]`
+        if (
+            tk.startswith("I_")
+            and (i + 2 < n)
+            and toks[i + 1].startswith("F_")
+            and toks[i + 2].startswith("T_")
+        ):
+            ini_tk = tk
+            fin_tk = toks[i + 1]
+            t_num = int(toks[i + 2][-1]) if toks[i + 2][-1].isdigit() else 5
+            t_num = max(1, min(5, t_num))
+
+            # Fuse diminutive neutral-tone `儿` (`I_zero F_er T_5`) as rhotacization flag `19` on preceding rhyme
+            # if preceded by a Mandarin rhyme segment, or keep compact 1-segment `F_er` if standalone.
+            if (
+                ini_tk == "I_zero"
+                and fin_tk == "F_er"
+                and t_num == 5
+                and len(seg_ids) > 0
+                and ID2TOK.get(seg_ids[-1], "").startswith("F_")
+                and fin_tk != ID2TOK.get(seg_ids[-1], "")
+            ):
+                # Keep a crisp light rhotic coda segment with erhua modifier 19 (avoids full Tone-2 syllable!)
+                seg_ids.append(TOK2ID.get("F_er", TOK2ID["<unk>"]))
+                tone_mods.append(19)
+                wb_flags.append(0)
+                pending_wb = 1
+                i += 3
+                continue
+
+            # Distinguish dental apical `zi/ci/si` (9..13) & retroflex apical `zhi/chi/shi/ri` (14..18) from front `i` (1..5)
+            fin_mod = t_num
+            if fin_tk == "F_i":
+                if ini_tk in _DENTAL_APICAL_INITS:
+                    fin_mod = 8 + t_num     # 9..13
+                elif ini_tk in _RETRO_APICAL_INITS:
+                    fin_mod = 13 + t_num    # 14..18
+
+            cur_wb = pending_wb if pending_wb > 0 else 1
+            if ini_tk != "I_zero":
+                seg_ids.append(TOK2ID.get(ini_tk, TOK2ID["<unk>"]))
+                # Initial consonants carry 0 lexical tone so MAS cleanly separates obstruents from voiced finals!
+                tone_mods.append(0)
+                wb_flags.append(cur_wb)
+                seg_ids.append(TOK2ID.get(fin_tk, TOK2ID["<unk>"]))
+                tone_mods.append(fin_mod)
+                wb_flags.append(0)
+            else:
+                seg_ids.append(TOK2ID.get(fin_tk, TOK2ID["<unk>"]))
+                tone_mods.append(fin_mod)
+                wb_flags.append(cur_wb)
+
+            pending_wb = 1
+            i += 3
+            continue
+
+        # English ARPAbet phoneme `E_*`
+        if tk.startswith("E_"):
+            st_mod = 0
+            if tk[-1] in "012":
+                st_mod = 6 + int(tk[-1])  # 6=stress0, 7=stress1, 8=stress2
+            seg_ids.append(TOK2ID.get(tk, TOK2ID["<unk>"]))
+            tone_mods.append(st_mod)
+            wb_flags.append(pending_wb)
+            pending_wb = 0
+            i += 1
+            continue
+
+        # Specials & Pause Punctuation (`<bos>`, `<eos>`, `,`, `.`, `!`, `?`, `;`, `:`, `…`)
+        if tk in ("<bos>", "<eos>"):
+            seg_ids.append(TOK2ID.get(tk, TOK2ID["<unk>"]))
+            tone_mods.append(0)
+            wb_flags.append(0)
+            if tk == "<bos>":
+                pending_wb = 2
+            i += 1
+            continue
+
+        if tk in _PUNCT_KEEP:
+            seg_ids.append(TOK2ID.get(tk, TOK2ID[","]))
+            tone_mods.append(0)
+            wb_flags.append(0)
+            pending_wb = 2
+            i += 1
+            continue
+
+        # Fallback for any residual token (skip standalone stray `T_*` or `I_zero`)
+        if tk.startswith("T_") or tk == "I_zero":
+            i += 1
+            continue
+        seg_ids.append(TOK2ID.get(tk, TOK2ID["<unk>"]))
+        tone_mods.append(0)
+        wb_flags.append(pending_wb)
+        pending_wb = 0
+        i += 1
+
+    return seg_ids, tone_mods, wb_flags
+
+
+def text_to_segmental_phonemes(text: str) -> Tuple[List[int], List[int], List[int]]:
+    """Direct text -> `(seg_ids, tone_mod_ids, wb_flags)` segmental frontend for `Rwkv7MelFlowTTS` V7."""
+    return flat_tokens_to_segmental(text_to_phoneme_tokens(text))
 
 
 def decode_phoneme_ids(ids: Sequence[int]) -> str:
