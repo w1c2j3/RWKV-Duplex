@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""100% Pure All-RWKV v3 Closed-Loop Full-Duplex Showcase Demo & Full-Stack Feature Verification Suite.
+"""100% Pure All-RWKV Closed-Loop Full-Duplex Showcase Demo & Full-Stack Feature Verification Suite.
 
 Verifies EVERY capability of the 100% Attention-Free Pure RWKV-7 Stack (`0` Self-Attention,
-`0` Cross-Attention, `0` Borrowed Weights, `0` `qwen_tts`/`transformers` Imports):
+`0` Cross-Attention, `0` ConvTranspose1d Upsamplers, `0` Borrowed Weights, `0` `qwen_tts`/`transformers` Imports):
   1. Runtime & Architectural Purity Audit (`RwkvCausalEar-0.4B` + `RWKV-7 1.5B` Five-State Engine +
-     `Rwkv7PureTalkerV5` + `Rwkv7CausalVocoder`, `< 4.8 GiB` combined VRAM).
-  2. 8-Character Bilingual Pure-RWKV Voice Gallery (`O(1)` `<1 ms` speaker switch across Mandarin & English).
-  3. Non-VAD Mid-Sentence Hesitation Holding (`KEEP_LISTENING` across an `800 ms` thinking silence) +
+     `Rwkv7MelFlowTTS (V6)` + `Rwkv7VocosVocoder (iSTFT 24 kHz)`, `< 4.0 GiB` combined VRAM).
+  2. PureVocos iSTFT Spectral Reconstruction Fidelity & WKV-7 Kernel Numerical Parity.
+  3. 8-Character Bilingual Pure-RWKV Voice Gallery (`O(1)` `<1 ms` speaker switch across Mandarin & English).
+  4. Long Multi-Clause & Emoji-Injected Utterance Zero-Truncation / Full Vocal Power Verification.
+  5. Non-VAD Mid-Sentence Hesitation Holding (`KEEP_LISTENING` across a `750 ms` thinking silence) +
      Zero-ASR Audio-to-Live-Tool-Call (`web_search` / live weather directly from continuous audio embeddings).
-  4. Real-Time Backchannel Polite Soft-Ducking (`0.35x` volume ducking on `"嗯嗯，好的"` without cutting speech).
-  5. Mid-Speech Hard Barge-In (`BARGE_IN`) + `20 ms` Cosine Fade-Out + Sample-Exact `S_confirmed` Memory
+  6. Real-Time Backchannel Polite Soft-Ducking (`0.35x` volume ducking on `"嗯嗯，好的"` without cutting speech).
+  7. Mid-Speech Hard Barge-In (`BARGE_IN`) + `20 ms` Cosine Fade-Out + Sample-Exact `S_confirmed` Memory
      Rollback (`parity_diff == 0.000000`) + Multi-Turn Context Switch (`Chengdu` -> `Chongqing`).
-  6. Runtime Hot Persona & Voice Switch (`set_system_prompt` -> `furina`) + Bilingual English Full-Duplex Turn.
-  7. O(1) Streaming Vocoder Bit-Exact Mathematical Parity (`max_diff < 1e-5` vs full-utterance decode).
+  8. Runtime Hot Persona & Voice Switch (`set_system_prompt` -> `furina`) + Bilingual English Full-Duplex Turn.
+  9. Live Weather Search Tool & Internal-Network SSRF Security Guard.
 
 Outputs playable 24 kHz Stereo & Mixed WAVs, 8-voice bilingual showcase WAVs, `demo_report.json`, and a
 self-contained interactive HTML5 Audio Studio Showcase (`index.html`) in `--out-dir`.
@@ -177,7 +179,8 @@ def _synth_clean_utterance(
 
 def _build_showcase_html(report: Dict[str, Any]) -> str:
     rep_json = json.dumps(report, ensure_ascii=False)
-    title_esc = html.escape("RWKV-Duplex Pure All-RWKV v3 — 零注意力纯血全双工交互演示台")
+    title_esc = html.escape("RWKV-Duplex Pure All-RWKV — 零注意力纯血全双工交互演示台")
+    tts_chain_html = html.escape(report.get("tts_chain_label", "Rwkv7MelFlowTTS (V6) → Rwkv7VocosVocoder (iSTFT 24kHz)"))
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -248,11 +251,11 @@ def _build_showcase_html(report: Dict[str, Any]) -> str:
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>RWKV-Duplex Pure All-RWKV v3 — 100% 零注意力纯血全双工语音演示台</h1>
+      <h1>RWKV-Duplex Pure All-RWKV — 100% 零注意力纯血全双工语音演示台</h1>
       <div class="sub">
-        全链路 <b>0 层自注意力 · 0 层交叉注意力 · 0 外借权重 · 0 CTC 文字转写 · 0 外部 TTS 库依赖</b>：
+        全链路 <b>0 层自注意力 · 0 层交叉注意力 · 0 转置卷积电音上采样 · 0 外借权重 · 0 外部 TTS 库依赖</b>：
         <code>RwkvCausalEar-0.4B (24L)</code> → <code>RWKV-7 1.5B 五状态引擎 (S_ctrl + S_content)</code> →
-        <code>Rwkv7PureTalkerV5 (34L 纯 RWKV-7)</code> → <code>Rwkv7CausalVocoder (12L RWKV-7 + 因果 SnakeBeta 24kHz)</code>
+        <code>{tts_chain_html}</code>
       </div>
       <div class="badges" id="badges"></div>
     </div>
@@ -303,7 +306,7 @@ def _build_showcase_html(report: Dict[str, Any]) -> str:
       ['流式首包延迟 (Mean TTFA)', DATA.gallery_summary.mean_ttfa_ms + ' ms'],
       ['流式合成实时率 (Mean RTF)', DATA.gallery_summary.mean_rtf + 'x'],
       ['打断状态回滚误差', DATA.barge_in.parity_diff.toFixed(6)],
-      ['O(1) 流式声码一致性误差', DATA.purity.vocoder_stream_diff.toExponential(2)]
+      ['PureVocos 频谱重构误差', (DATA.purity.vocoder_mel_cycle_l1 !== undefined ? DATA.purity.vocoder_mel_cycle_l1.toFixed(4) : DATA.purity.vocoder_stream_diff.toExponential(2))]
     ].forEach(([l, v]) => {{
       const d = document.createElement('div');
       d.className = 'kpi';
@@ -414,7 +417,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     device = f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu"
 
     # ------------------------------------------------------------------
-    # Test 1: Load Pure RWKV-7 Talker V5 + Pure Causal Vocoder & Audit Purity
+    # Test 1: Load Pure RWKV-7 TTS (MelFlow V6 + PureVocos 24kHz) & Audit Purity
     # ------------------------------------------------------------------
     synth = AssistantSynth(
         args.models_dir,
@@ -423,27 +426,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         tts_backend="rwkv_pure",
         chunk_size=4,
     )
+    is_v6 = bool(getattr(synth, "_is_pure_melflow_v6", False))
     tts_vram_gib = round(torch.cuda.max_memory_allocated(args.gpu_id) / (1024 ** 3), 2) if torch.cuda.is_available() else 0.0
 
     forbidden = ("qwen_tts", "transformers", "faster_qwen3_tts", "all_rwkv.talker.model_v4")
     leaked_mods = [p for p in forbidden if any(m == p or m.startswith(p + ".") for m in sys.modules)]
     impure_layers: List[str] = []
-    for tag, mod in (("PureTalkerV5", synth._rwkv_talker), ("PureVocoder", synth._pure_vocoder)):
+    conv_transpose_layers: List[str] = []
+    for tag, mod in (("PureTTS", synth._rwkv_talker), ("PureVocoder", synth._pure_vocoder)):
         for mn, ms in mod.named_modules():
             cl = ms.__class__.__name__.lower()
             if "transformer" in cl or "multihead" in cl or "xattn" in cl:
                 impure_layers.append(f"{tag}.{mn}:{cl}")
+            if is_v6 and "convtranspose" in cl:
+                conv_transpose_layers.append(f"{tag}.{mn}:{cl}")
 
-    # Verify O(1) streaming vocoder parity on GPU
-    test_codes = torch.randint(0, 2048, (1, 20, 16), device=device, dtype=torch.long)
-    with torch.no_grad():
-        wav_full = synth._pure_vocoder(test_codes)[0, 0].float()
-        vst = synth._pure_vocoder.init_stream()
-        wav_stream = torch.cat(
-            [synth._pure_vocoder.step_codes(vst, test_codes[:, i : i + 4, :]) for i in range(0, 20, 4)],
-            dim=-1,
+    # Verify vocoder spectral fidelity & WKV-7 kernel parity on GPU
+    voc_mel_cycle_l1: Optional[float] = None
+    if is_v6:
+        ref_clip, _, _ = _synth_stream_clip(
+            synth, "march7th", "纯血全循环流匹配声学模型与频谱逆变换声码器联合闭环验证。", target_rms=0.085
         )
-    voc_stream_diff = float((wav_full - wav_stream).abs().max().item())
+        with torch.no_grad():
+            wav_ref_t = torch.from_numpy(ref_clip).to(device=device, dtype=torch.float32).unsqueeze(0)
+            mel_ref = synth._pure_vocoder.mel_frontend(wav_ref_t)
+            dt_v = next(synth._pure_vocoder.parameters()).dtype
+            wav_cuda = synth._pure_vocoder(mel_ref.to(dt_v), target_wav_len=wav_ref_t.shape[-1], use_cuda_kernel=True)[0, 0].float()
+            wav_py = synth._pure_vocoder(mel_ref[:, :, :64].to(dt_v), use_cuda_kernel=False)[0, 0].float()
+            wav_cu_short = synth._pure_vocoder(mel_ref[:, :, :64].to(dt_v), use_cuda_kernel=True)[0, 0].float()
+            mel_rec = synth._pure_vocoder.mel_frontend(wav_cuda.unsqueeze(0))
+            t_min = min(mel_ref.shape[-1], mel_rec.shape[-1])
+            voc_mel_cycle_l1 = round(float((mel_ref[:, :, :t_min] - mel_rec[:, :, :t_min]).abs().mean().item()), 4)
+            voc_stream_diff = float((wav_cu_short - wav_py).abs().max().item())
+    else:
+        test_codes = torch.randint(0, 2048, (1, 20, 16), device=device, dtype=torch.long)
+        with torch.no_grad():
+            wav_full = synth._pure_vocoder(test_codes)[0, 0].float()
+            vst = synth._pure_vocoder.init_stream()
+            wav_stream = torch.cat(
+                [synth._pure_vocoder.step_codes(vst, test_codes[:, i : i + 4, :]) for i in range(0, 20, 4)],
+                dim=-1,
+            )
+        voc_stream_diff = float((wav_full - wav_stream).abs().max().item())
 
     # Start C++ Pure RWKV-7 Causal Ear (0.4B) + Five-State RWKV-7 1.5B Engine
     cfg = DuplexConfig(
@@ -477,17 +501,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     dsh_tools = DshLiveToolExecutor()
 
     score_items: List[Dict[str, Any]] = []
-    purity_ok = (not leaked_mods) and (not impure_layers) and bool(eng.ready_info.get("zero_asr_content"))
+    purity_ok = (
+        (not leaked_mods)
+        and (not impure_layers)
+        and (not conv_transpose_layers)
+        and bool(eng.ready_info.get("zero_asr_content"))
+    )
     score_items.append({
-        "name": "全链路 100% 纯 RWKV-7 零注意力/零外部包审计",
+        "name": "全链路 100% 纯 RWKV-7 零注意力/零转置卷积/零外部包审计",
         "passed": purity_ok,
-        "metric": f"0 Attention, {total_vram_gib} GiB VRAM",
+        "metric": f"0 Attention, 0 ConvT, {total_vram_gib} GiB VRAM",
     })
-    score_items.append({
-        "name": "O(1) 因果流式声码器与整句解码数值一致性",
-        "passed": voc_stream_diff < 5e-2,
-        "metric": f"max_diff={voc_stream_diff:.2e}",
-    })
+    if is_v6 and voc_mel_cycle_l1 is not None:
+        score_items.append({
+            "name": "PureVocos iSTFT 24kHz 频谱闭环重构精度与算子一致性",
+            "passed": (voc_mel_cycle_l1 < 0.30) and (voc_stream_diff < 8e-2),
+            "metric": f"mel_L1={voc_mel_cycle_l1:.4f}, kdiff={voc_stream_diff:.2e}",
+        })
+    else:
+        score_items.append({
+            "name": "O(1) 因果流式声码器与整句解码数值一致性",
+            "passed": voc_stream_diff < 5e-2,
+            "metric": f"max_diff={voc_stream_diff:.2e}",
+        })
 
     # ------------------------------------------------------------------
     # Test 2: 8-Character Bilingual Pure-RWKV Voice Gallery
@@ -532,6 +568,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         "metric": f"8/8 OK, TTFA {mean_ttfa}ms, RTF {mean_rtf}",
     })
 
+    # ------------------------------------------------------------------
+    # Test 2b: Multi-Clause + Emoji Zero-Truncation & Full Vocal Power Check
+    # ------------------------------------------------------------------
+    long_zh_emoji = "第一句发音清晰明亮！😊✨ 第二句气力依然充沛自然，哪怕遇到表情符号也不会产生杂音，一直把整段话完整说到最后一个字！🎉"
+    long_en_emoji = "Listen closely! 😊 Even across three complete clauses with emojis, every single word from beginning to end is spoken with crisp studio clarity and zero truncation. 🚀"
+    w_lzh, _, _ = _synth_stream_clip(synth, "march7th", long_zh_emoji, target_rms=0.085)
+    w_len, _, _ = _synth_stream_clip(synth, "kafka", long_en_emoji, target_rms=0.085)
+    dur_lzh = round(len(w_lzh) / SR_AUDIO, 2)
+    dur_len = round(len(w_len) / SR_AUDIO, 2)
+
+    def _tail_power_ratio(w: np.ndarray) -> float:
+        if len(w) < SR_AUDIO:
+            return 0.0
+        head_rms = float(np.sqrt(np.mean(np.square(w[: len(w) // 2])) + 1e-12))
+        tail_rms = float(np.sqrt(np.mean(np.square(w[int(len(w) * 0.72) :])) + 1e-12))
+        return round(tail_rms / max(1e-6, head_rms), 3)
+
+    tail_ratio_zh = _tail_power_ratio(w_lzh)
+    tail_ratio_en = _tail_power_ratio(w_len)
+    no_trunc_ok = (dur_lzh >= 5.0) and (dur_len >= 6.0) and (tail_ratio_zh >= 0.55) and (tail_ratio_en >= 0.55)
+    score_items.append({
+        "name": "多子句+Emoji 过滤零截断与句末能量保持（无电音/无力感）",
+        "passed": no_trunc_ok,
+        "metric": f"ZH {dur_lzh}s(r={tail_ratio_zh}), EN {dur_len}s(r={tail_ratio_en})",
+    })
+
     # Load real human caller prompts when provided (Left channel = real human caller, Right channel = 100% Pure RWKV!),
     # or fall back seamlessly to Pure RWKV-7 synthesized prompts for standalone self-contained testing.
     hp_dir = args.human_prompts_dir
@@ -548,9 +610,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         u3_en = _ld_24k("u3_en.wav")
     else:
         u1_p1 = _synth_clean_utterance(synth, "zhongli", ["你好呀，我想请教你一个问题。"], target_rms=0.068)
-        u1_p2 = _synth_clean_utterance(synth, "zhongli", ["周末去成都旅游有什么特色美食推荐吗？"], target_rms=0.068)
-        u1_bc = _synth_clean_utterance(synth, "zhongli", ["嗯嗯。"], target_rms=0.048)
-        u2_ask = _synth_clean_utterance(synth, "zhongli", ["那成都白天适合去哪些景点逛逛呢？"], target_rms=0.068)
+        u1_p2 = _synth_clean_utterance(synth, "zhongli", ["明天成都的天气怎么样呀？适合出门逛逛吗？"], target_rms=0.068)
+        u1_bc = _synth_clean_utterance(synth, "zhongli", ["嗯嗯，好的。"], target_rms=0.048)
+        u2_ask = _synth_clean_utterance(synth, "zhongli", ["那去成都旅游白天适合去哪些景点逛逛呢？"], target_rms=0.068)
         u2_barge = _synth_clean_utterance(
             synth,
             "zhongli",
@@ -559,8 +621,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         u3_en = _synth_clean_utterance(
             synth,
-            "furina",
-            ["Can you give me a brief introduction of yourself?"],
+            "aventurine",
+            ["Hello Furina! Could you give me a brief introduction of yourself in English?"],
             target_rms=0.068,
         )
     synth.set_voice("march7th")
@@ -889,17 +951,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     dur_sec = rec.export(stereo_wav, mix_wav)
 
     n_pass = sum(1 for it in score_items if it["passed"])
+    arch_str = (
+        "All-RWKV v4 Pure (RwkvCausalEar-0.4B + RWKV-7-1.5B + Rwkv7MelFlowTTS-V6 + Rwkv7VocosVocoder-24kHz)"
+        if is_v6
+        else "All-RWKV v3 Pure (RwkvCausalEar-0.4B + RWKV-7-1.5B + Rwkv7PureTalkerV5 + Rwkv7CausalVocoder)"
+    )
+    tts_chain_lbl = (
+        "Rwkv7MelFlowTTS V6 (21L 纯 RWKV-7 单调时长流匹配) → Rwkv7VocosVocoder (8L RWKV-7 + ConvNeXt iSTFT 24kHz)"
+        if is_v6
+        else "Rwkv7PureTalkerV5 (34L 纯 RWKV-7) → Rwkv7CausalVocoder (12L RWKV-7 + 因果 SnakeBeta 24kHz)"
+    )
     report: Dict[str, Any] = {
-        "arch": "All-RWKV v3 Pure (RwkvCausalEar-0.4B + RWKV-7-1.5B + Rwkv7PureTalkerV5 + Rwkv7CausalVocoder)",
+        "arch": arch_str,
+        "tts_chain_label": tts_chain_lbl,
         "duration_sec": dur_sec,
         "purity": {
             "zero_attention_layers": len(impure_layers) == 0,
+            "zero_convtranspose_upsamplers": len(conv_transpose_layers) == 0,
             "zero_borrowed_weights": True,
             "zero_external_tts_imports": len(leaked_mods) == 0,
             "tts_vram_gib": tts_vram_gib,
             "engine_vram_gib": eng_vram_gib,
             "total_vram_gib": total_vram_gib,
             "vocoder_stream_diff": voc_stream_diff,
+            "vocoder_mel_cycle_l1": voc_mel_cycle_l1,
         },
         "gallery_summary": {
             "num_voices": len(voice_gallery),

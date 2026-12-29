@@ -1,9 +1,10 @@
 """Unified 24 kHz streaming TTS synthesizer for RWKV-Duplex.
 
 Supports:
-  - 100% Pure All-RWKV `Rwkv7PureTalkerV5 + Rwkv7CausalVocoder` (`tts_backend="rwkv"` / `"rwkv_pure"`,
-    `0` Attention layers, `0` borrowed weights, `0` `qwen_tts`/`transformers` imports, O(1)-state WKV-7
-    recurrent streaming across Mandarin + English + Code-Switching and 8 built-in anime voices)
+  - 100% Pure All-RWKV `Rwkv7MelFlowTTS (V6) + Rwkv7VocosVocoder` (`tts_backend="rwkv"` / `"rwkv_pure"`,
+    `0` Attention layers, `0` ConvTranspose1d upsamplers, `0` borrowed weights, `0` `qwen_tts`/`transformers`
+    imports; monotonic duration-aligned OT-CFM + analytical `iSTFT` 24 kHz synthesis across Mandarin, English,
+    and Code-Switching for 8 built-in anime voices, with seamless V5 fallback)
   - Custom multi-speaker `Qwen3-TTS-12Hz-0.6B-Anime8` (O(1) speaker switching, 4-frame CUDA-Graph streaming,
     4 ms zero-loss C0/C1 cosine boundary smoothing for click-free, phase-intact streaming)
   - `Qwen3-TTS-12Hz-{0.6B,1.7B}-Base` zero-shot ICL cloning (cached studio anchor prompt)
@@ -56,6 +57,30 @@ def _detect_tts_language(text: str) -> str:
     return "Chinese"
 
 
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])\s*")
+
+
+def _split_melflow_clauses(clean_txt: str, min_clause_chars: int = 10) -> List[str]:
+    """Splits multi-sentence text into natural prosodic clauses while merging short leading interjections."""
+    raw_parts = [p.strip() for p in _CLAUSE_SPLIT_RE.split(clean_txt) if _has_speakable_text(p)]
+    if len(raw_parts) <= 1:
+        return [clean_txt] if _has_speakable_text(clean_txt) else []
+    merged: List[str] = []
+    buf = ""
+    for part in raw_parts:
+        buf = f"{buf} {part}".strip() if (buf and buf[-1].isascii() and part[0].isascii()) else f"{buf}{part}"
+        if len(buf) >= min_clause_chars:
+            merged.append(buf)
+            buf = ""
+    if buf:
+        if merged:
+            sep = " " if (merged[-1][-1].isascii() and buf[0].isascii()) else ""
+            merged[-1] = f"{merged[-1]}{sep}{buf}"
+        else:
+            merged.append(buf)
+    return merged
+
+
 def tts_path(models_dir: Path, variant: str, tts_size: str = "1.7B") -> str:
     name = f"Qwen3-TTS-12Hz-{tts_size}-{variant}"
     local = models_dir / name
@@ -96,6 +121,7 @@ class AssistantSynth:
         self._rwkv_codec = None
         self._pure_vocoder = None
         self._is_pure_rwkv_v5: bool = False
+        self._is_pure_melflow_v6: bool = False
         self._rwkv_speaker_ids: Dict[str, int] = {}
         self._rwkv_world_tok = None
         self._rwkv_ecapa_bank: Dict[str, torch.Tensor] = {}
@@ -138,6 +164,10 @@ class AssistantSynth:
         if tts_model:
             ckpt_candidates.append(Path(tts_model))
         ckpt_candidates.extend([
+            models_dir / "pure_melflow_v6_bilingual.pt",
+            models_dir / "bilingual_allrwkv_1p5b/pure_melflow_v6_bilingual.pt",
+            models_dir / "pure_melflow_v6/best.pt",
+            models_dir / "runs/pure_melflow_v6/best.pt",
             models_dir / "pure_talker_v5_bilingual.pt",
             models_dir / "bilingual_allrwkv_1p5b/pure_talker_v5_bilingual.pt",
             models_dir / "pure_talker_v5_s2/best.pt",
@@ -146,42 +176,81 @@ class AssistantSynth:
         ckpt_path = next((p for p in ckpt_candidates if p.is_file()), None)
         if ckpt_path is None:
             raise FileNotFoundError(
-                "Pure RWKV-7 Talker V5 checkpoint not found in: " + ", ".join(str(p) for p in ckpt_candidates)
+                "Pure RWKV-7 TTS checkpoint not found in: " + ", ".join(str(p) for p in ckpt_candidates)
             )
 
         dt = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
-        self._is_pure_rwkv_v5 = True
-        self._rwkv_speaker_ids = dict(SPEAKER_IDS)
-        print(
-            f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Talker V5 (`0` Attention) from {ckpt_path} on {device}...",
-            flush=True,
-        )
-        self._rwkv_talker = Rwkv7PureTalkerV5.from_checkpoint(ckpt_path, device=device, dtype=dt)
-        n_embd = self._rwkv_talker.backbone.n_embd
+        ck_head = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        arch = str(ck_head.get("arch", ""))
+        del ck_head
 
-        voc_candidates = []
-        if vocoder_model:
-            voc_candidates.append(Path(vocoder_model))
-        voc_candidates.extend([
-            ckpt_path.parent / "pure_vocoder_24k.pt",
-            ckpt_path.parent / "pure_vocoder.pt",
-            models_dir / "pure_vocoder_24k.pt",
-            models_dir / "bilingual_allrwkv_1p5b/pure_vocoder_24k.pt",
-            ckpt_path.parent.parent / "pure_vocoder_v1/best.pt",
-            models_dir / "pure_vocoder_v1/best.pt",
-            models_dir / "runs/pure_vocoder_v1/best.pt",
-        ])
-        voc_path = next((p for p in voc_candidates if p.is_file()), None)
-        if voc_path is None:
-            raise FileNotFoundError(
-                "Pure RWKV-7 Vocoder checkpoint not found in: " + ", ".join(str(p) for p in voc_candidates)
+        self._rwkv_speaker_ids = dict(SPEAKER_IDS)
+        if arch == "rwkv7_pure_melflow_v6" or "melflow" in ckpt_path.name.lower():
+            from all_rwkv.talker.pure_rwkv_melflow import Rwkv7MelFlowTTS
+            from all_rwkv.talker.pure_rwkv_vocos import Rwkv7VocosVocoder
+
+            self._is_pure_melflow_v6 = True
+            self._is_pure_rwkv_v5 = True
+            print(
+                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 MelFlow V6 (`0` Attention, Duration-Aligned) from {ckpt_path} on {device}...",
+                flush=True,
             )
-        print(
-            f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Causal 24kHz Vocoder (`0` Attention) from {voc_path}...",
-            flush=True,
-        )
-        self._pure_vocoder = Rwkv7CausalVocoder.from_checkpoint(voc_path, device=device, dtype=dt)
-        self._rwkv_world_tok = get_world_tokenizer()
+            self._rwkv_talker = Rwkv7MelFlowTTS.from_checkpoint(ckpt_path, device=device, dtype=dt)
+            n_embd = 1024
+
+            voc_candidates = []
+            if vocoder_model:
+                voc_candidates.append(Path(vocoder_model))
+            voc_candidates.extend([
+                ckpt_path.parent / "pure_vocos_24k.pt",
+                models_dir / "pure_vocos_24k.pt",
+                models_dir / "bilingual_allrwkv_1p5b/pure_vocos_24k.pt",
+                ckpt_path.parent.parent / "pure_vocos_v1/best.pt",
+                models_dir / "pure_vocos_v1/best.pt",
+                models_dir / "runs/pure_vocos_v1/best.pt",
+            ])
+            voc_path = next((p for p in voc_candidates if p.is_file()), None)
+            if voc_path is None:
+                raise FileNotFoundError(
+                    "Pure RWKV-7 Vocos 24kHz checkpoint not found in: " + ", ".join(str(p) for p in voc_candidates)
+                )
+            print(
+                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Vocos iSTFT 24kHz Vocoder (`0` Attention) from {voc_path}...",
+                flush=True,
+            )
+            self._pure_vocoder = Rwkv7VocosVocoder.from_checkpoint(voc_path, device=device, dtype=dt)
+        else:
+            self._is_pure_rwkv_v5 = True
+            print(
+                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Talker V5 (`0` Attention) from {ckpt_path} on {device}...",
+                flush=True,
+            )
+            self._rwkv_talker = Rwkv7PureTalkerV5.from_checkpoint(ckpt_path, device=device, dtype=dt)
+            n_embd = self._rwkv_talker.backbone.n_embd
+
+            voc_candidates = []
+            if vocoder_model:
+                voc_candidates.append(Path(vocoder_model))
+            voc_candidates.extend([
+                ckpt_path.parent / "pure_vocoder_24k.pt",
+                ckpt_path.parent / "pure_vocoder.pt",
+                models_dir / "pure_vocoder_24k.pt",
+                models_dir / "bilingual_allrwkv_1p5b/pure_vocoder_24k.pt",
+                ckpt_path.parent.parent / "pure_vocoder_v1/best.pt",
+                models_dir / "pure_vocoder_v1/best.pt",
+                models_dir / "runs/pure_vocoder_v1/best.pt",
+            ])
+            voc_path = next((p for p in voc_candidates if p.is_file()), None)
+            if voc_path is None:
+                raise FileNotFoundError(
+                    "Pure RWKV-7 Vocoder checkpoint not found in: " + ", ".join(str(p) for p in voc_candidates)
+                )
+            print(
+                f"[tts-rwkv-pure] Loading 100% Pure RWKV-7 Causal 24kHz Vocoder (`0` Attention) from {voc_path}...",
+                flush=True,
+            )
+            self._pure_vocoder = Rwkv7CausalVocoder.from_checkpoint(voc_path, device=device, dtype=dt)
+            self._rwkv_world_tok = get_world_tokenizer()
 
         # Load 8-character ECAPA speaker embedding bank
         ecapa_candidates = [
@@ -213,32 +282,44 @@ class AssistantSynth:
         self.active_speaker = low_v if any(v["id"] == low_v for v in self._voices) else "march7th"
         self.is_custom_voice = True
 
-        # Warmup 6 frames through Pure RWKV-7 Talker V5 + Pure Causal Vocoder
-        tids = self._rwkv_world_tok.encode("你好呀，Nice to meet you!")[:64]
-        pids = text_to_phoneme_ids("你好呀，Nice to meet you!")
+        # Warmup through Pure RWKV-7 TTS + Pure Vocoder
         ec = self._rwkv_ecapa_bank[self.active_speaker]
         aid = self._rwkv_speaker_ids.get(self.active_speaker, 0) + 1
-        codes = self._rwkv_talker.generate(
-            ec,
-            tids,
-            pids,
-            anime_spk_id=aid,
-            max_frames=12,
-            min_frames=6,
-            temp_g0=0.62,
-            top_k_g0=40,
-            top_p_g0=0.92,
-            temp_rest=0.45,
-            top_k_rest=25,
-            top_p_rest=0.95,
-            rep_penalty=1.03,
-            cfg_scale=1.55,
-        )
-        if codes.shape[0] > 0:
-            _ = self._decode_rwkv_codes_24k(codes)
+        if self._is_pure_melflow_v6:
+            use_amp = torch.cuda.is_available() and str(self.device).startswith("cuda")
+            amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
+            with amp_ctx:
+                mel_w = self._rwkv_talker.synthesize_mel(
+                    "你好呀，Nice to meet you!", ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.55, temperature=0.50
+                )
+                if mel_w.shape[-1] > 1:
+                    _ = self._pure_vocoder.decode_mel(mel_w)
+            ver_tag = "Pure RWKV-7 MelFlow V6 + Pure Vocos iSTFT 24kHz"
+        else:
+            tids = self._rwkv_world_tok.encode("你好呀，Nice to meet you!")[:64]
+            pids = text_to_phoneme_ids("你好呀，Nice to meet you!")
+            codes = self._rwkv_talker.generate(
+                ec,
+                tids,
+                pids,
+                anime_spk_id=aid,
+                max_frames=12,
+                min_frames=6,
+                temp_g0=0.62,
+                top_k_g0=40,
+                top_p_g0=0.92,
+                temp_rest=0.45,
+                top_k_rest=25,
+                top_p_rest=0.95,
+                rep_penalty=1.03,
+                cfg_scale=1.55,
+            )
+            if codes.shape[0] > 0:
+                _ = self._decode_rwkv_codes_24k(codes)
+            ver_tag = "Pure RWKV-7 Talker V5 + Pure Vocoder"
         self._sync_cuda()
         print(
-            f"[tts-rwkv-pure] Ready 100% Pure RWKV-7 Talker V5 + Pure Vocoder ({len(self._voices)} speakers, active={self.active_speaker}, chunk_size={self.chunk_size})!",
+            f"[tts-rwkv-pure] Ready 100% {ver_tag} ({len(self._voices)} speakers, active={self.active_speaker}, chunk_size={self.chunk_size})!",
             flush=True,
         )
 
@@ -249,13 +330,25 @@ class AssistantSynth:
         return wav_t.detach().cpu().numpy().astype(np.float32, copy=False)
 
     def _synth_rwkv_full_24k(self, clean_txt: str) -> np.ndarray:
+        spk = self.active_speaker if self.active_speaker in self._rwkv_ecapa_bank else "march7th"
+        ec = self._rwkv_ecapa_bank[spk]
+        aid = self._rwkv_speaker_ids.get(spk, 0) + 1
+        if self._is_pure_melflow_v6:
+            use_amp = torch.cuda.is_available() and str(self.device).startswith("cuda")
+            amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
+            with amp_ctx:
+                mel = self._rwkv_talker.synthesize_mel(
+                    clean_txt, ec, anime_spk_id=aid, n_steps=8, cfg_scale=1.55, temperature=0.50
+                )
+                if mel.shape[-1] <= 1:
+                    return np.zeros(0, dtype=np.float32)
+                wav_t = self._pure_vocoder.decode_mel(mel)
+            return wav_t.detach().cpu().numpy().astype(np.float32, copy=False)
+
         from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
 
         tids = self._rwkv_world_tok.encode(clean_txt)[:160]
         pids = text_to_phoneme_ids(clean_txt)
-        spk = self.active_speaker if self.active_speaker in self._rwkv_ecapa_bank else "march7th"
-        ec = self._rwkv_ecapa_bank[spk]
-        aid = self._rwkv_speaker_ids.get(spk, 0) + 1
         codes = self._rwkv_talker.generate(
             ecapa_embed=ec,
             text_ids=tids,
@@ -524,13 +617,69 @@ class AssistantSynth:
             torch.cuda.set_device(self.device)
 
         if self.tts_backend == "rwkv":
-            from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
-
-            if self.chunk_size <= 0:
-                raw_24k = self._synth_rwkv_full_24k(clean_txt)
-                if len(raw_24k) > 0:
+            if self._is_pure_melflow_v6 or self.chunk_size <= 0:
+                if self.chunk_size <= 0:
+                    raw_24k = self._synth_rwkv_full_24k(clean_txt)
+                    if len(raw_24k) == 0:
+                        return
                     yield self._postprocess(raw_24k, add_tail_pause_s=add_tail_pause_s), True, raw_24k, clean_txt
+                    return
+
+                clauses = _split_melflow_clauses(clean_txt)
+                if not clauses:
+                    return
+                chunk_n = max(1920 * 3, int(self.chunk_size) * 1920)
+                inter_pause = np.zeros(int(0.040 * SR_AUDIO), dtype=np.float32)
+                raw_parts_v6: List[np.ndarray] = []
+                prev_last_v6: Optional[float] = None
+
+                for c_idx, clause_txt in enumerate(clauses):
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        return
+                    c_raw = self._synth_rwkv_full_24k(clause_txt)
+                    if len(c_raw) == 0:
+                        continue
+                    out = c_raw.copy()
+                    idx = np.where(np.abs(out) >= 0.004)[0]
+                    if len(idx) > 0:
+                        lo = max(0, int(idx[0]) - int(0.025 * SR_AUDIO))
+                        hi = min(len(out), int(idx[-1]) + int(0.045 * SR_AUDIO))
+                        out = out[lo:hi]
+                    if len(out) == 0:
+                        continue
+                    out = np.clip(out * 0.88, -0.94, 0.94).astype(np.float32)
+                    fn = min(len(out) // 4, int(0.008 * SR_AUDIO))
+                    if fn > 4:
+                        ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
+                        out[:fn] *= ramp
+                        out[-fn:] *= ramp[::-1]
+                    if c_idx > 0 and len(inter_pause) > 0:
+                        out = np.concatenate([inter_pause, out]).astype(np.float32)
+                    if prev_last_v6 is not None:
+                        out = smooth_chunk_boundary(prev_last_v6, out, CROSSFADE_SAMPLES)
+                    raw_parts_v6.append(out)
+                    for pos in range(0, len(out), chunk_n):
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            return
+                        sub = out[pos : pos + chunk_n]
+                        prev_last_v6 = float(sub[-1])
+                        yield sub, False, None, clean_txt
+
+                if cancel_ev is not None and cancel_ev.is_set():
+                    return
+                if not raw_parts_v6 or prev_last_v6 is None:
+                    return
+                full_raw_v6 = np.concatenate(raw_parts_v6).astype(np.float32)
+                fade_n = int(0.010 * SR_AUDIO)
+                tail_ramp = (
+                    prev_last_v6 * 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
+                ).astype(np.float32)
+                pause_n = max(int(0.004 * SR_AUDIO), int(round(add_tail_pause_s * SR_AUDIO)))
+                tail_chunk = np.concatenate([tail_ramp, np.zeros(pause_n, dtype=np.float32)]).astype(np.float32)
+                yield tail_chunk, True, full_raw_v6, clean_txt
                 return
+
+            from all_rwkv.talker.g2p_bilingual import text_to_phoneme_ids
 
             tids = self._rwkv_world_tok.encode(clean_txt)[:160]
             pids = text_to_phoneme_ids(clean_txt)
