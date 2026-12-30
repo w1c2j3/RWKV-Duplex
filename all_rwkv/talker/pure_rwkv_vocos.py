@@ -246,47 +246,96 @@ class PureHnNsfSource24k(nn.Module):
         n_harmonics: int = 64,
         sine_amp: float = 0.12,
         noise_std: float = 0.006,
+        use_log_weights: bool = False,
     ) -> None:
         super().__init__()
         self.sample_rate = sample_rate
         self.n_harmonics = n_harmonics
         self.sine_amp = sine_amp
         self.noise_std = noise_std
+        self.use_log_weights = use_log_weights
         h_idx = torch.arange(1, n_harmonics + 1, dtype=torch.float32).view(1, 1, n_harmonics)
         self.register_buffer("harm_mult", h_idx, persistent=False)
-        # Initialize with natural glottal Rosenberg-like `1 / h^0.85` rolloff for rich peaked glottal closures
-        init_w = (1.0 / torch.arange(1, n_harmonics + 1, dtype=torch.float32).pow(0.85))
-        init_w = init_w / init_w.sum()
-        self.harm_weights = nn.Parameter(init_w)
+        if use_log_weights:
+            # True log-space `-0.82 * log(h)` (~-5 dB/oct amplitude = -10 dB/oct Rosenberg glottal pulse rolloff)
+            init_lw = -0.82 * torch.log(torch.arange(1, n_harmonics + 1, dtype=torch.float32))
+            self.harm_weights = nn.Parameter(init_lw)
+        else:
+            init_w = (1.0 / torch.arange(1, n_harmonics + 1, dtype=torch.float32).pow(0.85))
+            init_w = init_w / init_w.sum()
+            self.harm_weights = nn.Parameter(init_w)
 
-    def forward(self, f0_hz_bt: torch.Tensor, uv_prob_bt: torch.Tensor, out_len: int) -> torch.Tensor:
-        """`f0_hz_bt`: `[B, T]`, `uv_prob_bt`: `[B, T]` -> `e_src [B, out_len]` in FP32."""
+    def _gaussian_eval_noise(self, like_t: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            return torch.randn_like(like_t)
+        # True i.i.d. flat-spectrum white Gaussian noise via local seeded Generator (100% train==eval parity & deterministic!)
+        gen = torch.Generator(device=like_t.device)
+        gen.manual_seed(20261230)
+        z = torch.randn((1, like_t.shape[-1]), generator=gen, device=like_t.device, dtype=torch.float32)
+        return z.expand_as(like_t)
+
+    def forward_dual(
+        self, f0_cont_bt: torch.Tensor, uv_prob_bt: torch.Tensor, out_len: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Continuous-pitch full-band (`0–11.76 kHz`) dual glottal harmonic + Gaussian aspiration source (`0` UV cliff!)."""
         with torch.amp.autocast("cuda", enabled=False):
-            B, T = f0_hz_bt.shape
             f0_up = F.interpolate(
-                f0_hz_bt.float().unsqueeze(1), size=out_len, mode="linear", align_corners=True
-            ).squeeze(1)  # [B, N]
+                f0_cont_bt.float().clamp(55.0, 720.0).unsqueeze(1),
+                size=out_len,
+                mode="linear",
+                align_corners=True,
+            ).squeeze(1)
             uv_up = F.interpolate(
                 uv_prob_bt.float().unsqueeze(1), size=out_len, mode="linear", align_corners=True
             ).squeeze(1).clamp(0.0, 1.0)
 
-            # Integrate ONE single fundamental phase scalar `Phi_0[n]` in FP64 (`0` cross-harmonic dispersion!)
             d_theta = (f0_up.double() / float(self.sample_rate)).clamp(min=0.0, max=0.45)
-            phi_0 = (2.0 * math.pi * torch.remainder(torch.cumsum(d_theta, dim=-1), 1.0)).float()  # [B, N]
+            phi_0 = (2.0 * math.pi * torch.remainder(torch.cumsum(d_theta, dim=-1), 1.0)).float()
 
-            hm = self.harm_mult.to(device=phi_0.device, dtype=torch.float32)  # [1, 1, H]
+            hm = self.harm_mult.to(device=phi_0.device, dtype=torch.float32)
+            freq_h = f0_up.unsqueeze(-1) * hm
+            # Smooth anti-aliasing cosine taper between `0.455 * sr` (`10.92 kHz`) and `0.490 * sr` (`11.76 kHz`)
+            nyq_mask = ((0.490 * float(self.sample_rate) - freq_h) / (0.035 * float(self.sample_rate))).clamp(0.0, 1.0)
+            harms = torch.cos(phi_0.unsqueeze(-1) * hm) * nyq_mask
+            if self.use_log_weights:
+                w_h = F.softmax(self.harm_weights.float(), dim=0).view(1, 1, -1)
+            else:
+                w_h = F.softplus(self.harm_weights.float()).view(1, 1, -1)
+                w_h = w_h / w_h.sum().clamp_min(1e-6)
+            harm_sig = (harms * w_h).sum(dim=-1) * (self.sine_amp * 3.6)
+
+            noise = self._gaussian_eval_noise(harm_sig)
+            e_harm = uv_up * harm_sig
+            e_noise = (self.noise_std + (1.0 - 0.85 * uv_up) * (self.sine_amp * 0.24)) * noise
+            return e_harm, e_noise
+
+    def forward(self, f0_hz_bt: torch.Tensor, uv_prob_bt: torch.Tensor, out_len: int) -> torch.Tensor:
+        """`f0_hz_bt`: `[B, T]`, `uv_prob_bt`: `[B, T]` -> `e_src [B, out_len]` in FP32."""
+        if self.use_log_weights:
+            eh, en = self.forward_dual(f0_hz_bt, uv_prob_bt, out_len=out_len)
+            return eh + en
+        with torch.amp.autocast("cuda", enabled=False):
+            f0_up = F.interpolate(
+                f0_hz_bt.float().unsqueeze(1), size=out_len, mode="linear", align_corners=True
+            ).squeeze(1)
+            uv_up = F.interpolate(
+                uv_prob_bt.float().unsqueeze(1), size=out_len, mode="linear", align_corners=True
+            ).squeeze(1).clamp(0.0, 1.0)
+
+            d_theta = (f0_up.double() / float(self.sample_rate)).clamp(min=0.0, max=0.45)
+            phi_0 = (2.0 * math.pi * torch.remainder(torch.cumsum(d_theta, dim=-1), 1.0)).float()
+
+            hm = self.harm_mult.to(device=phi_0.device, dtype=torch.float32)
             nyq_mask = ((f0_up.unsqueeze(-1) * hm) < (0.485 * self.sample_rate)).float()
             phases = phi_0.unsqueeze(-1) * hm
-            # Cosine phase alignment produces sharp glottal impulse peaks (`kurtosis > 4.4`) at every `Phi_0 == 0`!
             harms = torch.cos(phases) * nyq_mask
             w_h = F.softplus(self.harm_weights.float()).view(1, 1, -1)
             w_h = w_h / w_h.sum().clamp_min(1e-6)
-            harm_sig = (harms * w_h).sum(dim=-1) * (self.sine_amp * 3.2)  # [B, N]
+            harm_sig = (harms * w_h).sum(dim=-1) * (self.sine_amp * 3.2)
 
             if self.training:
                 noise = torch.randn_like(harm_sig)
             else:
-                # Stateless deterministic quasi-white noise in eval so WKV-7 CUDA/PyTorch parity is exact
                 idx_n = torch.arange(out_len, device=harm_sig.device, dtype=torch.float64).unsqueeze(0)
                 noise = torch.sin(idx_n * 12.9898 + 78.233).mul(43758.5453).frac().mul(2.0).sub(1.0).float().expand_as(harm_sig)
 
@@ -306,8 +355,8 @@ class PureVocosConfig:
     head_size: int = 64
     f0_dim: int = 256
     f0_layers: int = 2
-    n_harmonics: int = 64
-    phase_mode: str = "hift_nsf"  # "hift_nsf" (V3 glottal phase-locked) | "inst_freq" (V2) | "direct" (V1)
+    n_harmonics: int = 128
+    phase_mode: str = "hift_nsf_v31"  # "hift_nsf_v31" (fullband mult+minphase) | "hift_nsf" | "inst_freq" | "direct"
 
 
 class Rwkv7VocosVocoder(nn.Module):
@@ -325,7 +374,9 @@ class Rwkv7VocosVocoder(nn.Module):
             n_mels=cfg.n_mels,
         )
 
-        if cfg.phase_mode == "hift_nsf":
+        is_hift = cfg.phase_mode in ("hift_nsf", "hift_nsf_v31")
+        is_v31 = cfg.phase_mode == "hift_nsf_v31"
+        if is_hift:
             self.f0_in = nn.Conv1d(cfg.n_mels, cfg.f0_dim, kernel_size=5, padding=2)
             self.f0_ln = nn.LayerNorm(cfg.f0_dim)
             self.f0_blocks = nn.ModuleList([
@@ -334,7 +385,9 @@ class Rwkv7VocosVocoder(nn.Module):
             ])
             self.f0_head = nn.Linear(cfg.f0_dim, 2)  # [log_f0_norm, uv_logit]
             self.nsf_source = PureHnNsfSource24k(
-                sample_rate=cfg.sample_rate, n_harmonics=cfg.n_harmonics
+                sample_rate=cfg.sample_rate,
+                n_harmonics=cfg.n_harmonics,
+                use_log_weights=is_v31,
             )
             self.src_spec_proj = nn.Conv1d(n_bins * 3, cfg.dim, kernel_size=1)
 
@@ -345,19 +398,24 @@ class Rwkv7VocosVocoder(nn.Module):
             for i in range(cfg.n_layers)
         ])
         self.out_ln = nn.LayerNorm(cfg.dim)
-        head_mult = 3 if cfg.phase_mode in ("hift_nsf", "inst_freq") else 2
+        head_mult = 4 if is_v31 else (3 if cfg.phase_mode in ("hift_nsf", "inst_freq") else 2)
         self.istft_head = nn.Linear(cfg.dim, n_bins * head_mult)
         self.register_buffer("istft_window", torch.hann_window(cfg.win_length), persistent=False)
         omega_bin = (2.0 * math.pi * float(cfg.hop_length) / float(cfg.n_fft)) * torch.arange(
             n_bins, dtype=torch.float32
         ).view(1, n_bins, 1)
         self.register_buffer("omega_bin", omega_bin, persistent=False)
+        lifter = torch.zeros(cfg.n_fft, dtype=torch.float32)
+        lifter[0] = 1.0
+        lifter[1 : cfg.n_fft // 2] = 2.0
+        lifter[cfg.n_fft // 2] = 1.0
+        self.register_buffer("min_phase_lifter", lifter.view(1, 1, cfg.n_fft), persistent=False)
         self.init_parameters()
 
     def init_parameters(self) -> None:
         nn.init.normal_(self.in_conv.weight, 0.0, 0.02)
         nn.init.zeros_(self.in_conv.bias)
-        if self.cfg.phase_mode == "hift_nsf":
+        if self.cfg.phase_mode in ("hift_nsf", "hift_nsf_v31"):
             nn.init.normal_(self.f0_in.weight, 0.0, 0.02)
             nn.init.zeros_(self.f0_in.bias)
             for blk in self.f0_blocks:
@@ -370,6 +428,11 @@ class Rwkv7VocosVocoder(nn.Module):
             blk.init_from_scratch(self.cfg.n_layers)
         nn.init.normal_(self.istft_head.weight, 0.0, 0.008)
         nn.init.zeros_(self.istft_head.bias)
+        if self.cfg.phase_mode == "hift_nsf_v31":
+            n_bins = self.cfg.n_fft // 2 + 1
+            with torch.no_grad():
+                self.istft_head.bias[:n_bins].fill_(1.10)
+                self.istft_head.bias[n_bins : 2 * n_bins].fill_(-1.60)
 
     def predict_f0_uv(
         self,
@@ -422,11 +485,66 @@ class Rwkv7VocosVocoder(nn.Module):
         n_bins = self.cfg.n_fft // 2 + 1
 
         src_phase: Optional[torch.Tensor] = None
+        stft_harm_v31: Optional[torch.Tensor] = None
+        stft_noise_v31: Optional[torch.Tensor] = None
         log_f0_norm_pred: Optional[torch.Tensor] = None
         uv_logit_pred: Optional[torch.Tensor] = None
         src_cond_btd: Optional[torch.Tensor] = None
 
-        if self.cfg.phase_mode == "hift_nsf":
+        if self.cfg.phase_mode == "hift_nsf_v31":
+            f0_pred, log_f0_norm_pred, uv_logit_pred = self.predict_f0_uv(
+                mel_norm, lengths=lengths, mask_bt1=mask_bt1, use_cuda_kernel=use_cuda_kernel
+            )
+            uv_mel = torch.sigmoid(uv_logit_pred)
+            if f0_override_hz is not None:
+                f0_ov = f0_override_hz.float()
+                f0_cont = torch.where((f0_ov > 50.0) & (uv_mel > 0.20), f0_ov, f0_pred).clamp(55.0, 720.0)
+            else:
+                f0_cont = f0_pred.clamp(55.0, 720.0)
+            uv_prob = uv_override.float().clamp(0.0, 1.0) if uv_override is not None else uv_mel
+
+            with torch.amp.autocast("cuda", enabled=False):
+                e_harm, e_noise = self.nsf_source.forward_dual(
+                    f0_cont.detach(), uv_prob.detach(), out_len=out_len
+                )
+                win_f32 = self.istft_window.to(device=e_harm.device, dtype=torch.float32)
+                stft_h = torch.stft(
+                    e_harm,
+                    n_fft=self.cfg.n_fft,
+                    hop_length=self.cfg.hop_length,
+                    win_length=self.cfg.win_length,
+                    window=win_f32,
+                    center=True,
+                    pad_mode="reflect",
+                    return_complex=True,
+                )
+                stft_n = torch.stft(
+                    e_noise,
+                    n_fft=self.cfg.n_fft,
+                    hop_length=self.cfg.hop_length,
+                    win_length=self.cfg.win_length,
+                    window=win_f32,
+                    center=True,
+                    pad_mode="reflect",
+                    return_complex=True,
+                )
+                if stft_h.shape[-1] > T:
+                    stft_h = stft_h[..., :T]
+                    stft_n = stft_n[..., :T]
+                elif stft_h.shape[-1] < T:
+                    pad_t = T - stft_h.shape[-1]
+                    stft_h = F.pad(stft_h, (0, pad_t))
+                    stft_n = F.pad(stft_n, (0, pad_t))
+                stft_harm_v31 = stft_h
+                stft_noise_v31 = stft_n
+
+                stft_tot = stft_h + stft_n
+                mag_src = stft_tot.abs().clamp_min(1e-4)
+                cos_src = stft_tot.real / mag_src
+                sin_src = stft_tot.imag / mag_src
+                src_cat = torch.cat([torch.log(mag_src) * 0.25, cos_src, sin_src], dim=1)
+            src_cond_btd = self.src_spec_proj(src_cat.to(self.src_spec_proj.weight.dtype)).transpose(1, 2)
+        elif self.cfg.phase_mode == "hift_nsf":
             f0_pred, log_f0_norm_pred, uv_logit_pred = self.predict_f0_uv(
                 mel_norm, lengths=lengths, mask_bt1=mask_bt1, use_cuda_kernel=use_cuda_kernel
             )
@@ -434,8 +552,6 @@ class Rwkv7VocosVocoder(nn.Module):
             uv_prob = uv_override.float() if uv_override is not None else torch.sigmoid(uv_logit_pred)
             f0_voiced = f0_use * (uv_prob >= 0.30).float()
 
-            # Detach F0/UV entering sample-level `cumsum` phase integrator so STFT/GAN losses never
-            # cause `O(N_samples)` phase-wrapping gradient explosion into `f0_head` (`f0_head` is supervised directly!).
             with torch.amp.autocast("cuda", enabled=False):
                 e_src = self.nsf_source(f0_voiced.detach(), uv_prob.detach(), out_len=out_len)
                 win_f32 = self.istft_window.to(device=e_src.device, dtype=torch.float32)
@@ -449,7 +565,6 @@ class Rwkv7VocosVocoder(nn.Module):
                     pad_mode="reflect",
                     return_complex=True,
                 )
-                # Match exact frame count T
                 if stft_src.shape[-1] > T:
                     stft_src = stft_src[..., :T]
                 elif stft_src.shape[-1] < T:
@@ -458,8 +573,8 @@ class Rwkv7VocosVocoder(nn.Module):
                 mag_src = stft_src.abs().clamp_min(1e-4)
                 cos_src = stft_src.real / mag_src
                 sin_src = stft_src.imag / mag_src
-                src_phase = torch.atan2(sin_src, cos_src)  # [B, 513, T]
-                src_cat = torch.cat([torch.log(mag_src) * 0.25, cos_src, sin_src], dim=1)  # [B, 1539, T]
+                src_phase = torch.atan2(sin_src, cos_src)
+                src_cat = torch.cat([torch.log(mag_src) * 0.25, cos_src, sin_src], dim=1)
             src_cond_btd = self.src_spec_proj(src_cat.to(self.src_spec_proj.weight.dtype)).transpose(1, 2)
 
         x = self.in_conv(mel_norm).transpose(1, 2)
@@ -482,12 +597,39 @@ class Rwkv7VocosVocoder(nn.Module):
             )
             spec_raw = F.linear(x_f32, self.istft_head.weight.float(), self.istft_head.bias.float())
 
-            if self.cfg.phase_mode == "hift_nsf" and src_phase is not None:
+            if (
+                self.cfg.phase_mode == "hift_nsf_v31"
+                and stft_harm_v31 is not None
+                and stft_noise_v31 is not None
+            ):
+                log_env_v = spec_raw[..., :n_bins].clamp(min=-10.0, max=6.8).transpose(1, 2)  # [B, 513, T]
+                log_mag_n = spec_raw[..., n_bins : 2 * n_bins].clamp(min=-12.0, max=4.8).transpose(1, 2)
+                tr_re_r = spec_raw[..., 2 * n_bins : 3 * n_bins].transpose(1, 2)
+                tr_im_r = spec_raw[..., 3 * n_bins :].transpose(1, 2)
+
+                # Analytical 1024-pt Cepstral Hilbert Minimum-Phase Response (`0` pre-echo, `0` bathroom dispersion!)
+                cep = torch.fft.irfft(log_env_v.transpose(1, 2), n=self.cfg.n_fft, dim=-1)
+                cep_min = cep * self.min_phase_lifter.to(device=cep.device, dtype=torch.float32)
+                phi_min = torch.fft.rfft(cep_min, n=self.cfg.n_fft, dim=-1).imag.transpose(1, 2)
+
+                # Bounded residual vocal-tract all-pass correction (`|tract_ang| <= ~33 deg`, never scrambles harmonics!)
+                re_v = 1.0 + 0.35 * torch.tanh(tr_re_r)
+                im_v = 0.65 * torch.tanh(tr_im_r)
+                tract_ang = torch.atan2(im_v, re_v)
+
+                h_voiced = torch.polar(torch.exp(log_env_v), phi_min + tract_ang)
+                h_unvoiced = torch.polar(torch.exp(log_mag_n), tract_ang)
+                comp = stft_harm_v31 * h_voiced + stft_noise_v31 * h_unvoiced
+                mag_tot = comp.abs().clamp_min(1e-5)
+                log_mag = torch.log(mag_tot)
+                phase_ang = torch.angle(comp)
+                dphi = phase_ang[:, :, 1:] - phase_ang[:, :, :-1]
+                dphi = F.pad(dphi, (1, 0))
+            elif self.cfg.phase_mode == "hift_nsf" and src_phase is not None:
                 log_mag_r = spec_raw[..., :n_bins]
                 tr_re_r = spec_raw[..., n_bins : 2 * n_bins].transpose(1, 2)
                 tr_im_r = spec_raw[..., 2 * n_bins :].transpose(1, 2)
-                log_mag = log_mag_r.clamp(min=-12.0, max=4.6).transpose(1, 2)  # [B, 513, T]
-                # Identity-anchored complex vocal-tract all-pass transfer `(1 + tr_re, tr_im)` around phase-locked glottal `src_phase`!
+                log_mag = log_mag_r.clamp(min=-12.0, max=4.6).transpose(1, 2)
                 re_v = 1.0 + tr_re_r
                 im_v = tr_im_r
                 norm_v = (re_v.square() + im_v.square() + 1e-8).sqrt()
@@ -495,6 +637,8 @@ class Rwkv7VocosVocoder(nn.Module):
                 phase_ang = src_phase + tract_ang
                 dphi = phase_ang[:, :, 1:] - phase_ang[:, :, :-1]
                 dphi = F.pad(dphi, (1, 0))
+                mag = torch.exp(log_mag)
+                comp = torch.complex(mag * torch.cos(phase_ang), mag * torch.sin(phase_ang))
             elif self.cfg.phase_mode == "inst_freq":
                 log_mag_r = spec_raw[..., :n_bins]
                 if_r = spec_raw[..., n_bins : 2 * n_bins]
@@ -508,14 +652,16 @@ class Rwkv7VocosVocoder(nn.Module):
                 ).float()
                 phi_gd = (0.5 * math.pi) * torch.sin(gd_r.transpose(1, 2))
                 phase_ang = phi_cum + phi_gd
+                mag = torch.exp(log_mag)
+                comp = torch.complex(mag * torch.cos(phase_ang), mag * torch.sin(phase_ang))
             else:
                 log_mag_r, phase_r = spec_raw[..., :n_bins], spec_raw[..., n_bins:]
                 log_mag = log_mag_r.clamp(min=-12.0, max=4.6).transpose(1, 2)
                 phase_ang = phase_r.transpose(1, 2)
                 dphi = torch.zeros_like(phase_ang)
+                mag = torch.exp(log_mag)
+                comp = torch.complex(mag * torch.cos(phase_ang), mag * torch.sin(phase_ang))
 
-            mag = torch.exp(log_mag)
-            comp = torch.complex(mag * torch.cos(phase_ang), mag * torch.sin(phase_ang))
             win = self.istft_window.to(device=comp.device, dtype=torch.float32)
             wav = torch.istft(
                 comp,
@@ -528,7 +674,7 @@ class Rwkv7VocosVocoder(nn.Module):
             ).unsqueeze(1)
 
         if return_details:
-            if self.cfg.phase_mode == "hift_nsf":
+            if self.cfg.phase_mode in ("hift_nsf", "hift_nsf_v31"):
                 return wav, log_mag, phase_ang, log_f0_norm_pred, uv_logit_pred, comp
             return wav, log_mag, phase_ang, dphi, comp
         if return_spec:
@@ -546,7 +692,9 @@ class Rwkv7VocosVocoder(nn.Module):
         p = self.in_conv.weight
         m = mel_norm.to(device=p.device, dtype=p.dtype)
         f0_in = f0_hz.to(device=p.device, dtype=torch.float32).view(1, -1) if f0_hz is not None else None
-        uv_in = (f0_in > 45.0).float() if f0_in is not None else None
+        # Never force binary `uv_override` from external text-only F0 (prevents mid-vowel aphonia dropouts!);
+        # always trust Mel-conditioned `predict_f0_uv` for soft `uv_prob`.
+        uv_in = None if self.cfg.phase_mode == "hift_nsf_v31" else ((f0_in > 45.0).float() if f0_in is not None else None)
         wav = self.forward(m, f0_override_hz=f0_in, uv_override=uv_in, return_spec=False)[0, 0].float()
         peak = wav.abs().max()
         if peak > 0.98:
@@ -566,10 +714,15 @@ class Rwkv7VocosVocoder(nn.Module):
         head_w = sd.get("istft_head.weight")
         n_fft = int(raw_cfg.get("n_fft", 1024))
         n_bins = n_fft // 2 + 1
-        if "f0_head.weight" in sd:
+        if head_w is not None and head_w.shape[0] == n_bins * 4:
+            raw_cfg["phase_mode"] = "hift_nsf_v31"
+        elif "f0_head.weight" in sd and raw_cfg.get("phase_mode") not in ("hift_nsf", "hift_nsf_v31"):
             raw_cfg["phase_mode"] = "hift_nsf"
         elif head_w is not None and "phase_mode" not in raw_cfg:
             raw_cfg["phase_mode"] = "inst_freq" if head_w.shape[0] == n_bins * 3 else "direct"
+        hw = sd.get("nsf_source.harm_weights")
+        if hw is not None and "n_harmonics" not in raw_cfg:
+            raw_cfg["n_harmonics"] = int(hw.numel())
         valid_fields = set(PureVocosConfig.__dataclass_fields__.keys())
         cfg = PureVocosConfig(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
         voc = cls(cfg)
@@ -577,7 +730,7 @@ class Rwkv7VocosVocoder(nn.Module):
         voc = voc.to(device=device, dtype=dtype)
         voc.out_ln.float()
         voc.istft_head.float()
-        if cfg.phase_mode == "hift_nsf":
+        if cfg.phase_mode in ("hift_nsf", "hift_nsf_v31"):
             voc.f0_head.float()
             voc.nsf_source.float()
         return voc.eval()

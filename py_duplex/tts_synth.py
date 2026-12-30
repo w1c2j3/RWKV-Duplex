@@ -563,9 +563,30 @@ class AssistantSynth:
         return False
 
     @staticmethod
+    def _closemic_hp_and_norm(w: np.ndarray, target_rms: float = 0.096) -> np.ndarray:
+        """Zero-phase `82 Hz` high-pass rumble blocker + active-speech RMS normalization (`-18.8 dBFS` close-mic)."""
+        if len(w) < 96:
+            return np.asarray(w, dtype=np.float32)
+        wf = np.asarray(w, dtype=np.float32) - float(np.mean(w))
+        sp = np.fft.rfft(wf)
+        fq = np.fft.rfftfreq(len(wf), d=1.0 / float(SR_AUDIO))
+        hp = 1.0 / np.sqrt(1.0 + (82.0 / np.maximum(fq, 1.0)) ** 4)
+        hp[0] = 0.0
+        wf = np.fft.irfft(sp * hp, n=len(wf)).astype(np.float32)
+        n_f = len(wf) // 480
+        if n_f >= 3:
+            fr_rms = np.sqrt(np.mean(wf[: n_f * 480].reshape(n_f, 480) ** 2, axis=1) + 1e-12)
+            p95 = float(np.percentile(fr_rms, 95))
+            act = fr_rms[fr_rms > max(0.008, p95 * 0.16)]
+            if len(act) >= 2:
+                cur_rms = float(np.sqrt(np.mean(act ** 2)))
+                wf = wf * min(3.2, target_rms / max(1e-4, cur_rms))
+        return np.clip(wf, -0.94, 0.94).astype(np.float32)
+
+    @staticmethod
     def _postprocess(w: np.ndarray, add_tail_pause_s: float = 0.0) -> np.ndarray:
         w = trim_silence(w, SR_AUDIO, thresh=0.004, pad_ms=65)
-        w = np.clip(w * 0.85, -0.94, 0.94).astype(np.float32)
+        w = AssistantSynth._closemic_hp_and_norm(w, target_rms=0.096)
         fn = min(len(w) // 4, int(0.012 * SR_AUDIO))
         if fn > 4:
             ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
@@ -660,7 +681,7 @@ class AssistantSynth:
                         out = out[lo:hi]
                     if len(out) == 0:
                         continue
-                    out = np.clip(out * 0.88, -0.94, 0.94).astype(np.float32)
+                    out = self._closemic_hp_and_norm(out, target_rms=0.096)
                     fn = min(len(out) // 4, int(0.008 * SR_AUDIO))
                     if fn > 4:
                         ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))

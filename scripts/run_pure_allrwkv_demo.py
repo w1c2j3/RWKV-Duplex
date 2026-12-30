@@ -25,6 +25,8 @@ import argparse
 import html
 import json
 import math
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -133,14 +135,39 @@ class DualTrackStudioRecorder:
         u = np.clip(self.user_track[:n], -0.98, 0.98)
         a = np.clip(self.agent_track[:n], -0.98, 0.98)
         save_wav(stereo_path, np.stack([u, a], axis=1), SR_AUDIO)
-        mix_l = np.clip(u * 0.78 + a * 0.52, -0.96, 0.96)
-        mix_r = np.clip(u * 0.52 + a * 0.78, -0.96, 0.96)
+        # Clean close-mic stereo call stage (`9.3 dB` L/R separation, avoiding mono bass cross-bleed!)
+        mix_l = np.clip(u * 0.88 + a * 0.30, -0.96, 0.96)
+        mix_r = np.clip(u * 0.30 + a * 0.88, -0.96, 0.96)
         save_wav(mix_path, np.stack([mix_l, mix_r], axis=1), SR_AUDIO)
         return round(n / SR_AUDIO, 3)
 
 
-def _synth_stream_clip(synth: AssistantSynth, voice_id: str, text: str, target_rms: float = 0.082) -> Tuple[np.ndarray, float, float]:
-    """Synthesizes a 24 kHz clip through `Rwkv7PureTalkerV5 + Rwkv7CausalVocoder` streaming chunks."""
+def _closemic_condition_24k(w: np.ndarray, hp_hz: float = 85.0, target_rms: float = 0.088) -> np.ndarray:
+    """Zero-phase high-pass rumble blocker + proximity de-boom + active-speech close-mic RMS normalization."""
+    if len(w) < 128:
+        return np.asarray(w, dtype=np.float32)
+    wf = np.asarray(w, dtype=np.float32) - float(np.mean(w))
+    sp = np.fft.rfft(wf)
+    fq = np.fft.rfftfreq(len(wf), d=1.0 / float(SR_AUDIO))
+    hp = 1.0 / np.sqrt(1.0 + (float(hp_hz) / np.maximum(fq, 1.0)) ** 4)
+    hp[0] = 0.0
+    sp = sp * hp
+    psd = sp.real ** 2 + sp.imag ** 2
+    low_ratio = float(np.sum(psd[fq < 340.0])) / (float(np.sum(psd)) + 1e-12)
+    if low_ratio > 0.44:
+        ex = min(1.0, (low_ratio - 0.44) / 0.28)
+        db_eq = (
+            -4.2 * ex * np.exp(-0.5 * ((fq - 175.0) / 105.0) ** 2)
+            + 3.0 * ex * (1.0 / (1.0 + np.exp(-(fq - 680.0) / 200.0))) * (1.0 / (1.0 + np.exp((fq - 6500.0) / 1200.0)))
+        )
+        sp = sp * (10.0 ** (db_eq / 20.0))
+    wf = np.fft.irfft(sp, n=len(wf)).astype(np.float32)
+    wf = normalize_rms(wf, target_rms=target_rms)
+    return np.clip(wf, -0.94, 0.94).astype(np.float32)
+
+
+def _synth_stream_clip(synth: AssistantSynth, voice_id: str, text: str, target_rms: float = 0.088) -> Tuple[np.ndarray, float, float]:
+    """Synthesizes a 24 kHz clip through `Rwkv7MelFlowTTS + Rwkv7VocosVocoder` streaming chunks."""
     synth.set_voice(voice_id)
     if torch.cuda.is_available() and str(synth.device).startswith("cuda"):
         torch.cuda.synchronize(synth.device)
@@ -158,8 +185,8 @@ def _synth_stream_clip(synth: AssistantSynth, voice_id: str, text: str, target_r
     if full_raw is None or len(full_raw) == 0:
         full_raw = np.zeros(int(0.5 * SR_AUDIO), dtype=np.float32)
     raw_dur_s = max(0.05, len(full_raw) / SR_AUDIO)
-    w = trim_silence(full_raw, SR_AUDIO, thresh=0.007, pad_ms=120)
-    w = normalize_rms(w, target_rms=target_rms)
+    w = trim_silence(full_raw, SR_AUDIO, thresh=0.006, pad_ms=110)
+    w = _closemic_condition_24k(w, hp_hz=82.0, target_rms=target_rms)
     return w, round(ttfa_ms or (tot_s * 1000.0), 1), round(tot_s / raw_dur_s, 3)
 
 
@@ -479,8 +506,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             mel_ref = synth._pure_vocoder.mel_frontend(wav_ref_t)
             dt_v = synth._pure_vocoder.in_conv.weight.dtype
             wav_cuda = synth._pure_vocoder(mel_ref.to(dt_v), target_wav_len=wav_ref_t.shape[-1], use_cuda_kernel=True)[0, 0].float()
-            wav_py = synth._pure_vocoder(mel_ref[:, :, :64].to(dt_v), use_cuda_kernel=False)[0, 0].float()
-            wav_cu_short = synth._pure_vocoder(mel_ref[:, :, :64].to(dt_v), use_cuda_kernel=True)[0, 0].float()
+            mel_short = mel_ref[:, :, :64].to(dt_v)
+            f0_par, uv_par = None, None
+            if hasattr(synth._pure_vocoder, "predict_f0_uv") and getattr(synth._pure_vocoder.cfg, "phase_mode", "") in ("hift_nsf", "hift_nsf_v31"):
+                f0_p, _, uv_lp = synth._pure_vocoder.predict_f0_uv(mel_short, use_cuda_kernel=True)
+                f0_par, uv_par = f0_p, torch.sigmoid(uv_lp)
+            wav_py = synth._pure_vocoder(mel_short, f0_override_hz=f0_par, uv_override=uv_par, use_cuda_kernel=False)[0, 0].float()
+            wav_cu_short = synth._pure_vocoder(mel_short, f0_override_hz=f0_par, uv_override=uv_par, use_cuda_kernel=True)[0, 0].float()
             mel_rec = synth._pure_vocoder.mel_frontend(wav_cuda.unsqueeze(0))
             t_min = min(mel_ref.shape[-1], mel_rec.shape[-1])
             voc_mel_cycle_l1 = round(float((mel_ref[:, :, :t_min] - mel_rec[:, :, :t_min]).abs().mean().item()), 4)
@@ -516,9 +548,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     cmd = resolve_engine_command(cfg)
     eng = V4Client(cmd, args.gpu_id)
-    # Note: duplex_v4_cli's `vram_used_mib` queries device-wide `cudaMemGetInfo`, which already includes TTS!
-    total_vram_gib = round(float(eng.ready_info.get("vram_used_mib", 0.0)) / 1024.0, 2)
-    eng_vram_gib = round(max(0.1, total_vram_gib - tts_vram_gib), 2)
+    raw_dev_gib = round(float(eng.ready_info.get("vram_used_mib", 0.0)) / 1024.0, 2)
+    pid_vram_mib: Dict[int, float] = {}
+    if torch.cuda.is_available():
+        try:
+            smi_out = subprocess.check_output(
+                ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=4.0,
+            )
+            for ln in smi_out.strip().splitlines():
+                parts = [x.strip() for x in ln.split(",")]
+                if len(parts) == 2 and parts[0].isdigit():
+                    pid_vram_mib[int(parts[0])] = float(parts[1])
+        except Exception:
+            pid_vram_mib = {}
+    my_pid = os.getpid()
+    eng_pid = int(getattr(eng.proc, "pid", -1))
+    if eng_pid in pid_vram_mib and pid_vram_mib[eng_pid] > 100.0:
+        eng_vram_gib = round(pid_vram_mib[eng_pid] / 1024.0, 2)
+        py_proc_gib = round(pid_vram_mib.get(my_pid, tts_vram_gib * 1024.0) / 1024.0, 2)
+        tts_vram_gib = max(tts_vram_gib, py_proc_gib)
+        total_vram_gib = round(tts_vram_gib + eng_vram_gib, 2)
+    else:
+        total_vram_gib = raw_dev_gib
+        eng_vram_gib = round(max(0.1, total_vram_gib - tts_vram_gib), 2)
     cn_prompt = build_persona_system_prompt("march7th")
     furina_en_prompt = build_persona_system_prompt("furina")
     eng.call({"cmd": "set_system_prompt", "system_prompt": cn_prompt})
@@ -530,6 +584,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         and (not impure_layers)
         and (not conv_transpose_layers)
         and bool(eng.ready_info.get("zero_asr_content"))
+        and (total_vram_gib < 6.0)
     )
     score_items.append({
         "name": "全链路 100% 纯 RWKV-7 零注意力/零转置卷积/零外部包审计",
@@ -539,7 +594,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if is_v6 and voc_mel_cycle_l1 is not None:
         m93 = voc_mod93_db if voc_mod93_db is not None else 0.0
         score_items.append({
-            "name": "PureVocosV2 瞬时频率旋转相位无电音/频谱闭环重构验证",
+            "name": "PureVocos V3.1 谐波锁相最小相位无嗡鸣/近场频谱闭环验证",
             "passed": (voc_mel_cycle_l1 < 0.30) and (voc_stream_diff < 8e-2) and (m93 < 9.5),
             "metric": f"mel_L1={voc_mel_cycle_l1:.4f}, mod93Hz={m93:.2f}dB",
         })
@@ -628,17 +683,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     hp_dir = args.human_prompts_dir
     use_ext_prompts = hp_dir is not None and (hp_dir / "u1_p1.wav").is_file()
     if use_ext_prompts:
-        def _ld_24k(fname: str) -> np.ndarray:
+        def _ld_24k(fname: str, rms_t: float = 0.088) -> np.ndarray:
             assert hp_dir is not None
             w, sr = load_wav_mono(hp_dir / fname)
-            return resample_linear(w, sr, SR_AUDIO) if sr != SR_AUDIO else w
+            w24 = resample_linear(w, sr, SR_AUDIO) if sr != SR_AUDIO else w
+            return _closemic_condition_24k(w24, hp_hz=105.0, target_rms=rms_t)
 
-        u1_p1 = _ld_24k("u1_p1.wav")
-        u1_p2 = _ld_24k("u1_p2.wav")
-        u1_bc = _ld_24k("u1_bc.wav")
-        u2_ask = _ld_24k("u2_ask.wav")
-        u2_barge = _ld_24k("u2_barge.wav")
-        u3_en = _ld_24k("u3_en.wav")
+        u1_p1 = _ld_24k("u1_p1.wav", rms_t=0.088)
+        u1_p2 = _ld_24k("u1_p2.wav", rms_t=0.088)
+        u1_bc = _ld_24k("u1_bc.wav", rms_t=0.046)
+        u2_ask = _ld_24k("u2_ask.wav", rms_t=0.088)
+        u2_barge = _ld_24k("u2_barge.wav", rms_t=0.094)
+        u3_en = _ld_24k("u3_en.wav", rms_t=0.088)
     else:
         u1_p1 = _synth_clean_utterance(synth, caller_spk, ["你好呀，我想向你打听一下。"], target_rms=0.070)
         u1_p2 = _synth_clean_utterance(

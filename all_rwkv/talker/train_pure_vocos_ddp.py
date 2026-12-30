@@ -245,17 +245,66 @@ def generator_hinge_and_fm_loss(
     return adv_tot / w_sum, (fm_tot / w_sum) * 2.0
 
 
-def _norm_pcm_24k(wav_np: np.ndarray, target_rms: float = 0.10) -> Optional[torch.Tensor]:
+def _closemic_clean_24k(
+    wav_np: np.ndarray,
+    is_male: bool = False,
+    target_rms: float = 0.10,
+    min_snr_ratio: float = 22.0,
+) -> Optional[torch.Tensor]:
+    """Gates out BGM/reverb/whispered clips and applies zero-phase 85 Hz HPF + proximity de-boom EQ."""
     w = np.asarray(wav_np, dtype=np.float32).reshape(-1)
-    if len(w) < 10000:
+    if len(w) < 12000:
         return None
+    w = w - float(np.mean(w))
+    n = len(w)
+
+    # Zero-phase FFT High-Pass Filter (`75 Hz` male / `95 Hz` female) + adaptive proximity de-boom
+    sp = np.fft.rfft(w)
+    fq = np.fft.rfftfreq(n, d=1.0 / 24000.0)
+    f_hp = 72.0 if is_male else 95.0
+    hp_gain = 1.0 / np.sqrt(1.0 + (f_hp / np.maximum(fq, 1.0)) ** 4)
+    hp_gain[0] = 0.0
+    sp = sp * hp_gain
+
+    psd = (sp.real ** 2 + sp.imag ** 2)
+    tot_p = float(np.sum(psd)) + 1e-12
+    low_share = float(np.sum(psd[fq < 360.0])) / tot_p
+    if low_share > 0.50:
+        # Gentle studio close-mic tilt balance (`0` phase shift!) when raw clip has excessive `<360 Hz` chest boom
+        excess = min(1.0, (low_share - 0.50) / 0.30)
+        db_curve = (
+            -3.2 * excess * np.exp(-0.5 * ((fq - 190.0) / 115.0) ** 2)
+            + 2.4 * excess * (1.0 / (1.0 + np.exp(-(fq - 750.0) / 220.0))) * (1.0 / (1.0 + np.exp((fq - 6500.0) / 1200.0)))
+        )
+        sp = sp * (10.0 ** (db_curve / 20.0))
+
+    w = np.fft.irfft(sp, n=n).astype(np.float32)
     n_f = len(w) // 480
-    if n_f < 4:
+    if n_f < 6:
         return None
-    f_rms = np.sqrt(np.mean(w[: n_f * 480].reshape(n_f, 480) ** 2, axis=1) + 1e-12)
-    active = f_rms[f_rms > 0.008]
-    if len(active) < 3:
+    fr = w[: n_f * 480].reshape(n_f, 480)
+    f_rms = np.sqrt(np.mean(fr ** 2, axis=1) + 1e-12)
+    p95 = float(np.percentile(f_rms, 95))
+    p12 = float(np.percentile(f_rms, 12))
+    # Reject BGM / room-reverb wash clips that lack clean pause dynamic range
+    if (p95 / max(1e-6, p12)) < min_snr_ratio:
         return None
+
+    active = f_rms[f_rms > max(0.008, p95 * 0.14)]
+    if len(active) < 4:
+        return None
+
+    # Reject heavily whispered / aphonic game monologues (check mean lag-autocorrelation on loud frames)
+    loud_idx = np.where(f_rms > p95 * 0.32)[0]
+    if len(loud_idx) >= 4:
+        sub_fr = fr[loud_idx[:24]]
+        sub_zm = sub_fr - np.mean(sub_fr, axis=1, keepdims=True)
+        f_sp = np.fft.rfft(sub_zm, n=1024, axis=1)
+        acf = np.fft.irfft(f_sp.real ** 2 + f_sp.imag ** 2, n=1024, axis=1)[:, :380]
+        nccf_pk = np.max(acf[:, 36:360] / np.maximum(acf[:, 0:1], 1e-8), axis=1)
+        if float(np.mean(nccf_pk)) < 0.56:
+            return None
+
     act_rms = float(np.sqrt(np.mean(active ** 2)))
     w = w * (target_rms / max(1e-4, act_rms))
     pk = float(np.max(np.abs(w)))
@@ -265,7 +314,9 @@ def _norm_pcm_24k(wav_np: np.ndarray, target_rms: float = 0.10) -> Optional[torc
 
 
 class PureRaw24kStudioPool:
-    """100% Codec-Free Raw 24 kHz Studio (`anime8_curated` + `qwen_anime8_raw24k`) + Clean `LibriTTS-R` Pool."""
+    """100% Codec-Free, BGM-Free, Whisper-Free Close-Mic Raw 24 kHz Studio + Clean `LibriTTS-R` Pool."""
+
+    MALE_SPKS = {"zhongli", "danheng", "aventurine"}
 
     def __init__(self, crop_samples: int = 48000) -> None:
         self.crop_samples = crop_samples
@@ -276,6 +327,28 @@ class PureRaw24kStudioPool:
     def add_raw_wav_dir(self, root_dir: Path, collect_val: bool = False) -> int:
         if not root_dir.is_dir():
             return 0
+        import json
+
+        # Exclude untranscribed combat/BGM/sigh SFX clips whenever `train_raw.jsonl` exists!
+        valid_names: Optional[set[str]] = None
+        manifests = [p for p in (root_dir / "train_raw.jsonl", root_dir / "val_raw.jsonl") if p.is_file()]
+        if manifests:
+            valid_names = set()
+            for mp in manifests:
+                for ln in mp.read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                        txt = str(obj.get("text") or obj.get("txt") or "").strip()
+                        ap = str(obj.get("audio") or obj.get("wav") or obj.get("path") or "")
+                        if txt and ap:
+                            valid_names.add(Path(ap).name)
+                    except Exception:
+                        continue
+            if not valid_names:
+                valid_names = None
+
         wavs_root = (root_dir / "wavs") if (root_dir / "wavs").is_dir() else root_dir
         added = 0
         seen_spks = {k.split("_")[0] for k, _ in self.val_raw_named}
@@ -283,13 +356,16 @@ class PureRaw24kStudioPool:
             if not spk_dir.is_dir():
                 continue
             spk = spk_dir.name.lower()
+            is_male = spk in self.MALE_SPKS
             for wp in sorted(spk_dir.glob("*.wav")):
+                if valid_names is not None and wp.name not in valid_names:
+                    continue
                 w, sr = sf.read(str(wp), dtype="float32")
                 if w.ndim > 1:
                     w = w.mean(axis=1)
                 if sr != 24000 or len(w) < 14000:
                     continue
-                t16 = _norm_pcm_24k(w, target_rms=0.10)
+                t16 = _closemic_clean_24k(w, is_male=is_male, target_rms=0.10, min_snr_ratio=20.0)
                 if t16 is None:
                     continue
                 if collect_val and spk not in seen_spks and len(t16) >= 56000:
@@ -323,11 +399,7 @@ class PureRaw24kStudioPool:
                         w = w.mean(axis=1)
                     if sr != 24000 or len(w) < 24000:
                         continue
-                    n_f = len(w) // 480
-                    f_rms = np.sqrt(np.mean(w[: n_f * 480].reshape(n_f, 480) ** 2, axis=1) + 1e-12)
-                    if float(np.percentile(f_rms, 95)) / max(1e-6, float(np.percentile(f_rms, 10))) < 50.0:
-                        continue
-                    t16 = _norm_pcm_24k(w, target_rms=0.10)
+                    t16 = _closemic_clean_24k(w, is_male=False, target_rms=0.10, min_snr_ratio=45.0)
                     if t16 is not None:
                         self.raw_en.append(t16)
                 except Exception:
@@ -355,15 +427,22 @@ class PureRaw24kStudioPool:
 
 
 def perturb_mel_cfm_exposure(mel: torch.Tensor, rng: random.Random) -> torch.Tensor:
-    """Mild 35% CFM-exposure perturbation so PureVocos V3 sharpens Flow-Matching Mels cleanly."""
-    if rng.random() > 0.35:
+    """50% CFM-exposure frequency-axis comb-blur perturbation so PureVocos V3.1 reconstructs crisp harmonic combs."""
+    if rng.random() > 0.50:
         return mel
     out = mel
-    if rng.random() < 0.65:
-        k = torch.tensor([0.10, 0.80, 0.10], device=mel.device, dtype=mel.dtype).view(1, 1, 3)
-        C = out.shape[1]
-        out = F.conv1d(F.pad(out, (1, 1), mode="replicate"), k.expand(C, 1, 3), groups=C)
-    sig = rng.uniform(0.01, 0.04)
+    # Smooth along frequency bins (dim=1: [B, 100, T]) to mimic Flow-Matching inter-harmonic valley smoothing!
+    if rng.random() < 0.80:
+        a = rng.uniform(0.08, 0.20)
+        k_f = torch.tensor([a, 1.0 - 2.0 * a, a], device=mel.device, dtype=mel.dtype).view(1, 1, 3)
+        B, M, T = out.shape
+        out_bt = out.transpose(1, 2).reshape(B * T, 1, M)
+        out = F.conv1d(F.pad(out_bt, (1, 1), mode="replicate"), k_f).view(B, T, M).transpose(1, 2)
+    if rng.random() < 0.45:
+        k_t = torch.tensor([0.08, 0.84, 0.08], device=mel.device, dtype=mel.dtype).view(1, 1, 3)
+        M = out.shape[1]
+        out = F.conv1d(F.pad(out, (1, 1), mode="replicate"), k_t.expand(M, 1, 3), groups=M)
+    sig = rng.uniform(0.01, 0.035)
     return out + torch.randn_like(out) * sig
 
 
@@ -395,6 +474,8 @@ def main() -> int:
     ap.add_argument("--grad-clip", type=float, default=2.0)
     ap.add_argument("--val-every", type=int, default=1000)
     ap.add_argument("--log-every", type=int, default=50)
+    ap.add_argument("--phase-mode", type=str, default="hift_nsf_v31")
+    ap.add_argument("--n-harmonics", type=int, default=128)
     ap.add_argument("--seed", type=int, default=20261229)
     args = ap.parse_args()
 
@@ -436,7 +517,7 @@ def main() -> int:
             flush=True,
         )
 
-    cfg = PureVocosConfig(phase_mode="hift_nsf")
+    cfg = PureVocosConfig(phase_mode=args.phase_mode, n_harmonics=args.n_harmonics)
     voc = Rwkv7VocosVocoder(cfg).to(device=device)
     disc = VocosV2MultiDiscriminator(mrd_weight=args.mrd_weight).to(device=device)
     spec_loss_fn = FiveScaleComplexMelLoss(sample_rate=24000).to(device=device)
@@ -460,9 +541,9 @@ def main() -> int:
             if k not in cur_sd:
                 continue
             if k.startswith("istft_head."):
-                # Copy only the `log_mag` rows (`:n_bins`) so vocal-tract phase delta starts cleanly at `(1 + 0, 0)`!
-                cur_sd[k][:n_bins].copy_(v[:n_bins].float())
-                copied += 1
+                if cfg.phase_mode != "hift_nsf_v31":
+                    cur_sd[k][:n_bins].copy_(v[:n_bins].float())
+                    copied += 1
             elif cur_sd[k].shape == v.shape:
                 cur_sd[k].copy_(v.float())
                 copied += 1

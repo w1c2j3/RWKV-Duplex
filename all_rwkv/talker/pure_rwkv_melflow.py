@@ -907,6 +907,16 @@ class Rwkv7MelFlowTTS(nn.Module):
                     cond_pe = torch.where(d3, self.null_pe.to(dt).expand_as(cond_pe), cond_pe) * frame_mask
                 if self.cfg.gaussian_source_cfg:
                     cond_mu = torch.where(d3, self.null_mu.to(dt).expand_as(mu_frame), cond_mu) * frame_mask
+                else:
+                    # Smooth fine formant/harmonic peaks across 15 Mel bins on dropped unconditional samples
+                    # so `v_c - v_u` specifically guides crisp mid/high formant ridges rather than degenerating to `0`!
+                    mu_bt1m = mu_frame.detach().float().reshape(B * T, 1, self.cfg.n_mels)
+                    mu_env = (
+                        F.avg_pool1d(F.pad(mu_bt1m, (7, 7), mode="replicate"), kernel_size=15, stride=1)
+                        .view(B, T, self.cfg.n_mels)
+                        .to(dt)
+                    )
+                    cond_mu = torch.where(d3, mu_env, cond_mu) * frame_mask
 
         u_rand = torch.rand((B,), device=ph_ids.device, dtype=torch.float32)
         t_scalar = torch.sin(0.5 * math.pi * u_rand)
@@ -928,18 +938,32 @@ class Rwkv7MelFlowTTS(nn.Module):
             mask_bt1=frame_mask,
         ).float()
 
+        bin_idx = torch.arange(self.cfg.n_mels, device=ph_ids.device, dtype=torch.float32).view(1, 1, -1)
+        w_freq = 1.0 + 0.60 * torch.sigmoid((bin_idx - 24.0) / 7.0)  # Boosts `> 550 Hz` formant presence!
         diff = (v_pred - u_target) * fm_f
-        loss_cfm_mse = (diff * diff).sum() / denom_f
-        loss_cfm_l1 = diff.abs().sum() / denom_f
+        loss_cfm_mse = (diff * diff * w_freq).sum() / denom_f
+        loss_cfm_l1 = (diff.abs() * w_freq).sum() / denom_f
 
-        # Implied `t = 1` Clean Mel Frequency-Gradient Harmonic Comb Sharpness Loss (`|∇_f x1_hat - ∇_f y_mel|`)
+        # Implied `t = 1` Clean Mel Frequency-Gradient Harmonic Comb Sharpness Loss + 5-Band Linear-Power Loss
         x1_hat = (x_t_f32 + (1.0 - t_b11) * v_pred) * fm_f
         df_x1 = x1_hat[..., 1:] - x1_hat[..., :-1]
         df_gt = (y_mel.float()[..., 1:] - y_mel.float()[..., :-1]) * fm_f
-        w_t = (0.25 + 0.75 * t_b11)
-        loss_comb = ((df_x1 - df_gt).abs() * w_t * fm_f).sum() / denom_f
+        w_t = 0.25 + 0.75 * t_b11
+        w_freq_df = 0.5 * (w_freq[..., 1:] + w_freq[..., :-1])
+        loss_comb = ((df_x1 - df_gt).abs() * w_t * w_freq_df * fm_f).sum() / denom_f
 
-        loss_cfm = loss_cfm_mse + 0.30 * loss_cfm_l1 + 0.40 * loss_comb
+        # Cures Jensen's inequality `exp(24.5 * s^2)` `-7 dB` mid/high linear band-power loss!
+        fm_2d = frame_mask.squeeze(-1).float()
+        fm_2d_sum = fm_2d.sum().clamp(min=1.0)
+        w_t_2d = w_t.view(B, 1)
+        band_acc = torch.zeros((), device=ph_ids.device, dtype=torch.float32)
+        for b0, b1 in ((0, 14), (14, 28), (28, 56), (56, 80), (80, 100)):
+            lp_x1 = torch.logsumexp((x1_hat[..., b0:b1] * 7.0).clamp(-45.0, 18.0), dim=-1) / 7.0
+            lp_gt = torch.logsumexp((y_mel.float()[..., b0:b1] * 7.0).clamp(-45.0, 18.0), dim=-1) / 7.0
+            band_acc = band_acc + ((lp_x1 - lp_gt).abs() * w_t_2d * fm_2d).sum() / fm_2d_sum
+        loss_band = band_acc / 5.0
+
+        loss_cfm = loss_cfm_mse + 0.30 * loss_cfm_l1 + 0.45 * loss_comb + 0.25 * loss_band
 
         null_anchor = 0.0 * (self.null_h.sum() + self.null_mu.sum() + self.null_spk.sum())
         if self.cfg.use_pitch_energy:
@@ -1016,8 +1040,8 @@ class Rwkv7MelFlowTTS(nn.Module):
             empty_m = torch.zeros((1, self.cfg.n_mels, 0), device=dev, dtype=torch.float32)
             return (empty_m, None) if return_f0 else empty_m
 
-        default_cfg = 1.65 if self.cfg.gaussian_source_cfg else (1.30 if self.cfg.use_segmental_g2p else 1.72)
-        default_temp = 0.78 if self.cfg.gaussian_source_cfg else (0.38 if self.cfg.use_segmental_g2p else 0.36)
+        default_cfg = 1.65 if self.cfg.gaussian_source_cfg else (1.30 if self.cfg.use_segmental_g2p else 1.45)
+        default_temp = 0.78 if self.cfg.gaussian_source_cfg else (0.22 if self.cfg.use_segmental_g2p else 0.18)
         eff_cfg = float(cfg_scale) if cfg_scale is not None else default_cfg
         eff_temp = float(temperature) if temperature is not None else default_temp
 
@@ -1032,86 +1056,142 @@ class Rwkv7MelFlowTTS(nn.Module):
         h_ph, mu_ph, log_dur = self.encode_phonemes(ph_t, l_len, spk_e, tone_mods=tm_t, wb_flags=wb_t)
 
         # Natural prosodic & physiological duration decoding (@ 93.75 Hz = 10.67 ms/frame):
-        #   - Prevents 1-frame syllable swallowing on full-tone Mandarin finals (`>= 4.5` frames) & English vowels
-        #   - Keeps neutral-tone Mandarin clitics (`的/了/吗`, `tone_mod in {5, 13, 18}`) crisp (`2.5-6.5` frames, 0 slur!)
-        #   - Allows mid-sentence `, . ! ? ; :` to breathe naturally (`up to 48` frames = ~510 ms)!
+        #   - Preserves Mandarin `I_zero` (`y-/w-` glides) and `(F_*, T_1..T_5)` nasal codas (`-n/-ng`) while capping >90 ms breathy tails!
+        #   - Prevents onset consonants `I_*` / `E_*` from crushing following vowel nuclei!
         dur_raw = (torch.exp(log_dur[0].float().clamp(min=0.35, max=5.2)) - 1.0).clamp(min=1.0)
         toks = [ID2TOK.get(i, "") for i in pids]
         n_toks = len(toks)
         punct_set = {"!", "?", ".", ",", ";", ":", "…"}
 
-        # Gentle outlier-only pause-steal rebalancing (@ 93.75 Hz = 10.67 ms/frame):
-        # Rebalances frames when an onset consonant (`I_*` or English `E_*` consonant) stole frames
-        # from an immediately following vowel (`F_*` or stressed `E_*1/2`).
         for idx in range(n_toks - 1):
             tk_c = toks[idx]
             tk_n = toks[idx + 1]
-            if self.cfg.use_segmental_g2p and tk_c.startswith("I_") and tk_n.startswith("F_"):
-                di = float(dur_raw[idx].item())
-                df = float(dur_raw[idx + 1].item())
-                if di > 13.5:
-                    if df < 8.5:
-                        dur_raw[idx + 1] = min(14.0, df + min(di - 9.0, 8.5 - df + 2.5))
-                    dur_raw[idx] = 9.0
+            if tk_c.startswith("I_") and tk_n.startswith("F_"):
+                if tk_c == "I_zero":
+                    # Preserve natural `y-/w-` glide onset (`2–5.5` frames = `21–59 ms`), only trimming excessive leading pause absorption!
+                    di = float(dur_raw[idx].item())
+                    df = float(dur_raw[idx + 1].item())
+                    if di > 6.0:
+                        dur_raw[idx + 1] = df + (di - 4.5) * 0.45
+                        dur_raw[idx] = 4.5
+                else:
+                    di = float(dur_raw[idx].item())
+                    df = float(dur_raw[idx + 1].item())
+                    lim_i = 13.5 if self.cfg.use_segmental_g2p else 9.5
+                    if di > lim_i:
+                        target_i = 9.0 if self.cfg.use_segmental_g2p else 7.2
+                        if df < 8.5:
+                            dur_raw[idx + 1] = min(14.0, df + min(di - target_i, 8.5 - df + 2.0))
+                        dur_raw[idx] = target_i
             elif (
                 tk_c.startswith("E_")
                 and not tk_c[-1:].isdigit()
                 and tk_n.startswith("E_")
-                and tk_n[-1:] in ("1", "2")
+                and tk_n[-1:].isdigit()
             ):
                 dc = float(dur_raw[idx].item())
                 dv = float(dur_raw[idx + 1].item())
-                if dc > 8.0 and dv < 7.5:
-                    give = min(dc - 5.8, 7.5 - dv)
+                if tk_c in ("E_R", "E_L", "E_W", "E_Y") and dc > 7.2:
+                    if dv < 9.0:
+                        dur_raw[idx + 1] = dv + min(dc - 6.6, 9.0 - dv)
+                    dur_raw[idx] = 6.6
+                elif dc > 8.0 and dv < 7.8:
+                    give = min(dc - 5.8, 7.8 - dv)
                     dur_raw[idx + 1] = dv + give
                     dur_raw[idx] = dc - give
+            elif (
+                tk_c.startswith("E_")
+                and tk_c[-1:] in ("1", "2")
+                and tk_n in ("E_M", "E_N", "E_NG", "E_L", "E_R")
+            ):
+                dv = float(dur_raw[idx].item())
+                dc = float(dur_raw[idx + 1].item())
+                if dv < 6.8 and dc > 7.8:
+                    give = min(dc - 6.4, 7.0 - dv)
+                    dur_raw[idx] = dv + give
+                    dur_raw[idx + 1] = dc - give
+
+        # Rebalance Mandarin `(F_*, T_1..T_5)` rhyme split in V6 (`not use_segmental_g2p`):
+        # Keeps learned MAS nasal codas (`-n/-ng` aligned on `T_k`) 100% intact while capping >90 ms breathy tails!
+        if not self.cfg.use_segmental_g2p:
+            for idx in range(n_toks - 1):
+                tk_f = toks[idx]
+                tk_t = toks[idx + 1]
+                if tk_f.startswith("F_") and tk_t.startswith("T_"):
+                    df = float(dur_raw[idx].item())
+                    dt_r = float(dur_raw[idx + 1].item())
+                    if tk_t == "T_5":
+                        if df < 2.4 and dt_r > 2.6:
+                            give = min(dt_r - 2.2, 2.6 - df)
+                            df += give
+                            dt_r -= give
+                        dur_raw[idx] = min(6.5, max(2.2, df))
+                        dur_raw[idx + 1] = min(3.8, max(1.6, dt_r))
+                    else:
+                        is_nasal = tk_f.endswith("n") or tk_f.endswith("ng")
+                        if df < 3.8 and dt_r > 4.8:
+                            give = min(dt_r - 4.2, 4.0 - df)
+                            df += give
+                            dt_r -= give
+                        t_min = 3.6 if is_nasal else 2.6
+                        t_max = 8.5 if is_nasal else 7.2
+                        dur_raw[idx] = min(20.0, max(3.6, df))
+                        dur_raw[idx + 1] = min(t_max, max(t_min, dt_r))
 
         en_plosives = {"E_P", "E_T", "E_K", "E_B", "E_D", "E_G"}
         en_sibilants = {"E_S", "E_SH", "E_Z", "E_F", "E_TH"}
         if n_toks > 0 and toks[0] == "<bos>":
-            dur_raw[0] = dur_raw[0].clamp(min=1.0, max=2.5)
+            dur_raw[0] = dur_raw[0].clamp(min=1.0, max=2.2)
         for idx, tk in enumerate(toks):
             tm_val = int(tmods[idx]) if (tmods is not None and idx < len(tmods)) else 0
             next_is_punct = (idx + 1 < n_toks) and (toks[idx + 1] in punct_set or toks[idx + 1] == "<eos>")
             if tk in punct_set:
                 is_final_punct = idx >= n_toks - 2
                 if is_final_punct:
-                    dur_raw[idx] = dur_raw[idx].clamp(min=2.0, max=5.0)
+                    dur_raw[idx] = dur_raw[idx].clamp(min=2.0, max=4.5)
+                elif tk == ",":
+                    # Only insert a breath pause on `,` when duration predictor predicts a real pause (`>= 2.8f`),
+                    # avoiding forced `64 ms` voiced-hum commas on connected English phrases!
+                    if float(dur_raw[idx].item()) < 2.8:
+                        dur_raw[idx] = dur_raw[idx].clamp(min=1.0, max=2.2)
+                    else:
+                        dur_raw[idx] = dur_raw[idx].clamp(min=6.0, max=28.0)
                 else:
-                    min_p = 11.0 if tk in {".", "!", "?", ";", "…"} else 6.0
-                    dur_raw[idx] = dur_raw[idx].clamp(min=min_p, max=40.0)
+                    dur_raw[idx] = dur_raw[idx].clamp(min=11.0, max=36.0)
             elif tk == "<eos>":
-                dur_raw[idx] = dur_raw[idx].clamp(min=2.0, max=4.0)
+                dur_raw[idx] = dur_raw[idx].clamp(min=2.0, max=3.5)
             elif tk == "<wb>":
-                # Crisp 10-25 ms word boundary keeps English words/acronyms ("pure RWKV") distinct without robotic gaps!
-                dur_raw[idx] = dur_raw[idx].clamp(min=1.0, max=2.4)
+                # Keep V6 MAS word-final consonant release (`19–43 ms`) intact while capping >10f inter-word pause glitches!
+                dur_raw[idx] = dur_raw[idx].clamp(min=1.8, max=4.0)
             elif tk.startswith("E_") and tk[-1:].isdigit():
-                if tk.endswith("0"):  # Unstressed English vowel
-                    dur_raw[idx] = dur_raw[idx].clamp(min=2.8, max=16.0)
-                else:  # Primary/secondary stressed English vowel (never crushed to 1-3 frames!)
-                    dur_raw[idx] = dur_raw[idx].clamp(min=5.5, max=26.0)
+                if tk.endswith("0"):
+                    dur_raw[idx] = dur_raw[idx].clamp(min=(6.5 if next_is_punct else 2.8), max=(14.0 if next_is_punct else 11.0))
+                else:
+                    dur_raw[idx] = dur_raw[idx].clamp(min=(8.8 if next_is_punct else 5.5), max=25.0)
             elif tk in en_plosives:
-                dur_raw[idx] = dur_raw[idx].clamp(min=3.0, max=6.5)
+                dur_raw[idx] = dur_raw[idx].clamp(min=3.0, max=(10.5 if next_is_punct else 6.8))
             elif tk in en_sibilants:
                 dur_raw[idx] = dur_raw[idx].clamp(min=3.2, max=(15.0 if next_is_punct else 12.5))
             elif tk.startswith("E_"):
-                dur_raw[idx] = dur_raw[idx].clamp(min=2.2, max=(14.0 if next_is_punct else 11.5))
+                dur_raw[idx] = dur_raw[idx].clamp(min=2.5, max=(14.0 if next_is_punct else 10.5))
             elif self.cfg.use_segmental_g2p:
                 if tk.startswith("I_"):
-                    # >= 3.8 frames (40.5 ms >= 1 full 1024-pt STFT Hann window!) prevents stop/lateral smearing (`白天/天气/稳定`)!
                     dur_raw[idx] = dur_raw[idx].clamp(min=3.8, max=11.0)
                 elif tk.startswith("F_"):
-                    if tm_val == 19:  # Diminutive erhua rhotic coda
+                    if tm_val == 19:
                         dur_raw[idx] = dur_raw[idx].clamp(min=2.2, max=5.5)
-                    elif tm_val in (5, 13, 18):  # Neutral tone (轻声): crisp, never swallowed & never dragged!
+                    elif tm_val in (5, 13, 18):
                         dur_raw[idx] = dur_raw[idx].clamp(min=2.8, max=7.2)
-                    else:  # Full lexical tone 1..4 Mandarin rhyme
+                    else:
                         dur_raw[idx] = dur_raw[idx].clamp(min=5.8, max=28.0)
+            elif tk.startswith("I_") and tk != "I_zero":
+                dur_raw[idx] = dur_raw[idx].clamp(min=2.2, max=9.5)
 
         dur_f = dur_raw * float(length_scale)
         cum_r = torch.round(torch.cumsum(dur_f, dim=0)).long()
         prev_r = torch.cat([torch.zeros(1, device=dev, dtype=torch.long), cum_r[:-1]], dim=0)
-        dur_int = (cum_r - prev_r).clamp(min=1).unsqueeze(0)
+        dur_int_1d = (cum_r - prev_r).clamp(min=1)
+        dur_int = dur_int_1d.unsqueeze(0)
         t_tot = int(dur_int.sum().item())
 
         h_al, mu_step, pos_f, frame_m = expand_durations_to_frames(h_ph, mu_ph, dur_int, t_tot)
@@ -1124,7 +1204,7 @@ class Rwkv7MelFlowTTS(nn.Module):
             )
             uv_prob = torch.sigmoid(uv_logit_hat)
             pe_emb = self.encode_pitch_energy_features(log_f0_hat, uv_prob, energy_hat) * frame_m
-            f0_hz_core = torch.exp(log_f0_hat * F0_LOG_STD + F0_LOG_MEAN).clamp(55.0, 720.0) * (uv_prob >= 0.35).float()
+            f0_hz_core = torch.exp(log_f0_hat * F0_LOG_STD + F0_LOG_MEAN).clamp(55.0, 720.0) * (uv_prob >= 0.30).float()
             f0_hz_out = F.pad(f0_hz_core, (4, 6), value=0.0)
 
         if self.cfg.use_frame_prior_refiner and pe_emb is not None:
@@ -1139,10 +1219,22 @@ class Rwkv7MelFlowTTS(nn.Module):
         noise_z = torch.randn((1, t_tot, self.cfg.n_mels), device=dev, dtype=torch.float32) * eff_temp
         x_f32 = noise_z if self.cfg.gaussian_source_cfg else (mu_al.float() + noise_z)
 
+        # Frequency-ramped CFG: gentle (`1.06`) on `< 380 Hz` bass so F0 never booms, full `eff_cfg` on `> 650 Hz` formants!
+        bin_idx_f = torch.arange(self.cfg.n_mels, device=dev, dtype=torch.float32).view(1, 1, -1)
+        cfg_ramp = 1.06 + max(0.0, eff_cfg - 1.06) * ((bin_idx_f - 16.0) / 14.0).clamp(0.0, 1.0)
+
         use_cfg = eff_cfg > 1.01
         if use_cfg:
             h_cat = torch.cat([h_al, self.null_h.to(dt).expand_as(h_al)], dim=0)
-            mu_uncond = self.null_mu.to(dt).expand_as(mu_al) if self.cfg.gaussian_source_cfg else mu_al
+            if self.cfg.gaussian_source_cfg:
+                mu_uncond = self.null_mu.to(dt).expand_as(mu_al)
+            else:
+                mu_bt1m = mu_al.float().reshape(t_tot, 1, self.cfg.n_mels)
+                mu_uncond = (
+                    F.avg_pool1d(F.pad(mu_bt1m, (7, 7), mode="replicate"), kernel_size=15, stride=1)
+                    .view(1, t_tot, self.cfg.n_mels)
+                    .to(dt)
+                )
             mu_cat = torch.cat([mu_al, mu_uncond], dim=0)
             pos_cat = torch.cat([pos_f, pos_f], dim=0)
             spk_cat = torch.cat([spk_e, self.null_spk.to(dt).expand_as(spk_e)], dim=0)
@@ -1169,7 +1261,11 @@ class Rwkv7MelFlowTTS(nn.Module):
                     mask_bt1=None,
                 )
                 v_c, v_u = v_both[0:1].float(), v_both[1:2].float()
-                return v_u + eff_cfg * (v_c - v_u)
+                v_cfg = v_u + cfg_ramp * (v_c - v_u)
+                # Lin et al. per-frame std-rescaling (`phi=0.70`) prevents cepstral room-comb overshoot!
+                std_c = v_c.std(dim=-1, keepdim=True)
+                std_g = v_cfg.std(dim=-1, keepdim=True).clamp_min(1e-5)
+                return 0.70 * (v_cfg * (std_c / std_g)) + 0.30 * v_cfg
             t_vec1 = torch.tensor([t_val], device=dev, dtype=torch.float32)
             return self.forward_flow_velocity(
                 x_t=x_in,
@@ -1197,6 +1293,28 @@ class Rwkv7MelFlowTTS(nn.Module):
                 x_f32 = x_f32 + dt_step * v0
 
         sil_val = (-11.512925 - (-5.5)) / 3.5
+
+        # Gentle active-frame Jensen Intra-Band Formant Contrast Restoration & Studio Pause Silence Gate:
+        fr_mean = x_f32[:, :, :64].mean(dim=-1, keepdim=True)
+        act_g = torch.sigmoid((fr_mean + 0.95) * 6.0)
+        x_bt1m = x_f32.reshape(t_tot, 1, self.cfg.n_mels)
+        x_env = F.avg_pool1d(F.pad(x_bt1m, (3, 3), mode="replicate"), kernel_size=7, stride=1).view(1, t_tot, self.cfg.n_mels)
+        w_hf_u = torch.sigmoid((bin_idx_f - 20.0) / 5.0)
+        x_f32 = x_f32 + act_g * (0.14 * w_hf_u * (x_f32 - x_env))
+
+        # Smooth studio pause floor ONLY on long sentence-stop interiors (`>= 96 ms` after release, never touching commas!)
+        cur_f = 0
+        dur_list = dur_int_1d.tolist()
+        for idx, d_i in enumerate(dur_list):
+            tk = toks[idx]
+            if tk in {".", "!", "?", ";"} and d_i >= 16:
+                s_in = cur_f + 9
+                e_in = cur_f + d_i - 3
+                if e_in > s_in:
+                    quiet_w = torch.sigmoid((-fr_mean[:, s_in:e_in, :] - 1.25) * 8.0)
+                    x_f32[:, s_in:e_in, :] = x_f32[:, s_in:e_in, :] * (1.0 - 0.50 * quiet_w) + sil_val * (0.50 * quiet_w)
+            cur_f += d_i
+
         pad_l = torch.full((1, 4, self.cfg.n_mels), sil_val, device=dev, dtype=torch.float32)
         pad_r = torch.full((1, 6, self.cfg.n_mels), sil_val, device=dev, dtype=torch.float32)
         x_out = torch.cat([pad_l, x_f32, pad_r], dim=1).transpose(1, 2)  # [1, 100, T_mel + 10]
