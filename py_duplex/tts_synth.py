@@ -563,8 +563,8 @@ class AssistantSynth:
         return False
 
     @staticmethod
-    def _closemic_hp_and_norm(w: np.ndarray, target_rms: float = 0.096) -> np.ndarray:
-        """Zero-phase `82 Hz` high-pass rumble blocker + active-speech RMS normalization (`-18.8 dBFS` close-mic)."""
+    def _closemic_hp_and_norm(w: np.ndarray, target_rms: float = 0.088) -> np.ndarray:
+        """Zero-phase `82 Hz` high-pass + median-anchored (`p58`) close-mic loudness + soft-knee `+6 dB` stress crest guard."""
         if len(w) < 96:
             return np.asarray(w, dtype=np.float32)
         wf = np.asarray(w, dtype=np.float32) - float(np.mean(w))
@@ -573,20 +573,40 @@ class AssistantSynth:
         hp = 1.0 / np.sqrt(1.0 + (82.0 / np.maximum(fq, 1.0)) ** 4)
         hp[0] = 0.0
         wf = np.fft.irfft(sp * hp, n=len(wf)).astype(np.float32)
-        n_f = len(wf) // 480
+        hop_e = 240  # 10 ms envelope frames @ 24 kHz
+        n_f = len(wf) // hop_e
         if n_f >= 3:
-            fr_rms = np.sqrt(np.mean(wf[: n_f * 480].reshape(n_f, 480) ** 2, axis=1) + 1e-12)
+            fr_rms = np.sqrt(np.mean(wf[: n_f * hop_e].reshape(n_f, hop_e) ** 2, axis=1) + 1e-12)
             p95 = float(np.percentile(fr_rms, 95))
-            act = fr_rms[fr_rms > max(0.008, p95 * 0.16)]
+            act = fr_rms[fr_rms > max(0.008, p95 * 0.18)]
             if len(act) >= 2:
-                cur_rms = float(np.sqrt(np.mean(act ** 2)))
-                wf = wf * min(3.2, target_rms / max(1e-4, cur_rms))
-        return np.clip(wf, -0.94, 0.94).astype(np.float32)
+                # Smooth 20 ms soft-knee syllable crest limiter: prevents single +12 dB spikes while preserving natural +5.8 dB prosody!
+                ref_lvl = float(np.percentile(act, 58))
+                knee = max(1e-4, ref_lvl * 1.58)   # +3.97 dB linear passband
+                ceil_extra = ref_lvl * 0.38        # asymptotes smoothly at ~1.96x (+5.85 dB max syllable crest)
+                fr_pad = np.pad(fr_rms, (1, 1), mode="edge")
+                fr_max3 = np.maximum(fr_pad[:-2], np.maximum(fr_pad[1:-1], fr_pad[2:]))
+                fr_smooth = np.convolve(fr_pad, np.array([0.25, 0.50, 0.25], dtype=np.float32), mode="valid")
+                fr_env = np.maximum(fr_rms, 0.65 * fr_max3 + 0.35 * fr_smooth)
+                over = np.maximum(0.0, fr_env - knee)
+                target_env = np.where(fr_env > knee, knee + ceil_extra * np.tanh(over / max(1e-5, ceil_extra)), fr_env)
+                gain_f = np.clip(target_env / np.maximum(fr_env, 1e-6), 0.12, 1.0).astype(np.float32)
+                t_cent = (np.arange(n_f, dtype=np.float32) + 0.5) * hop_e
+                gain_s = np.interp(np.arange(len(wf), dtype=np.float32), t_cent, gain_f).astype(np.float32)
+                wf = wf * gain_s
+                # Re-measure p58 voiced level so short interjections ("Hello!", "嗨！") match full-sentence loudness!
+                fr_post = np.sqrt(np.mean(wf[: n_f * hop_e].reshape(n_f, hop_e) ** 2, axis=1) + 1e-12)
+                act_post = fr_post[fr_post > max(0.008, float(np.percentile(fr_post, 95)) * 0.18)]
+                if len(act_post) >= 2:
+                    anchor = float(np.percentile(act_post, 58))
+                    max_g = 1.55 if (len(wf) < int(1.15 * SR_AUDIO)) else 2.35
+                    wf = wf * min(max_g, (target_rms * 0.92) / max(1e-4, anchor))
+        return np.clip(wf, -0.92, 0.92).astype(np.float32)
 
     @staticmethod
     def _postprocess(w: np.ndarray, add_tail_pause_s: float = 0.0) -> np.ndarray:
         w = trim_silence(w, SR_AUDIO, thresh=0.004, pad_ms=65)
-        w = AssistantSynth._closemic_hp_and_norm(w, target_rms=0.096)
+        w = AssistantSynth._closemic_hp_and_norm(w, target_rms=0.088)
         fn = min(len(w) // 4, int(0.012 * SR_AUDIO))
         if fn > 4:
             ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))
@@ -681,7 +701,7 @@ class AssistantSynth:
                         out = out[lo:hi]
                     if len(out) == 0:
                         continue
-                    out = self._closemic_hp_and_norm(out, target_rms=0.096)
+                    out = self._closemic_hp_and_norm(out, target_rms=0.088)
                     fn = min(len(out) // 4, int(0.008 * SR_AUDIO))
                     if fn > 4:
                         ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fn, dtype=np.float32)))

@@ -143,7 +143,7 @@ class DualTrackStudioRecorder:
 
 
 def _closemic_condition_24k(w: np.ndarray, hp_hz: float = 85.0, target_rms: float = 0.088) -> np.ndarray:
-    """Zero-phase high-pass rumble blocker + proximity de-boom + active-speech close-mic RMS normalization."""
+    """Zero-phase high-pass rumble blocker + proximity de-boom + p58 loudness & soft-knee stress crest limiter."""
     if len(w) < 128:
         return np.asarray(w, dtype=np.float32)
     wf = np.asarray(w, dtype=np.float32) - float(np.mean(w))
@@ -158,16 +158,15 @@ def _closemic_condition_24k(w: np.ndarray, hp_hz: float = 85.0, target_rms: floa
         ex = min(1.0, (low_ratio - 0.44) / 0.28)
         db_eq = (
             -4.2 * ex * np.exp(-0.5 * ((fq - 175.0) / 105.0) ** 2)
-            + 3.0 * ex * (1.0 / (1.0 + np.exp(-(fq - 680.0) / 200.0))) * (1.0 / (1.0 + np.exp((fq - 6500.0) / 1200.0)))
+            + 2.2 * ex * (1.0 / (1.0 + np.exp(-(fq - 680.0) / 200.0))) * (1.0 / (1.0 + np.exp((fq - 6500.0) / 1200.0)))
         )
         sp = sp * (10.0 ** (db_eq / 20.0))
     wf = np.fft.irfft(sp, n=len(wf)).astype(np.float32)
-    wf = normalize_rms(wf, target_rms=target_rms)
-    return np.clip(wf, -0.94, 0.94).astype(np.float32)
+    return AssistantSynth._closemic_hp_and_norm(wf, target_rms=target_rms)
 
 
 def _synth_stream_clip(synth: AssistantSynth, voice_id: str, text: str, target_rms: float = 0.088) -> Tuple[np.ndarray, float, float]:
-    """Synthesizes a 24 kHz clip through `Rwkv7MelFlowTTS + Rwkv7VocosVocoder` streaming chunks."""
+    """Synthesizes a 24 kHz clip through `Rwkv7MelFlowTTS + Rwkv7VocosVocoder` streaming chunks (no double-norm!)."""
     synth.set_voice(voice_id)
     if torch.cuda.is_available() and str(synth.device).startswith("cuda"):
         torch.cuda.synchronize(synth.device)
@@ -186,7 +185,8 @@ def _synth_stream_clip(synth: AssistantSynth, voice_id: str, text: str, target_r
         full_raw = np.zeros(int(0.5 * SR_AUDIO), dtype=np.float32)
     raw_dur_s = max(0.05, len(full_raw) / SR_AUDIO)
     w = trim_silence(full_raw, SR_AUDIO, thresh=0.006, pad_ms=110)
-    w = _closemic_condition_24k(w, hp_hz=82.0, target_rms=target_rms)
+    if not getattr(synth, "_is_pure_melflow_v6", False):
+        w = _closemic_condition_24k(w, hp_hz=82.0, target_rms=target_rms)
     return w, round(ttfa_ms or (tot_s * 1000.0), 1), round(tot_s / raw_dur_s, 3)
 
 

@@ -87,11 +87,10 @@ def extract_f0_uv_energy_24k(
     pk_val, pk_rel = search.max(dim=-1)             # [B, T]
     pk_lag = pk_rel + lag_min
 
-    # Subharmonic / octave-doubling guard: prefer shortest strong local peak >= 0.86 * global_max
-    # so high-pitched anime voices never lock onto `2 * T_0` (`F0 / 2`)!
+    # Subharmonic / octave-doubling guard: require >= 0.93 * global_max so F1=2*F0 open vowels never lock onto 2*F0!
     s_prev = nccf[..., lag_min - 1 : lag_max]
     s_next = nccf[..., lag_min + 1 : lag_max + 2]
-    is_local_max = (search >= s_prev) & (search >= s_next) & (search >= (pk_val.unsqueeze(-1) * 0.86)) & (search >= voicing_thresh)
+    is_local_max = (search >= s_prev) & (search >= s_next) & (search >= (pk_val.unsqueeze(-1) * 0.93)) & (search >= voicing_thresh)
     any_loc = is_local_max.any(dim=-1)
     first_rel = torch.argmax(is_local_max.to(torch.int32), dim=-1)
     best_rel = torch.where(any_loc, first_rel, pk_rel)
@@ -452,6 +451,25 @@ class Rwkv7VocosVocoder(nn.Module):
             log_f0_norm = out[..., 0].clamp(-4.0, 4.0)
             uv_logit = out[..., 1].clamp(-12.0, 12.0)
             f0_hz = torch.exp(log_f0_norm * F0_LOG_STD + F0_LOG_MEAN).clamp(55.0, 720.0)
+            if not self.training and f0_hz.shape[-1] >= 5:
+                uv_p = torch.sigmoid(uv_logit)
+                f0_pad = F.pad(f0_hz.unsqueeze(1), (2, 2), mode="replicate").squeeze(1)
+                f0_med5 = f0_pad.unfold(-1, 5, 1).median(dim=-1).values
+                f0_hz = torch.where(uv_p >= 0.25, f0_med5, f0_hz)
+                # Utterance-level voiced median F0 octave/subharmonic guard (prevents F0/2, F0/3 & 2*F0 pops!)
+                for b_i in range(f0_hz.shape[0]):
+                    vm = uv_p[b_i] >= 0.42
+                    if int(vm.sum().item()) >= 6:
+                        ref_f0 = float(f0_hz[b_i, vm].median().item())
+                        fb = f0_hz[b_i]
+                        # Fix subharmonic drops (e.g. 420 Hz -> 140 Hz or 210 Hz mid-vowel)
+                        fb = torch.where((uv_p[b_i] >= 0.28) & (fb < ref_f0 * 0.42), fb * 3.0, fb)
+                        fb = torch.where((uv_p[b_i] >= 0.28) & (fb < ref_f0 * 0.62), fb * 2.0, fb)
+                        # Fix octave-up spikes (e.g. 108 Hz male baritone jumping to 350-460 Hz at plosives)
+                        fb = torch.where((uv_p[b_i] >= 0.28) & (fb > ref_f0 * 2.45), fb / 3.0, fb)
+                        fb = torch.where((uv_p[b_i] >= 0.28) & (fb > ref_f0 * 1.68), fb * 0.5, fb)
+                        f0_hz[b_i] = fb.clamp(max(55.0, ref_f0 * 0.55), min(720.0, ref_f0 * 1.75))
+                log_f0_norm = ((torch.log(f0_hz.clamp_min(55.0)) - F0_LOG_MEAN) / F0_LOG_STD).clamp(-4.0, 4.0)
             if mask_bt1 is not None:
                 m2 = mask_bt1.squeeze(-1).float()
                 f0_hz = f0_hz * m2
@@ -620,6 +638,22 @@ class Rwkv7VocosVocoder(nn.Module):
                 h_voiced = torch.polar(torch.exp(log_env_v), phi_min + tract_ang)
                 h_unvoiced = torch.polar(torch.exp(log_mag_n), tract_ang)
                 comp = stft_harm_v31 * h_voiced + stft_noise_v31 * h_unvoiced
+                if not self.training:
+                    # Phase-invariant Mel-band energy consistency projection: prevents multiplicative source-filter stress pops!
+                    fb_f32 = self.mel_frontend.mel_fb.to(device=comp.device, dtype=torch.float32)  # [100, 513]
+                    mel_cur = torch.matmul(fb_f32, comp.abs()).clamp_min(1e-5)
+                    mel_tgt = torch.exp(mel_norm.float() * MEL_STD + MEL_MEAN).clamp_min(1e-5)
+                    log_ratio = torch.log(mel_cur / mel_tgt)  # [B, 100, T]
+                    lr_bt1m = log_ratio.transpose(1, 2).reshape(B * T, 1, self.cfg.n_mels)
+                    lr_smooth = F.avg_pool1d(F.pad(lr_bt1m, (4, 4), mode="replicate"), kernel_size=9, stride=1)
+                    lr_smooth = lr_smooth.view(B, T, self.cfg.n_mels).transpose(1, 2)
+                    # Suppress > +1.0 dB (+0.115 Nats) sub-band overshoots while leaving phase angle 100% untouched
+                    over_nats = F.relu(lr_smooth - 0.115)
+                    gain_mel = torch.exp(-over_nats)  # [B, 100, T]
+                    fb_t = fb_f32.transpose(0, 1)  # [513, 100]
+                    fb_wsum = fb_t.sum(dim=-1, keepdim=True)
+                    gain_513 = (torch.matmul(fb_t, gain_mel) + (fb_wsum <= 1e-6).float()) / fb_wsum.clamp_min(1e-6)
+                    comp = comp * gain_513.clamp(0.20, 1.0)
                 mag_tot = comp.abs().clamp_min(1e-5)
                 log_mag = torch.log(mag_tot)
                 phase_ang = torch.angle(comp)

@@ -166,7 +166,7 @@ _CORE_ARPABET_RAW: Dict[str, str] = {
     "onnx": "AA1 N IH0 K S",
     "nora": "N AO1 R AH0",
     "muon": "M Y UW1 AA0 N",
-    "pinyin": "P IH1 N Y IH1 N",
+    "pinyin": "P IH1 N Y IH2 N",
     "arpabet": "AA1 R P AH0 B EH2 T",
     "bilingual": "B AY0 L IH1 NG G W AH0 L",
     "duplex": "D UW1 P L EH2 K S",
@@ -193,17 +193,18 @@ _CORE_ARPABET_RAW: Dict[str, str] = {
     "kib": "K IH1 L AH0 B AY2 T S",
     "blackwell": "B L AE1 K W EH2 L",
     "furina": "F UH0 R IY1 N AH0",
+    "furi": "F UH1 R IY0",
     "fontaine": "F AA0 N T EY1 N",
-    "epiclese": "EH1 P IH0 K L IY2 Z",
+    "epiclese": "EH2 P IH0 K L IY1 Z",
     "liyue": "L IY1 Y W EH2",
-    "chengdu": "CH AH1 NG D UW1",
-    "chongqing": "CH AO1 NG CH IH1 NG",
+    "chengdu": "CH AH2 NG D UW1",
+    "chongqing": "CH AO2 NG CH IH1 NG",
     "deepseek": "D IY1 P S IY2 K",
     "pytorch": "P AY1 T AO2 R CH",
     "github": "G IH1 T HH AH2 B",
-    "openai": "OW2 P AH0 N EY1 AY1",
+    "openai": "OW2 P AH0 N EY2 AY1",
     "kafka": "K AA1 F K AH0",
-    "zhongli": "JH OW1 NG L IY1",
+    "zhongli": "JH OW2 NG L IY1",
     "aventurine": "AH0 V EH1 N CH ER0 IH0 N",
     "firefly": "F AY1 ER0 F L AY2",
     "silverwolf": "S IH1 L V ER0 W UH2 L F",
@@ -219,6 +220,8 @@ _CORE_ARPABET_RAW: Dict[str, str] = {
     "astral": "AE1 S T R AH0 L",
     "recurrence": "R IH0 K ER1 AH0 N S",
     "prosody": "P R AA1 S AH0 D IY0",
+    "written": "R IH1 T AH0 N",
+    "attention": "AH0 T EH1 N SH AH0 N",
     "drizzle": "D R IH1 Z AH0 L",
     "celsius": "S EH1 L S IY0 AH0 S",
     "degrees": "D IH0 G R IY1 Z",
@@ -226,9 +229,9 @@ _CORE_ARPABET_RAW: Dict[str, str] = {
     "zero": "Z IH1 R OW0", "oh": "OW1", "one": "W AH1 N", "two": "T UW1", "three": "TH R IY1",
     "four": "F AO1 R", "five": "F AY1 V", "six": "S IH1 K S", "seven": "S EH1 V AH0 N",
     "eight": "EY1 T", "nine": "N AY1 N", "ten": "T EH1 N", "eleven": "IH0 L EH1 V AH0 N",
-    "twelve": "T W EH1 L V", "thirteen": "TH ER1 T IY1 N", "fourteen": "F AO1 R T IY1 N",
-    "fifteen": "F IH1 F T IY1 N", "sixteen": "S IH1 K S T IY1 N", "seventeen": "S EH1 V AH0 N T IY1 N",
-    "eighteen": "EY1 T IY1 N", "nineteen": "N AY1 N T IY1 N", "twenty": "T W EH1 N T IY0",
+    "twelve": "T W EH1 L V", "thirteen": "TH ER2 T IY1 N", "fourteen": "F AO2 R T IY1 N",
+    "fifteen": "F IH2 F T IY1 N", "sixteen": "S IH2 K S T IY1 N", "seventeen": "S EH2 V AH0 N T IY1 N",
+    "eighteen": "EY2 T IY1 N", "nineteen": "N AY2 N T IY1 N", "twenty": "T W EH1 N T IY0",
     "thirty": "TH ER1 T IY0", "forty": "F AO1 R T IY0", "fifty": "F IH1 F T IY0",
     "sixty": "S IH1 K S T IY0", "seventy": "S EH1 V AH0 N T IY0", "eighty": "EY1 T IY0",
     "ninety": "N AY1 N T IY0", "hundred": "HH AH1 N D R AH0 D", "thousand": "TH AW1 Z AH0 N D",
@@ -367,7 +370,70 @@ def _get_g2p_en():
     return _G2P_EN_INSTANCE
 
 
-def _convert_misaki_to_arpabet(syms: Sequence[str]) -> Tuple[str, ...]:
+# Connected-speech weak forms for English closed-class function words (used when non-prepausal)
+_EN_FUNCTION_WEAK_FORMS: Dict[str, Tuple[str, ...]] = {
+    "a": ("AH0",),
+    "an": ("AH0", "N"),
+    "the": ("DH", "AH0"),
+    "to": ("T", "AH0"),
+    "of": ("AH0", "V"),
+    "for": ("F", "ER0"),
+    "from": ("F", "R", "AH0", "M"),
+    "in": ("IH0", "N"),
+    "on": ("AA0", "N"),
+    "at": ("AH0", "T"),
+    "by": ("B", "AY0"),
+    "with": ("W", "IH0", "DH"),
+    "into": ("IH0", "N", "T", "UW0"),
+    "as": ("AH0", "Z"),
+    "than": ("DH", "AH0", "N"),
+    "and": ("AH0", "N", "D"),
+    "or": ("AO0", "R"),
+    "but": ("B", "AH0", "T"),
+    "if": ("IH0", "F"),
+    "you": ("Y", "UW0"),
+    "your": ("Y", "ER0"),
+    "me": ("M", "IY0"),
+    "my": ("M", "AY0"),
+    "he": ("HH", "IY0"),
+    "him": ("HH", "IH0", "M"),
+    "his": ("HH", "IH0", "Z"),
+    "she": ("SH", "IY0"),
+    "her": ("HH", "ER0"),
+    "it": ("IH0", "T"),
+    "its": ("IH0", "T", "S"),
+    "it's": ("IH0", "T", "S"),
+    "we": ("W", "IY0"),
+    "us": ("AH0", "S"),
+    "they": ("DH", "EY0"),
+    "them": ("DH", "AH0", "M"),
+    "their": ("DH", "EH0", "R"),
+    "am": ("AH0", "M"),
+    "is": ("IH0", "Z"),
+    "are": ("ER0",),
+    "was": ("W", "AH0", "Z"),
+    "were": ("W", "ER0"),
+    "be": ("B", "IY0"),
+    "been": ("B", "IH0", "N"),
+    "have": ("HH", "AH0", "V"),
+    "has": ("HH", "AH0", "Z"),
+    "had": ("HH", "AH0", "D"),
+    "do": ("D", "UW0"),
+    "does": ("D", "AH0", "Z"),
+    "can": ("K", "AH0", "N"),
+    "could": ("K", "UH0", "D"),
+    "will": ("W", "IH0", "L"),
+    "would": ("W", "UH0", "D"),
+    "shall": ("SH", "AH0", "L"),
+    "should": ("SH", "UH0", "D"),
+    "just": ("JH", "AH0", "S", "T"),
+    "some": ("S", "AH0", "M"),
+    "i": ("AY2",),
+    "i'm": ("AY2", "M"),
+}
+
+
+def _convert_misaki_to_arpabet(syms: Sequence[str], word: str = "") -> Tuple[str, ...]:
     """Converts single-token Misaki/US-IPA pronunciation from `lexicon-us-en.txt` to stressed ARPAbet."""
     out: List[str] = []
     pending_stress = "0"
@@ -381,6 +447,15 @@ def _convert_misaki_to_arpabet(syms: Sequence[str]) -> Tuple[str, ...]:
             continue
         if s == "ˌ":
             pending_stress = "2"
+            i += 1
+            continue
+        # Glottalized /t/ before syllabic /n/ (`written: ɹ ˈ ɪ ʔ n -> R IH1 T AH0 N`, `button -> B AH1 T AH0 N`)
+        if s == "ʔ":
+            if i + 1 < n and syms[i + 1] == "n":
+                out.extend(["T", "AH0", "N"])
+                i += 2
+                continue
+            out.append("T")
             i += 1
             continue
         # R-colored vowel fusion: ɜ + ɹ -> ER{stress}; unstressed ə + ɹ (at end or before consonant) -> ER0
@@ -420,11 +495,13 @@ def _convert_misaki_to_arpabet(syms: Sequence[str]) -> Tuple[str, ...]:
             i += 1
             continue
         i += 1
-    # Ensure single-vowel content words without explicit stress mark receive primary stress 1
+    # Ensure single-vowel content words receive primary stress 1 (including Misaki `make: m ˌ A k` with `2 -> 1`),
+    # without over-stressing weak function words (`as`, `to`, `of`, `for`, `can`).
     vowel_idxs = [idx for idx, ph in enumerate(out) if ph[-1] in "012"]
-    if len(vowel_idxs) == 1 and out[vowel_idxs[0]][-1] == "0" and not out[vowel_idxs[0]].startswith(("AH0", "ER0")):
+    if len(vowel_idxs) == 1 and word.lower() not in _EN_FUNCTION_WEAK_FORMS:
         vi = vowel_idxs[0]
-        out[vi] = out[vi][:-1] + "1"
+        if out[vi][-1] == "2" or (out[vi][-1] == "0" and not out[vi].startswith(("AH0", "ER0"))):
+            out[vi] = out[vi][:-1] + "1"
     return tuple(out)
 
 
@@ -450,7 +527,7 @@ def _get_local_us_lexicon() -> Dict[str, Tuple[str, ...]]:
                         if len(parts) >= 2:
                             w = parts[0].lower()
                             if w not in lex:
-                                arp = _convert_misaki_to_arpabet(parts[1:])
+                                arp = _convert_misaki_to_arpabet(parts[1:], word=w)
                                 if arp:
                                     lex[w] = arp
                 _US_LEXICON_CACHE = lex
@@ -725,18 +802,19 @@ def english_word_to_arpabet_tokens(word: str, all_caps_context: bool = False) ->
             return ["E_AH0"]
         return _sanitize_arpabet_seq(LETTER_ARPABET[w.upper()])
 
-    # 2. Acronym / initialism check FIRST (guarantees GPU -> E_JH E_IY1 <wb> E_P E_IY1 <wb> E_Y E_UW1 everywhere!)
+    # 2. Acronym / initialism check FIRST: English nuclear stress (`2-2-...-1`) on the final letter, smooth coarticulation!
     is_ac, letters, plural_s = _is_acronym_token(w, all_caps_context=all_caps_context)
     if is_ac:
         out_ac_toks: List[str] = []
+        n_let = len(letters)
         for idx_l, ch in enumerate(letters):
             l_seq = list(LETTER_ARPABET.get(ch, ()))
-            if idx_l == len(letters) - 1 and plural_s and l_seq:
+            if idx_l < n_let - 1:
+                l_seq = [(ph[:-1] + "2") if ph[-1:] == "1" else ph for ph in l_seq]
+            elif plural_s and l_seq:
                 l_seq.append("S" if l_seq[-1] in ("P", "T", "K", "F", "TH") else "Z")
             san_l = _sanitize_arpabet_seq(l_seq)
             if san_l:
-                if out_ac_toks:
-                    out_ac_toks.append("<wb>")
                 out_ac_toks.extend(san_l)
         return out_ac_toks
 
@@ -745,29 +823,29 @@ def english_word_to_arpabet_tokens(word: str, all_caps_context: bool = False) ->
     # 3. Domain overrides that standard CMUdict lacks (`qwen`, `cuda`, `wifi`, `rwkv`, etc.)
     if low in (
         "cuda", "qwen", "wifi", "wi-fi", "vram", "onnx", "muon", "pinyin", "arpabet",
-        "furina", "fontaine", "epiclese", "liyue", "chengdu", "chongqing", "deepseek",
+        "furina", "furi", "fontaine", "epiclese", "liyue", "chengdu", "chongqing", "deepseek",
         "pytorch", "github", "openai", "gib", "mib", "kib",
-        "zhongli", "aventurine", "silverwolf", "uh-huh", "gotcha",
+        "zhongli", "aventurine", "silverwolf", "uh-huh", "gotcha", "written", "attention",
     ):
         return _sanitize_arpabet_seq(CORE_ARPABET[low])
 
-    # 3b. Mixed-case initialisms like `ChatGPT`, `macOS`, `iOS`, `OpenAI`
+    # 3b. Mixed-case initialisms like `ChatGPT`, `macOS`, `iOS` (`2-...-1` nuclear stress, 0 intra-word pause!)
     if low == "chatgpt":
-        return ["E_CH", "E_AE1", "E_T", "<wb>", "E_JH", "E_IY1", "<wb>", "E_P", "E_IY1", "<wb>", "E_T", "E_IY1"]
+        return ["E_CH", "E_AE2", "E_T", "E_JH", "E_IY2", "E_P", "E_IY2", "E_T", "E_IY1"]
     if low == "ios":
-        return ["E_AY1", "<wb>", "E_OW1", "<wb>", "E_EH1", "E_S"]
+        return ["E_AY2", "E_OW2", "E_EH1", "E_S"]
     if low == "macos":
-        return ["E_M", "E_AE1", "E_K", "<wb>", "E_OW1", "<wb>", "E_EH1", "E_S"]
+        return ["E_M", "E_AE2", "E_K", "E_OW2", "E_EH1", "E_S"]
 
-    # 4. Hyphenated compound English word (e.g. 'code-switching', 'zero-shot', 'French-speaking')
+    # 4. Hyphenated compound English word (e.g. 'rock-solid', 'crystal-clear', 'front-row': `1 + 2` compound stress)
     if "-" in low:
         parts = [p for p in w.split("-") if p]
         out_h: List[str] = []
         for idx_p, p in enumerate(parts):
             sub_t = english_word_to_arpabet_tokens(p, all_caps_context=all_caps_context)
             if sub_t:
-                if out_h and out_h[-1] != "<wb>":
-                    out_h.append("<wb>")
+                if idx_p > 0 and any(t.endswith("1") for t in out_h):
+                    sub_t = [(t[:-1] + "2") if t.endswith("1") else t for t in sub_t]
                 out_h.extend(sub_t)
         return out_h
 
@@ -1097,14 +1175,123 @@ def normalize_bilingual_text(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 5. Mandarin Pinyin + Tone Sandhi (`ue->ve`, `j/q/x/y uan->van / un->vn`)
+# 5. Mandarin Pinyin + Obligatory Neutral Tone (`轻声`), Foot-Aware Sandhi & Polyphones
 # ---------------------------------------------------------------------------
 
-def _apply_mandarin_sandhi(span: str, fins: List[List[str]]) -> List[List[str]]:
-    """Word-aware Mandarin third-tone sandhi, `'不'` sandhi, and `'一'` sandhi."""
-    if len(fins) <= 1 or len(fins) != len(span):
-        return fins
-    out = [fl[0] if fl else "" for fl in fins]
+_OBLIGATORY_NEUTRAL_2ND = {
+    "漂亮", "晚上", "早上", "味道", "衣服", "打听", "明白", "舒服", "喜欢", "东西", "地方",
+    "先生", "朋友", "故事", "清楚", "聪明", "客气", "厉害", "热闹", "消息", "主意", "招呼",
+    "耳朵", "月亮", "太阳", "玻璃", "葡萄", "窗户", "暖和", "便宜", "模糊", "含糊", "迷糊",
+    "答应", "告诉", "认识", "知道", "欺负", "商量", "收拾", "伺候", "折腾", "哆嗦", "溜达",
+    "对付", "见识", "本事", "规矩", "福气", "脾气", "力气", "运气", "阔气", "秀气", "小气",
+    "名气", "风筝", "灯笼", "棉花", "庄稼", "粮食", "烧饼", "馒头", "豆腐", "萝卜", "黄瓜",
+    "西瓜", "甜瓜", "芝麻", "核桃", "石榴", "琵琶", "喇叭", "钥匙", "戒指", "首饰", "衣裳",
+    "行李", "包袱", "口袋", "脑袋", "头发", "眉毛", "眼睛", "鼻子", "嘴巴", "舌头", "下巴",
+    "胳膊", "巴掌", "指甲", "脊梁", "屁股", "女婿", "外甥", "街坊", "邻居", "护士", "大夫",
+    "师父", "师傅", "徒弟", "伙计", "妖怪", "神仙", "亲戚", "姑娘", "媳妇", "老婆", "丈人",
+    "里边", "外边", "前边", "后边", "上边", "下边", "左边", "右边", "这边", "那边", "旁边",
+    "里头", "外头", "前头", "后头", "上头", "下头", "家里", "心里", "手里", "屋里", "城里", "夜里",
+}
+_KINSHIP_COURTESY_AA = {
+    "妈妈", "爸爸", "哥哥", "姐姐", "弟弟", "妹妹", "奶奶", "爷爷", "叔叔", "伯伯",
+    "姑姑", "婶婶", "舅舅", "姥姥", "婆婆", "公公", "宝宝", "娃娃", "星星", "猩猩", "谢谢",
+}
+_NON_NEUTRAL_AA = {
+    "慢慢", "天天", "人人", "年年", "月月", "日日", "处处", "家家", "户户", "常常", "刚刚",
+    "往往", "偏偏", "渐渐", "纷纷", "恰恰", "明明", "白白", "平平", "安安", "层层", "叠叠",
+    "清清", "楚楚", "高高", "兴兴", "快快", "乐乐", "整整", "齐齐", "实实", "在在",
+}
+_LOCATIVE_NEUTRAL_SHANG = {
+    "路上", "桥上", "街上", "身上", "脸上", "手上", "头上", "心上", "山上", "江上", "湖上",
+    "海上", "河上", "车上", "船上", "桌上", "床上", "墙上", "地上", "天上", "世上", "嘴上",
+    "纸上", "书上", "班上", "会上", "楼上", "院上",
+}
+_EXPERIENTIAL_NEUTRAL_GUO = {
+    "去过", "来过", "看过", "见过", "说过", "听过", "吃过", "喝过", "买过", "去过", "想过", "做过", "问过", "玩过",
+}
+_COMPOUND_NEUTRAL_DE = {
+    "觉得", "记得", "懂得", "值得", "舍得", "认得", "晓得", "显得", "变得", "免得", "懒得", "怪不得", "恨不得", "巴不得",
+}
+_CLASSIFIER_GE_PREFIX = set("一二两三四五六七八九十半几这那哪每整")
+_HANG_NUM_PREFIX = set("一二两三四五六七八九十百千几多单双每")
+_XING_RIGHT_CTX = set("走驶人程动为政星业李列云书医")
+_DI4_NOUN_LEFT = {
+    "土地", "大地", "天地", "草地", "工地", "场地", "基地", "当地", "本地", "外地", "内地",
+    "实地", "原地", "平地", "山地", "林地", "湿地", "空地", "圣地", "阵地", "领地", "盆地",
+    "高地", "洼地", "荒地", "耕地", "绿地", "墓地", "营地", "驻地", "腹地", "质地", "余地",
+}
+_DI4_NOUN_RIGHT = set("方区铁图面板球址位步点带盘狱震毯主产基理标平下表壳上")
+_DEI3_VERB_RIGHT = set("去听看说想做把让给在用靠花等找赶马先早多加小注记学买吃穿走回拿交付")
+_DE5_COMP_RIGHT = set("很真太好快慢多少香早晚远近高久清楚明白漂亮舒服开心高兴干净整齐精彩轻松")
+_MANDARIN_PREPOSITIONS = {"比", "把", "被", "给", "往", "向", "在", "从", "和", "与", "跟", "对", "连", "等"}
+_PROSODIC_2CHAR_WORDS = {
+    # Preposition + pronoun clitic feet & high-frequency disyllabic prosodic words missing from pypinyin's polyphone-only mmseg
+    "向你", "给你", "为你", "替你", "跟你", "对你", "比你", "把你", "被你", "陪你",
+    "向我", "给我", "为我", "替我", "跟我", "对我", "比我", "把我", "被我", "陪我",
+    "还有", "哪些", "哪里", "哪个", "哪怕", "流水", "小桥", "西湖", "上海", "杭州",
+    "外滩", "夜景", "散步", "注意", "坚定", "前进", "感受", "纯血", "循环", "语音",
+    "对话", "系统", "准备", "出发", "光芒", "清晰", "温暖", "回应", "链路", "显存",
+    "双语", "双工", "游戏", "轻松", "通关", "列车", "即将", "启程", "无论", "停顿",
+    "中途", "打断", "稳定", "应对", "天气", "周边", "景点", "推荐", "傍晚", "安静",
+    "光线", "柔和", "经典", "步行", "灯光", "壮观", "味道", "防风", "外套", "概率",
+    "明天", "阴天", "气温", "早晚", "降水", "基本", "不用", "最好", "临时", "改签",
+}
+
+
+def _segment_mandarin_words(span: str) -> List[str]:
+    """Deterministic prosodic-foot segmenter combining pypinyin `_mmseg` with obligatory neutral-tone,
+    reduplicated `AA`, and core disyllabic Mandarin lexical items (`pypinyin` mmseg alone only stores polyphones)."""
+    lex2 = (
+        _OBLIGATORY_NEUTRAL_2ND
+        | _KINSHIP_COURTESY_AA
+        | _NON_NEUTRAL_AA
+        | _LOCATIVE_NEUTRAL_SHANG
+        | _EXPERIENTIAL_NEUTRAL_GUO
+        | _COMPOUND_NEUTRAL_DE
+        | _PROSODIC_2CHAR_WORDS
+    )
+    raw_words = [w for w in _mmseg.cut(span) if w]
+    # Re-join 1-char runs produced by polyphone-only `_mmseg` and apply deterministic longest-match over `lex2` + `AA`!
+    merged: List[str] = []
+    i_w = 0
+    while i_w < len(raw_words):
+        if len(raw_words[i_w]) > 1:
+            merged.append(raw_words[i_w])
+            i_w += 1
+            continue
+        j_w = i_w + 1
+        while j_w < len(raw_words) and len(raw_words[j_w]) == 1:
+            j_w += 1
+        run = "".join(raw_words[i_w:j_w])
+        p = 0
+        rl = len(run)
+        while p < rl:
+            if p + 3 <= rl and run[p : p + 3] in _COMPOUND_NEUTRAL_DE:
+                merged.append(run[p : p + 3])
+                p += 3
+            elif p + 2 <= rl and (run[p : p + 2] in lex2 or (run[p] == run[p + 1] and run[p] not in "的了呢吗吧呀啦")):
+                merged.append(run[p : p + 2])
+                p += 2
+            else:
+                merged.append(run[p])
+                p += 1
+        i_w = j_w
+    return merged
+
+
+def _apply_mandarin_prosody_and_sandhi(
+    span: str,
+    inits: List[List[str]],
+    fins: List[List[str]],
+) -> Tuple[List[str], List[str], List[str]]:
+    """Applies contextual polyphones, obligatory neutral tones (`轻声`), `AA` verb reduplication,
+    and prosodic-foot-aware Third-Tone / `'不'` / `'一'` sandhi on `_segment_mandarin_words(span)`."""
+    n = len(span)
+    ini_out = [(il[0] if il else "") for il in inits]
+    fin_out = [(fl[0] if fl else "") for fl in fins]
+    words = _segment_mandarin_words(span)
+    if n == 0 or len(fin_out) != n or len(ini_out) != n:
+        return ini_out, fin_out, words
 
     def _tone(ft: str) -> str:
         return ft[-1] if (ft and ft[-1] in "12345") else "5"
@@ -1114,33 +1301,143 @@ def _apply_mandarin_sandhi(span: str, fins: List[List[str]]) -> List[List[str]]:
             return ft[:-1] + nt
         return (ft + nt) if ft else ft
 
-    # Pass 1: within-word T_3 + T_3 -> T_2 + T_3
+    # Word boundary table `[(start, end, word)]`
+    w_spans: List[Tuple[int, int, str]] = []
     pos = 0
-    for word in _mmseg.cut(span):
-        wlen = len(word)
-        if wlen >= 2 and pos + wlen <= len(out):
-            for k in range(pos, pos + wlen - 1):
-                if _tone(out[k]) == "3" and _tone(out[k + 1]) == "3":
-                    out[k] = _set_tone(out[k], "2")
-        pos += wlen
+    for w in words:
+        wl = len(w)
+        if pos + wl <= n:
+            w_spans.append((pos, pos + wl, w))
+        pos += wl
 
-    # Pass 2: cross-word T_3 + T_3, '不' before T_4 -> T_2, and '一' sandhi (when not preceded by digits/第)
+    # Step A: Contextual polyphone disambiguation (`照片/相片`, numeral+`行`, adverbial `地`, modal/complement `得`)
+    for idx_w, (s0, s1, w) in enumerate(w_spans):
+        if w in ("照片", "相片") and s1 - s0 == 2:
+            ini_out[s0 + 1] = "p"
+            fin_out[s0 + 1] = "ian4"
+        elif w in _COMPOUND_NEUTRAL_DE:
+            ini_out[s1 - 1] = "d"
+            fin_out[s1 - 1] = "e5"
+        elif w == "地" and s0 > 0:
+            nxt_ch = span[s1] if s1 < n else ""
+            pair_l = span[max(0, s0 - 1) : s0 + 1]
+            prev_w = w_spans[idx_w - 1][2] if idx_w > 0 else ""
+            is_abb = s0 >= 2 and span[s0 - 1] == span[s0 - 2]
+            if (
+                nxt_ch
+                and nxt_ch not in _DI4_NOUN_RIGHT
+                and pair_l not in _DI4_NOUN_LEFT
+                and not span[max(0, s0 - 2) : s0 + 1].endswith(("目的", "所在", "发源", "殖民", "根据", "集散", "栖息"))
+                and (len(prev_w) >= 2 or is_abb or span[s0 - 1] in "慢好快轻悄静暗紧渐早深重稳猛严实真")
+            ):
+                ini_out[s0] = "d"
+                fin_out[s0] = "e5"
+        elif w == "得":
+            prev_ch = span[s0 - 1] if s0 > 0 else ""
+            nxt_ch = span[s1] if s1 < n else ""
+            nxt_w = w_spans[idx_w + 1][2] if (idx_w + 1 < len(w_spans)) else ""
+            if prev_ch != "不" and (nxt_ch in _DEI3_VERB_RIGHT or nxt_w in ("赶紧", "马上", "好好", "注意", "小心")):
+                # When preceded by modal adverbs (`不仅/还/就/也/真/总/非/一定/必须`) or clause start -> modal `děi`!
+                prev_w = w_spans[idx_w - 1][2] if idx_w > 0 else ""
+                if s0 == 0 or prev_ch in "仅还就也真总非定须都只可" or prev_w in ("不仅", "一定", "必须", "还是", "可能"):
+                    ini_out[s0] = "d"
+                    fin_out[s0] = "ei3"
+                elif nxt_ch in _DE5_COMP_RIGHT or nxt_w in _DE5_COMP_RIGHT:
+                    ini_out[s0] = "d"
+                    fin_out[s0] = "e5"
+            elif prev_ch and prev_ch not in "不觉记懂值舍认晓显变免懒" and (nxt_ch in _DE5_COMP_RIGHT or nxt_w in _DE5_COMP_RIGHT):
+                ini_out[s0] = "d"
+                fin_out[s0] = "e5"
+
+    for k in range(n):
+        if span[k] == "行" and k > 0 and span[k - 1] in _HANG_NUM_PREFIX:
+            nxt_ch = span[k + 1] if k + 1 < n else ""
+            if nxt_ch not in _XING_RIGHT_CTX:
+                ini_out[k] = "h"
+                fin_out[k] = "ang2"
+        elif k + 1 < n and span[k : k + 2] in ("照片", "相片"):
+            ini_out[k + 1] = "p"
+            fin_out[k + 1] = "ian4"
+
+    # Step B: Pre-sandhi obligatory neutral-tone words (`漂亮/晚上/味道/衣服/打听/明白/舒服/路上/姐姐`)
+    # Applied BEFORE T3 sandhi so `晚上 -> wǎn shang (3-5)`, `喜欢 -> xǐ huan (3-5)`, `姐姐 -> jiě jie (3-5)`!
+    neutral_pairs = _OBLIGATORY_NEUTRAL_2ND | _KINSHIP_COURTESY_AA | _LOCATIVE_NEUTRAL_SHANG | _EXPERIENTIAL_NEUTRAL_GUO
+    for s0, s1, w in w_spans:
+        wl = s1 - s0
+        if wl == 2 and w in neutral_pairs:
+            fin_out[s0 + 1] = _set_tone(fin_out[s0 + 1], "5")
+        elif wl == 1 and s0 > 0 and span[s0 - 1 : s0 + 1] in neutral_pairs:
+            # Catches `_mmseg` false splits like `[有味] + [道]` in `"很有味道"`, `[不明] + [白]` in `"不明白"`!
+            fin_out[s0] = _set_tone(fin_out[s0], "5")
+        elif wl >= 3 and span[s1 - 2 : s1] in neutral_pairs and not span[s1 - 2 : s1].startswith(("马", "以", "之", "至", "向")):
+            fin_out[s1 - 1] = _set_tone(fin_out[s1 - 1], "5")
+
+    # Step C: Monosyllabic verb reduplication (`走走 -> zóu zou 2-5`, `看看 -> kàn kan 4-5`, `说说 -> shuō shuo 1-5`)
+    for s0, s1, w in w_spans:
+        if (s1 - s0) == 2 and w[0] == w[1] and w not in _KINSHIP_COURTESY_AA and w not in _NON_NEUTRAL_AA:
+            if _tone(fin_out[s0]) == "3":
+                fin_out[s0] = _set_tone(fin_out[s0], "2")
+            fin_out[s0 + 1] = _set_tone(fin_out[s0 + 1], "5")
+
+    # Catch `路 + 上` / `桥 + 上` even when `_mmseg` segments `[南京路] + [上]` across two tokens!
+    for idx_w in range(1, len(w_spans)):
+        s0, s1, w = w_spans[idx_w]
+        if w == "上" and s0 > 0:
+            pair = span[s0 - 1 : s0 + 1]
+            if pair in _LOCATIVE_NEUTRAL_SHANG:
+                fin_out[s0] = _set_tone(fin_out[s0], "5")
+
+    # Step D1: Within-word Third-Tone sandhi (`你好 -> 2-3`, `早晚 -> 2-3`, `景点 -> 2-3`, `哪里 -> 2-3`)
+    for s0, s1, w in w_spans:
+        if (s1 - s0) >= 2:
+            for k in range(s0, s1 - 1):
+                if _tone(fin_out[k]) == "3" and _tone(fin_out[k + 1]) == "3":
+                    fin_out[k] = _set_tone(fin_out[k], "2")
+
+    # Step D2: Prosodic-foot-aware cross-word Third-Tone sandhi (evaluated right-to-left so `我很好 -> 3-2-3`, `也很有 -> 3-2-3`,
+    # `我想 -> 2-3`, while blocking false cross-foot sandhi on completed >=2-char words like `[上海 4-3]|[晚上]`, `[流水 2-3]|[比]`!)
+    for idx_w in range(len(w_spans) - 2, -1, -1):
+        s_a0, s_a1, w_a = w_spans[idx_w]
+        s_b0, s_b1, w_b = w_spans[idx_w + 1]
+        k = s_a1 - 1
+        if s_b0 == k + 1 and _tone(fin_out[k]) == "3" and _tone(fin_out[k + 1]) == "3":
+            len_a = s_a1 - s_a0
+            len_b = s_b1 - s_b0
+            if len_a == 1 or (len_b == 1 and w_b not in _MANDARIN_PREPOSITIONS):
+                fin_out[k] = _set_tone(fin_out[k], "2")
+
+    # Step D3: `'不'` before T_4 -> T_2, `'一'` sandhi (before T_4 -> T_2, before T_1..3 -> T_4), THEN classifier `-个 -> ge5`!
     digit_set = set("零一二三四五六七八九十百千万第")
-    for k in range(len(out) - 1):
-        t_cur, t_nxt = _tone(out[k]), _tone(out[k + 1])
-        if t_cur == "3" and t_nxt == "3":
-            out[k] = _set_tone(out[k], "2")
-        elif span[k] == "不" and t_cur == "4" and t_nxt == "4":
-            out[k] = _set_tone(out[k], "2")
+    for k in range(n - 1):
+        t_cur, t_nxt = _tone(fin_out[k]), _tone(fin_out[k + 1])
+        if span[k] == "不" and t_cur == "4" and t_nxt == "4":
+            fin_out[k] = _set_tone(fin_out[k], "2")
         elif span[k] == "一" and t_cur == "1":
             prev_is_num = (k > 0 and span[k - 1] in digit_set) or (span[k + 1] in set("二三四五六七八九零十月"))
             if not prev_is_num:
                 if t_nxt == "4":
-                    out[k] = _set_tone(out[k], "2")
+                    fin_out[k] = _set_tone(fin_out[k], "2")
                 elif t_nxt in ("1", "2", "3"):
-                    out[k] = _set_tone(out[k], "4")
+                    fin_out[k] = _set_tone(fin_out[k], "4")
 
-    return [[ft] for ft in out]
+    for k in range(1, n):
+        if span[k] == "个" and span[k - 1] in _CLASSIFIER_GE_PREFIX:
+            nxt_ch = span[k + 1] if k + 1 < n else ""
+            if nxt_ch not in set("人别性体子中"):
+                fin_out[k] = _set_tone(fin_out[k], "5")
+            elif span[k - 1] in set("一二两三四五六七八九十半几这那哪每整") and span[k - 1 : k + 2] != "个人主":
+                # Keep clitic `ge5` in `一个人`, `整个人`, `这个人` (distinct from noun `个人` "individual" when standalone)
+                if span[k - 1] != "个" and not (k == 1 and span[:2] == "个人"):
+                    fin_out[k] = _set_tone(fin_out[k], "5")
+
+    return ini_out, fin_out, words
+
+
+def _apply_mandarin_sandhi(span: str, fins: List[List[str]]) -> List[List[str]]:
+    """Backward-compatible wrapper returning `[[fin_tone], ...]`."""
+    inits = _pypinyin(span, style=Style.INITIALS, strict=False)
+    _, fin_out, _ = _apply_mandarin_prosody_and_sandhi(span, inits, fins)
+    return [[ft] for ft in fin_out]
 
 
 _LEXICAL_ER_WORDS = {
@@ -1173,15 +1470,23 @@ def _detect_erhua_mask(span: str) -> List[bool]:
     return is_dim
 
 
-def mandarin_span_to_tokens(span: str) -> List[str]:
+def mandarin_span_to_tokens(span: str, emit_word_wb: bool = False) -> List[str]:
     """Converts a contiguous CJK span into flat `[I_*, F_*, T_*]` Mandarin Pinyin triples."""
-    inits = _pypinyin(span, style=Style.INITIALS, strict=False)
-    fins = _apply_mandarin_sandhi(span, _pypinyin(span, style=Style.FINALS_TONE3, strict=False))
+    raw_inits = _pypinyin(span, style=Style.INITIALS, strict=False)
+    raw_fins = _pypinyin(span, style=Style.FINALS_TONE3, strict=False)
+    ini_out, fin_out, words = _apply_mandarin_prosody_and_sandhi(span, raw_inits, raw_fins)
     erhua_dim = _detect_erhua_mask(span)
+    word_starts = set()
+    if emit_word_wb:
+        p_w = 0
+        for w in words:
+            if p_w > 0:
+                word_starts.add(p_w)
+            p_w += len(w)
     toks: List[str] = []
-    for idx_c, (ini_l, fin_l) in enumerate(zip(inits, fins)):
-        ini = ini_l[0] if ini_l else ""
-        fin_t = fin_l[0] if fin_l else ""
+    for idx_c, (ini, fin_t) in enumerate(zip(ini_out, fin_out)):
+        if idx_c in word_starts:
+            toks.append("<wb>")
         tone = "5"
         if fin_t and fin_t[-1] in "12345":
             tone = fin_t[-1]
@@ -1219,7 +1524,38 @@ _EN_WORD_RE = re.compile(r"[A-Za-z]+(?:['-][A-Za-z]+)*")
 _PUNCT_KEEP = {",", ".", "!", "?", ";", ":", "…"}
 
 
-def text_to_phoneme_tokens(text: str) -> List[str]:
+def _resolve_english_contextual_tokens(
+    w: str,
+    next_en_word: Optional[str],
+    next_is_punct_or_end: bool,
+    is_clause_initial: bool,
+    all_caps_ctx: bool,
+) -> List[str]:
+    """Applies connected-speech weak forms to non-prepausal English function words & prenominal stress retraction."""
+    if all_caps_ctx:
+        return english_word_to_arpabet_tokens(w, all_caps_context=True)
+    low = w.lower()
+    # Keep strong citation stress when a function word stands right before punctuation/EOS (e.g. "to chat with.", "Yes I can!")
+    if not next_is_punct_or_end:
+        if low in ("the", "to"):
+            nxt_toks = english_word_to_arpabet_tokens(next_en_word, all_caps_context=False) if next_en_word else []
+            nxt_vowel = bool(nxt_toks and nxt_toks[0].startswith("E_") and nxt_toks[0][-1:] in ("0", "1", "2"))
+            if low == "the":
+                return ["E_DH", "E_IY0" if nxt_vowel else "E_AH0"]
+            return ["E_T", "E_UW0" if nxt_vowel else "E_AH0"]
+        if low in _EN_FUNCTION_WEAK_FORMS:
+            return _sanitize_arpabet_seq(_EN_FUNCTION_WEAK_FORMS[low])
+        if low == "who" and not is_clause_initial:
+            return ["E_HH", "E_UW0"]
+        if low == "that" and not is_clause_initial and next_en_word:
+            return ["E_DH", "E_AH0", "E_T"]
+        if low == "compact" and next_en_word:
+            # Avoid `AE2 + AE1` stress clash before stressed head nouns ("compact stack" -> `CÓM-pact STÁCK` `1-0-1`)
+            return ["E_K", "E_AA1", "E_M", "E_P", "E_AE0", "E_K", "E_T"]
+    return english_word_to_arpabet_tokens(w, all_caps_context=False)
+
+
+def text_to_phoneme_tokens(text: str, mandarin_word_sep: bool = False) -> List[str]:
     """Converts Mandarin, English, or ZH-EN code-switching text into canonical phoneme token strings."""
     norm = normalize_bilingual_text(text)
     if not norm:
@@ -1229,6 +1565,29 @@ def text_to_phoneme_tokens(text: str) -> List[str]:
     en_words = _EN_WORD_RE.findall(norm)
     caps_long = sum(1 for w in en_words if len(w) >= 3 and w.isupper() and w not in EXPLICIT_ACRONYMS)
     all_caps_ctx = len(en_words) >= 3 and caps_long >= max(2, int(len(en_words) * 0.75))
+
+    # Pre-tokenize into typed spans `('zh'|'en'|'punct', text_piece)` so English words can inspect right-context!
+    spans: List[Tuple[str, str]] = []
+    i = 0
+    n = len(norm)
+    while i < n:
+        ch = norm[i]
+        if _is_cjk(ch):
+            j = i + 1
+            while j < n and _is_cjk(norm[j]):
+                j += 1
+            spans.append(("zh", norm[i:j]))
+            i = j
+        elif "A" <= ch <= "Z" or "a" <= ch <= "z":
+            m = _EN_WORD_RE.match(norm, i)
+            w = m.group(0) if m else ch
+            spans.append(("en", w))
+            i += len(w)
+        elif ch in _PUNCT_KEEP:
+            spans.append(("punct", ch))
+            i += 1
+        else:
+            i += 1
 
     toks: List[str] = ["<bos>"]
     last_kind = "bos"  # 'bos' | 'zh' | 'en' | 'punct' | 'wb'
@@ -1243,40 +1602,37 @@ def text_to_phoneme_tokens(text: str) -> List[str]:
             toks.append("<wb>")
             last_kind = "wb"
 
-    i = 0
-    n = len(norm)
-    while i < n:
-        ch = norm[i]
-        if _is_cjk(ch):
-            j = i + 1
-            while j < n and _is_cjk(norm[j]):
-                j += 1
+    n_sp = len(spans)
+    for idx_s, (kind, piece) in enumerate(spans):
+        if kind == "zh":
             _maybe_insert_wb("zh")
-            zh_toks = mandarin_span_to_tokens(norm[i:j])
+            zh_toks = mandarin_span_to_tokens(piece, emit_word_wb=mandarin_word_sep)
             if zh_toks:
                 toks.extend(zh_toks)
                 last_kind = "zh"
-            i = j
-        elif "A" <= ch <= "Z" or "a" <= ch <= "z":
-            m = _EN_WORD_RE.match(norm, i)
-            w = m.group(0) if m else ch
-            en_toks = english_word_to_arpabet_tokens(w, all_caps_context=all_caps_ctx)
+        elif kind == "en":
+            prev_kind = spans[idx_s - 1][0] if idx_s > 0 else "bos"
+            nxt_kind = spans[idx_s + 1][0] if (idx_s + 1 < n_sp) else "eos"
+            nxt_en = spans[idx_s + 1][1] if (nxt_kind == "en") else None
+            next_is_punct_or_end = nxt_kind in ("punct", "eos")
+            is_clause_initial = prev_kind in ("bos", "punct")
+            en_toks = _resolve_english_contextual_tokens(
+                piece,
+                next_en_word=nxt_en,
+                next_is_punct_or_end=next_is_punct_or_end,
+                is_clause_initial=is_clause_initial,
+                all_caps_ctx=all_caps_ctx,
+            )
             if en_toks:
                 _maybe_insert_wb("en")
                 toks.extend(en_toks)
                 last_kind = "en"
-            i += len(w)
-        elif ch in _PUNCT_KEEP:
+        elif kind == "punct":
             if toks and toks[-1] == "<wb>":
                 toks.pop()
-            if not (toks and toks[-1] == ch):
-                toks.append(ch)
+            if not (toks and toks[-1] == piece):
+                toks.append(piece)
                 last_kind = "punct"
-            i += 1
-        elif ch == " ":
-            i += 1
-        else:
-            i += 1
 
     if toks and toks[-1] == "<wb>":
         toks.pop()
@@ -1303,7 +1659,10 @@ _DENTAL_APICAL_INITS = {"I_z", "I_c", "I_s"}
 _RETRO_APICAL_INITS = {"I_zh", "I_ch", "I_sh", "I_r"}
 
 
-def flat_tokens_to_segmental(toks: Sequence[str]) -> Tuple[List[int], List[int], List[int]]:
+def flat_tokens_to_segmental(
+    toks: Sequence[str],
+    has_mandarin_wb: bool = False,
+) -> Tuple[List[int], List[int], List[int]]:
     """Converts `text_to_phoneme_tokens` output into `(seg_ids, tone_mod_ids, wb_flags)` of equal length `L_seg`."""
     seg_ids: List[int] = []
     tone_mods: List[int] = []
@@ -1346,7 +1705,7 @@ def flat_tokens_to_segmental(toks: Sequence[str]) -> Tuple[List[int], List[int],
                 seg_ids.append(TOK2ID.get("F_er", TOK2ID["<unk>"]))
                 tone_mods.append(19)
                 wb_flags.append(0)
-                pending_wb = 1
+                pending_wb = 0 if has_mandarin_wb else 1
                 i += 3
                 continue
 
@@ -1358,7 +1717,7 @@ def flat_tokens_to_segmental(toks: Sequence[str]) -> Tuple[List[int], List[int],
                 elif ini_tk in _RETRO_APICAL_INITS:
                     fin_mod = 13 + t_num    # 14..18
 
-            cur_wb = pending_wb if pending_wb > 0 else 1
+            cur_wb = pending_wb if has_mandarin_wb else (pending_wb if pending_wb > 0 else 1)
             if ini_tk != "I_zero":
                 seg_ids.append(TOK2ID.get(ini_tk, TOK2ID["<unk>"]))
                 # Initial consonants carry 0 lexical tone so MAS cleanly separates obstruents from voiced finals!
@@ -1372,7 +1731,7 @@ def flat_tokens_to_segmental(toks: Sequence[str]) -> Tuple[List[int], List[int],
                 tone_mods.append(fin_mod)
                 wb_flags.append(cur_wb)
 
-            pending_wb = 1
+            pending_wb = 0 if has_mandarin_wb else 1
             i += 3
             continue
 
@@ -1421,7 +1780,10 @@ def flat_tokens_to_segmental(toks: Sequence[str]) -> Tuple[List[int], List[int],
 
 def text_to_segmental_phonemes(text: str) -> Tuple[List[int], List[int], List[int]]:
     """Direct text -> `(seg_ids, tone_mod_ids, wb_flags)` segmental frontend for `Rwkv7MelFlowTTS` V7."""
-    return flat_tokens_to_segmental(text_to_phoneme_tokens(text))
+    return flat_tokens_to_segmental(
+        text_to_phoneme_tokens(text, mandarin_word_sep=True),
+        has_mandarin_wb=True,
+    )
 
 
 def decode_phoneme_ids(ids: Sequence[int]) -> str:
