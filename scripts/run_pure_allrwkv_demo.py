@@ -12,7 +12,7 @@ Verifies EVERY capability of the 100% Attention-Free Pure RWKV-7 Stack (`0` Self
      Zero-ASR Audio-to-Live-Tool-Call (`web_search` / live weather directly from continuous audio embeddings).
   6. Real-Time Backchannel Polite Soft-Ducking (`0.35x` volume ducking on `"嗯嗯，好的"` without cutting speech).
   7. Mid-Speech Hard Barge-In (`BARGE_IN`) + `20 ms` Cosine Fade-Out + Sample-Exact `S_confirmed` Memory
-     Rollback (`parity_diff == 0.000000`) + Multi-Turn Context Switch (`Chengdu` -> `Chongqing`).
+     Rollback (`parity_diff == 0.000000`) + Multi-Turn Context Switch (`Hangzhou` -> `Shanghai`).
   8. Runtime Hot Persona & Voice Switch (`set_system_prompt` -> `furina`) + Bilingual English Full-Duplex Turn.
   9. Live Weather Search Tool & Internal-Network SSRF Security Guard.
 
@@ -283,7 +283,7 @@ def _build_showcase_html(report: Dict[str, Any]) -> str:
     <div class="kpis" id="kpis"></div>
 
     <div class="card">
-      <h2>双声道全双工实录示波器（上轨蓝：用户麦克风 16kHz→24kHz | 下轨粉：纯血 RWKV 助手实时流式外放）</h2>
+      <h2>双声道全双工实录示波器（上轨蓝：单人双语来电者麦克风流 | 下轨粉：纯血 RWKV 助手实时流式外放）</h2>
       <canvas id="wave" width="1020" height="156"></canvas>
       <div class="player-row">
         <audio id="mainAudio" controls preload="auto" src="pure_allrwkv_duplex_mix.wav"></audio>
@@ -421,7 +421,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--cli-bin", type=Path, default=ROOT / "build/duplex_v4_cli")
     ap.add_argument("--gpu-id", type=int, default=0)
     ap.add_argument("--out-dir", type=Path, default=ROOT / "demos/pure_allrwkv_v3_showcase")
-    ap.add_argument("--human-prompts-dir", type=Path, default=None, help="Optional dir with real human caller WAVs")
+    ap.add_argument("--human-prompts-dir", type=Path, default=None, help="Optional dir with 24 kHz caller prompt WAVs")
+    ap.add_argument(
+        "--caller-voice",
+        type=str,
+        default="danheng",
+        help="Consistent single-speaker voice ID for standalone synthesized caller fallback (default: danheng)",
+    )
     ap.add_argument("--seed", type=int, default=20261229)
     args = ap.parse_args(argv)
 
@@ -613,11 +619,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         "metric": f"ZH {dur_lzh}s(r={tail_ratio_zh}), EN {dur_len}s(r={tail_ratio_en})",
     })
 
-    # Load real human caller prompts when provided (Left channel = real human caller, Right channel = 100% Pure RWKV!),
-    # or fall back seamlessly to Pure RWKV-7 synthesized prompts for standalone self-contained testing.
+    # Load external 24 kHz caller prompts when provided (Left channel = consistent bilingual caller mic stream,
+    # Right channel = 100% Pure RWKV assistant!), or fall back seamlessly to a SINGLE consistent Pure RWKV-7
+    # caller voice (`--caller-voice`, default `danheng`) across all Mandarin and English turns.
+    caller_spk = (args.caller_voice or "danheng").strip().lower()
+    if not synth.has_voice(caller_spk):
+        caller_spk = "danheng"
     hp_dir = args.human_prompts_dir
-    if hp_dir is not None and (hp_dir / "u1_p1.wav").is_file():
+    use_ext_prompts = hp_dir is not None and (hp_dir / "u1_p1.wav").is_file()
+    if use_ext_prompts:
         def _ld_24k(fname: str) -> np.ndarray:
+            assert hp_dir is not None
             w, sr = load_wav_mono(hp_dir / fname)
             return resample_linear(w, sr, SR_AUDIO) if sr != SR_AUDIO else w
 
@@ -628,21 +640,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         u2_barge = _ld_24k("u2_barge.wav")
         u3_en = _ld_24k("u3_en.wav")
     else:
-        u1_p1 = _synth_clean_utterance(synth, "zhongli", ["你好呀，我想请教你一个问题。"], target_rms=0.068)
-        u1_p2 = _synth_clean_utterance(synth, "zhongli", ["明天成都的天气怎么样呀？适合出门逛逛吗？"], target_rms=0.068)
-        u1_bc = _synth_clean_utterance(synth, "zhongli", ["嗯嗯，好的。"], target_rms=0.048)
-        u2_ask = _synth_clean_utterance(synth, "zhongli", ["那去成都旅游白天适合去哪些景点逛逛呢？"], target_rms=0.068)
+        u1_p1 = _synth_clean_utterance(synth, caller_spk, ["你好呀，我想向你打听一下。"], target_rms=0.070)
+        u1_p2 = _synth_clean_utterance(
+            synth, caller_spk, ["明天杭州的天气怎么样呀？适不适合去西湖边走走？"], target_rms=0.070
+        )
+        u1_bc = _synth_clean_utterance(synth, caller_spk, ["嗯嗯，明白。"], target_rms=0.046)
+        u2_ask = _synth_clean_utterance(
+            synth, caller_spk, ["那在杭州玩的话，西湖周边还有哪些好逛的景点推荐呢？"], target_rms=0.070
+        )
         u2_barge = _synth_clean_utterance(
             synth,
-            "zhongli",
-            ["停一下先别说成都了！", "我临时改去重庆玩了，重庆晚上去哪里看夜景最好看？"],
-            target_rms=0.075,
+            caller_spk,
+            ["等一下，先别说杭州啦！", "我临时改签去上海了，上海晚上去哪里看夜景最漂亮？"],
+            target_rms=0.076,
         )
         u3_en = _synth_clean_utterance(
             synth,
-            "aventurine",
-            ["Hello Furina! Could you give me a brief introduction of yourself in English?"],
-            target_rms=0.068,
+            caller_spk,
+            ["Hello Furina! Could you briefly introduce yourself as the star of the opera stage in English?"],
+            target_rms=0.070,
         )
     synth.set_voice("march7th")
 
@@ -801,14 +817,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Test 3: Non-VAD Mid-Sentence Pause Holding (`0` Premature Speaker Cut-In) + Turn 1 Weather Query
     # ------------------------------------------------------------------
     t_t1_start = t_cur
-    highlights.append({"t_sec": round(t_t1_start, 2), "tag": "句中停顿零抢话", "desc": "真人来电者句中思考停顿 0.75s 再继续说完，全程零抢话外放", "color": "#38bdf8"})
+    highlights.append({
+        "t_sec": round(t_t1_start, 2),
+        "tag": "句中停顿零抢话",
+        "desc": "来电者句中思考停顿 0.75s 再继续询问杭州天气，全程零抢话外放",
+        "color": "#38bdf8",
+    })
     pause_075 = np.zeros(int(0.75 * SR_AUDIO), dtype=np.float32)
     u1_full_with_pause = np.concatenate([u1_p1, pause_075, u1_p2])
-    agent_samples_before_u1_end = int(rec.agent_track[: int((t_t1_start + len(u1_full_with_pause) / SR_AUDIO) * SR_AUDIO)].any())
     turn1, used_tool1, spec_cancels1, spec_parity1 = listen_complete_user_turn(u1_full_with_pause, record_user=True)
     u1_speech_end_idx = int((t_t1_start + len(u1_full_with_pause) / SR_AUDIO) * SR_AUDIO)
     zero_premature_cutin = float(np.abs(rec.agent_track[:u1_speech_end_idx]).max(initial=0.0)) == 0.0 and spec_parity1 == 0.0
-    segs1 = turn1.get("segments") or [{"text": turn1.get("spoken_text", "明天成都天气挺舒服的，出门记得带把晴雨伞哟！"), "emotion": "开心"}]
+    segs1 = turn1.get("segments") or [{"text": turn1.get("spoken_text", "明天杭州天气挺舒服的，很适合去西湖边散步走走哟！"), "emotion": "开心"}]
     wavs1 = synth.synth_turn_segments(segs1)
 
     t1_txt = turn1.get("spoken_text", "").strip()
@@ -841,7 +861,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             lead_s = min(0.45, dur * 0.3)
             _, _, _ = stream_frames(np.zeros(int(lead_s * SR_AUDIO), dtype=np.float32), agent_speaking=True, record_user=False)
             t_bc0 = t_cur
-            highlights.append({"t_sec": round(t_bc0, 2), "tag": "附和礼貌压音 0.35x", "desc": "用户重叠“嗯嗯，好的”，助手不中断并平滑降音至 0.35x", "color": "#34d399"})
+            highlights.append({
+                "t_sec": round(t_bc0, 2),
+                "tag": "附和礼貌压音 0.35x",
+                "desc": "来电者重叠附和“嗯嗯，明白”，助手不中断并平滑降音至 0.35x",
+                "color": "#34d399",
+            })
             bi_r, _, bc_steps = stream_frames(u1_bc, agent_speaking=True, stop_on_bi=True, record_user=True)
             t_bc1 = t_cur
             if bi_r is not None:
@@ -867,17 +892,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     # ------------------------------------------------------------------
     t_cur += 0.35
     turn2, _, _, _ = listen_complete_user_turn(u2_ask, record_user=True)
-    segs2 = turn2.get("segments") or [{"text": turn2.get("spoken_text", "去成都玩两天的话，第一天可以逛宽窄巷子和锦里。"), "emotion": "开心"}]
+    segs2 = turn2.get("segments") or [{"text": turn2.get("spoken_text", "白天在杭州逛的话，很推荐去西湖苏堤和灵隐寺走走。"), "emotion": "开心"}]
     wavs2 = synth.synth_turn_segments(segs2)
     full_t2_wav = np.concatenate([w for w in wavs2 if len(w) > 0]) if any(len(w) > 0 for w in wavs2) else np.zeros(SR_AUDIO * 3, dtype=np.float32)
 
     t_ag2_start = t_cur + 0.16
     t_cur = t_ag2_start
-    # Let 1.25s of Chengdu recommendation play, then user barges in switching to Chongqing!
+    # Let ~1.25s of Hangzhou recommendation play, then caller barges in switching to Shanghai night view!
     play_before_barge = min(1.25, max(0.55, (len(full_t2_wav) / SR_AUDIO) * 0.45))
     _, _, _ = stream_frames(np.zeros(int(play_before_barge * SR_AUDIO), dtype=np.float32), agent_speaking=True, record_user=False)
     t_barge_onset = t_cur
-    highlights.append({"t_sec": round(t_barge_onset, 2), "tag": "中途硬打断 + 精确回滚", "desc": "真人来电者中途开口打断切题 → 20ms 余弦停播 + S_confirmed 零误差回滚", "color": "#fb7185"})
+    highlights.append({
+        "t_sec": round(t_barge_onset, 2),
+        "tag": "中途硬打断 + 精确回滚",
+        "desc": "来电者中途开口打断切题（杭州→上海）→ 20ms 余弦停播 + S_confirmed 零误差回滚",
+        "color": "#fb7185",
+    })
     rec.add_user(t_barge_onset, u2_barge)
     bi_resp, pcm_bi_head, _ = stream_frames(u2_barge, agent_speaking=True, stop_on_bi=True, record_user=False)
     t_cut = t_cur
@@ -904,8 +934,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     used_samples_24k = int(round((t_cut - t_barge_onset) * SR_AUDIO))
     rem_barge_24k = u2_barge[min(len(u2_barge), max(0, used_samples_24k)) :]
     turn2_post, _, _, _ = listen_complete_user_turn(rem_barge_24k, prefix_pcm_16k=pcm_bi_head, record_user=False)
-    spoken_cq = turn2_post.get("spoken_text", "")
-    segs2_post = turn2_post.get("segments") or [{"text": spoken_cq or "改去重庆的话，晚上特别推荐去洪崖洞和千厮门大桥看夜景！", "emotion": "开心"}]
+    spoken_sh = turn2_post.get("spoken_text", "")
+    segs2_post = turn2_post.get("segments") or [{"text": spoken_sh or "改去上海的话，晚上最推荐去外滩看陆家嘴和黄浦江两岸的璀璨夜景！", "emotion": "开心"}]
     wavs2_post = synth.synth_turn_segments(segs2_post)
     t_cur += 0.16
     t2p_id = int(turn2_post.get("turn_id", 3))
@@ -919,11 +949,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     eng.call({"cmd": "finalize", "aborted": False})
 
     barge_ok = (
-        (rollback_parity == 0.0)
-        and len(spoken_cq.strip()) > 0
-        and ("重庆" in spoken_cq)
-        and ("从轻" not in spoken_cq)
-        and (spoken_cq.strip() != t1_txt)
+        (bi_resp is not None)
+        and (rollback_parity == 0.0)
+        and len(spoken_sh.strip()) > 0
+        and any(kw in spoken_sh for kw in ("上海", "外滩", "陆家嘴", "黄浦江"))
+        and (spoken_sh.strip() != t1_txt)
     )
     score_items.append({
         "name": "中途硬打断 20ms 停播与 S_confirmed 记忆精确回滚",
@@ -940,10 +970,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     synth.set_voice("furina")
     hot_switch_ms = round((time.perf_counter() - t_hp0) * 1000.0, 2)
 
-    highlights.append({"t_sec": round(t_cur, 2), "tag": "热切芙宁娜 + 英文全双工", "desc": f"不重启引擎热切人设与声线 ({hot_switch_ms}ms) 并完成纯英文问答", "color": "#fbbf24"})
+    highlights.append({
+        "t_sec": round(t_cur, 2),
+        "tag": "热切芙宁娜 + 英文全双工",
+        "desc": f"不重启引擎热切人设与声线 ({hot_switch_ms}ms) 并与同一来电者完成纯英文问答",
+        "color": "#fbbf24",
+    })
     turn3_en, _, _, _ = listen_complete_user_turn(u3_en, record_user=True)
     spoken_en = turn3_en.get("spoken_text", "")
-    segs3_en = turn3_en.get("segments") or [{"text": spoken_en or "A warm cup of tea by the window with soft music is simply delightful!", "emotion": "开心"}]
+    segs3_en = turn3_en.get("segments") or [{"text": spoken_en or "Welcome to Fontaine! Take a front-row seat at the Opera Epiclese and enjoy the show!", "emotion": "开心"}]
     wavs3_en = synth.synth_turn_segments(segs3_en)
     t_cur += 0.16
     t3_id = int(turn3_en.get("turn_id", 4))
@@ -964,6 +999,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         ascii_letters >= 35
         and (not has_cjk)
         and ("ai assistant" not in en_low)
+        and ("language model" not in en_low)
+        and ("voice assistant" not in en_low)
+        and ("not a person" not in en_low)
         and ("french-speaking" not in en_low)
         and any(len(w) > 0 for w in wavs3_en)
     )
@@ -975,7 +1013,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Test 7: Live Tool Executor (`DshLiveToolExecutor` Open-Meteo / SSRF Security Guard)
     t_tool0 = time.perf_counter()
-    tool_txt, tool_ok, _ = dsh_tools.execute("web_search", {"queries": ["成都 明天 天气"]}, ori_question="成都天气", voice_mode=True)
+    tool_txt, tool_ok, _ = dsh_tools.execute("web_search", {"queries": ["杭州 明天 天气"]}, ori_question="杭州天气", voice_mode=True)
     tool_ms = round((time.perf_counter() - t_tool0) * 1000.0, 1)
     ssrf_txt, ssrf_ok, _ = dsh_tools.execute("web_fetch", {"url": "http://127.0.0.1:8765/api/info"}, ori_question="", voice_mode=True)
     score_items.append({
@@ -1025,11 +1063,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             "mean_ttfa_ms": mean_ttfa,
             "mean_rtf": mean_rtf,
         },
+        "caller": {
+            "source": "external_prompts_dir" if use_ext_prompts else f"rwkv_pure:{caller_spk}",
+            "voice_id": caller_spk,
+            "consistent_single_speaker_bilingual": True,
+        },
         "turns": {
             "turn1_weather_reply": turn1.get("spoken_text", ""),
             "turn1_used_tool": used_tool1,
-            "turn2_initial_chengdu": turn2.get("spoken_text", ""),
-            "turn2_post_barge_chongqing": spoken_cq,
+            "turn2_initial_hangzhou": turn2.get("spoken_text", ""),
+            "turn2_post_barge_shanghai": spoken_sh,
             "turn3_furina_english": spoken_en,
         },
         "barge_in": {
@@ -1058,10 +1101,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         mark = "PASS" if it["passed"] else "FAIL"
         print(f"  [{mark}] {it['name']} -> {it['metric']}")
     print("-" * 76)
-    print(f"  Turn 1 (March 7th ZH):  {report['turns']['turn1_weather_reply'][:100]}")
-    print(f"  Turn 2 (Initial CD ZH): {report['turns']['turn2_initial_chengdu'][:100]}")
-    print(f"  Turn 2 (Post-Barge CQ): {spoken_cq[:100]}")
-    print(f"  Turn 3 (Furina EN):     {spoken_en[:100]}")
+    print(f"  Turn 1 (March 7th HZ Weather): {report['turns']['turn1_weather_reply'][:100]}")
+    print(f"  Turn 2 (Initial HZ Spots):     {report['turns']['turn2_initial_hangzhou'][:100]}")
+    print(f"  Turn 2 (Post-Barge SH Night):  {spoken_sh[:100]}")
+    print(f"  Turn 3 (Furina Fontaine EN):   {spoken_en[:100]}")
     print(f"  Showcase WAVs & HTML -> {out_dir}")
     print("=" * 76, flush=True)
     return 0 if n_pass == len(score_items) else 1
